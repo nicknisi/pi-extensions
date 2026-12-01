@@ -13,7 +13,7 @@ import {
   type Theme,
 } from '@earendil-works/pi-coding-agent';
 import { CURSOR_MARKER, getKeybindings, visibleWidth, type TUI } from '@earendil-works/pi-tui';
-import councilExtension from './index.js';
+import councilExtension, { selectRuntimeFallbacks } from './index.js';
 import { councilConfigPath, loadCouncil, saveCouncilDefaults } from './config.js';
 import { CouncilPicker, type PickerResult } from './picker.js';
 import {
@@ -1213,9 +1213,186 @@ describe('latest version resolution and fallbacks', () => {
     expect(loadCouncil(dir, true).member.council[0]!.fallbacks).toEqual(['openai-codex/gpt-6-astra']);
     expect(loadCouncil(dir, true).chairman.fallbacks).toEqual(['openai-codex/gpt-6-astra']);
 
+    // Saving a different global chairman clears stale fallbacks instead of keeping the old list.
+    await saveCouncilDefaults({ ...selection, models: [fable], chairman: astra });
+    expect(loadCouncil(dir, true).chairman.fallbacks).toEqual([]);
+
     // Project chairman model override without fallbacks resets global chairman fallbacks.
+    writeConfig({ chairman: { model: fable, fallbacks: ['openai/gpt-6-astra'] } });
     writeConfig({ chairman: { model: astra } }, join(dir, '.pi/configs/llm-council.json'));
     expect(loadCouncil(dir, true).chairman.fallbacks).toEqual([]);
+  });
+
+  it('addresses review edge cases: retry budget reservation, write-tool retry guard, partial text, and deferred member chairman', async () => {
+    // 1. selectRuntimeFallbacks keeps config-fallback for members and both session + member for chairman.
+    const memberFallbacks = selectRuntimeFallbacks([
+      { model: 'p1/m', reason: 'exact' },
+      { model: 'p2/m', reason: 'provider-fallback' },
+      { model: 'p3/m', reason: 'provider-fallback' },
+      { model: 'p4/cfg', reason: 'config-fallback' },
+    ]);
+    expect(memberFallbacks.map((c) => c.model)).toEqual(['p1/m', 'p2/m', 'p4/cfg']);
+
+    const chairFallbacks = selectRuntimeFallbacks([
+      { model: 'p2/c', reason: 'provider-fallback' },
+      { model: 'p3/cfg', reason: 'config-fallback' },
+      { model: 'p4/sess', reason: 'session-fallback' },
+      { model: 'p5/mem', reason: 'member-fallback' },
+    ]);
+    expect(chairFallbacks.map((c) => c.model)).toEqual(['p3/cfg', 'p4/sess', 'p5/mem']);
+
+    // 2. Writable-tool execution stops runtime retries; read-only tool execution still retries.
+    const h = harness();
+    const catalog = [
+      { provider: 'anthropic', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+      { provider: 'openrouter', id: 'anthropic/claude-fable-5.2', name: 'Claude Fable 5.2' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    writeConfig({
+      member: { council: [{ model: 'anthropic/claude-fable-5-2' }], tools: ['read', 'write'] },
+      chairman: { model: 'anthropic/claude-fable-5-2' },
+    });
+    spawn.mockReset().mockResolvedValueOnce({
+      ok: false,
+      kind: 'crashed',
+      text: '',
+      error: 'Provider died after write',
+      executedTools: ['read', 'write'],
+    });
+    const blocked = await h.run();
+    expect(blocked.isError).toBe(true);
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    // Read-only tool execution is safe to retry on fallback.
+    spawn
+      .mockReset()
+      .mockResolvedValueOnce({
+        ok: false,
+        kind: 'crashed',
+        text: '',
+        error: 'Provider died after read',
+        executedTools: ['read'],
+      })
+      .mockResolvedValueOnce({ ok: true, text: 'Recovered after read' })
+      .mockResolvedValueOnce({ ok: true, text: 'Synthesized' });
+    const retried = await h.run();
+    expect(retried.isError).toBeUndefined();
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([
+      'anthropic/claude-fable-5-2',
+      'openrouter/anthropic/claude-fable-5.2',
+      'anthropic/claude-fable-5-2',
+    ]);
+
+    // 3. Partial synthesis text from attempt A is not attributed to attempt B when B fails empty.
+    spawn
+      .mockReset()
+      .mockResolvedValueOnce({ ok: true, text: 'Member answer' })
+      .mockResolvedValueOnce({ ok: false, kind: 'crashed', text: 'Partial from A', error: 'Error A' })
+      .mockResolvedValueOnce({ ok: false, kind: 'empty', text: '', error: 'Error B' });
+    const partialCheck = await h.run();
+    expect(partialCheck.isError).toBe(true);
+    expect(partialCheck.details.chairman).toMatchObject({
+      model: 'openrouter/anthropic/claude-fable-5.2',
+      error: 'Error B',
+      text: '',
+    });
+    expect(partialCheck.content[0]!.text).not.toContain('Partial from A');
+
+    // 4. Deferred member-based chairman selects directly from successfulMembers, skipping failed members.
+    const fiveModels = [
+      { provider: 'p1', id: 'alpha', name: 'Alpha' },
+      { provider: 'p2', id: 'beta', name: 'Beta' },
+      { provider: 'p3', id: 'gamma', name: 'Gamma' },
+      { provider: 'p4', id: 'delta', name: 'Delta' },
+      { provider: 'p5', id: 'epsilon', name: 'Epsilon' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(fiveModels as never);
+    writeConfig({
+      member: {
+        council: fiveModels.map((m) => ({ model: `${m.provider}/${m.id}` })),
+      },
+      chairman: { model: 'missing/chair' },
+    });
+    spawn.mockReset().mockImplementation(async ({ model }) => {
+      if (model === 'p5/epsilon') return { ok: true, text: 'Working answer' };
+      return { ok: false, kind: 'crashed', text: '', error: 'Down' };
+    });
+    const deferred = await h.run();
+    expect(deferred.isError).toBeUndefined();
+    expect(deferred.details.chairman?.model).toBe('p5/epsilon');
+    // Only 5 member spawns + 1 chairman spawn on p5/epsilon (never tried failed p1..p4 as chairman).
+    expect(spawn).toHaveBeenCalledTimes(6);
+    expect(spawn.mock.calls.filter(([args]) => args.agent === 'chairman').map(([args]) => args.model)).toEqual([
+      'p5/epsilon',
+    ]);
+  });
+
+  it('excludes dated snapshots and tagged variants from automatic/fuzzy searches, reserves dot-spelled newer slots, and respects slash IDs & bare version pins', async () => {
+    const h = harness();
+    const catalog = [
+      { provider: 'prov-a', id: 'claude-fable-5-2-20260901', name: 'Claude Fable 5.2 Dated' },
+      { provider: 'prov-b', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+      { provider: 'openrouter', id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 Free' },
+      { provider: 'openrouter', id: 'z-ai/glm-5.3', name: 'GLM 5.3' },
+      { provider: 'baseten', id: 'zai-org/GLM-5.3', name: 'GLM 5.3' },
+      { provider: 'cloudflare-ai-gateway', id: 'claude-fable-5-1', name: 'Claude Fable 5.1' },
+      { provider: 'cloudflare-ai-gateway', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+      { provider: 'atlas', id: 'atlas-5-1', name: 'Atlas 5.1' },
+      { provider: 'atlas', id: 'atlas-5.1.2', name: 'Atlas 5.1.2' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+
+    // 1. Dated snapshot excluded from automatic family search; crosses to non-dated prov-b, while explicit exact dated still works.
+    writeConfig({
+      member: {
+        council: [{ model: 'prov-a/claude-fable-5-1' }, { model: 'prov-a/claude-fable-5-2-20260901' }],
+      },
+      chairman: { model: 'prov-b/claude-fable-5-2' },
+    });
+    const datedLineup = resolveCouncilLineup(loadCouncil(dir, true), h.ctx);
+    expect(datedLineup.member.council[0]!.model).toBe('prov-b/claude-fable-5-2');
+    expect(datedLineup.member.council[0]!.fallbacks.some((f) => f.model.includes('20260901'))).toBe(false);
+    expect(datedLineup.member.council[1]!.model).toBe('prov-a/claude-fable-5-2-20260901');
+
+    // 2. Fuzzy fallback rejects implicit :free variant in both overrides and configured lineups.
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue([
+      { provider: 'openrouter', id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 Free' },
+    ] as never);
+    await expect(resolveOverrides({ models: ['glm-5.3'] }, h.ctx)).rejects.toThrow('/login');
+    writeConfig({ member: { council: [{ model: 'glm-5.3' }] }, chairman: { model: 'glm-5.3' } });
+    expect(() => resolveCouncilLineup(loadCouncil(dir, true), h.ctx)).toThrow('/login');
+    expect(await resolveOverrides({ models: ['glm-5.3:free'] }, h.ctx)).toEqual({
+      models: ['openrouter/z-ai/glm-5.3:free'],
+    });
+
+    // Restore full catalog for remaining checks.
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+
+    // 3. Newer member spelled with '.' reserves its slot so older member does not collide onto it.
+    writeConfig({
+      member: {
+        council: [
+          { model: 'cloudflare-ai-gateway/claude-fable-5-1', label: 'Older' },
+          { model: 'cloudflare-ai-gateway/claude-fable-5.2', label: 'Newer' },
+        ],
+      },
+      chairman: { model: 'cloudflare-ai-gateway/claude-fable-5.2' },
+    });
+    const sepLineup = resolveCouncilLineup(loadCouncil(dir, true), h.ctx);
+    expect(sepLineup.member.council.map((m) => m.model)).toEqual([
+      'cloudflare-ai-gateway/claude-fable-5-1',
+      'cloudflare-ai-gateway/claude-fable-5-2',
+    ]);
+
+    // 4. Exact registry model.id containing a slash resolves directly instead of falling back cross-provider.
+    expect(await resolveOverrides({ models: ['z-ai/glm-5.3'] }, h.ctx)).toEqual({
+      models: ['openrouter/z-ai/glm-5.3'],
+    });
+
+    // 5. Bare versioned override prefers normalized equivalent (atlas-5-1) over longer prefix match (atlas-5.1.2).
+    expect(await resolveOverrides({ models: ['atlas-5.1'] }, h.ctx)).toEqual({
+      models: ['atlas/atlas-5-1'],
+    });
   });
 
   it('runs /council with upgraded and partially unavailable members, showing both in the question widget', async () => {

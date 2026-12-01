@@ -57,6 +57,8 @@ export interface ResolvedChairmanPlan {
   skills: string[] | null;
   contextFiles: boolean;
   fallbacks: ModelCandidate[];
+  /** True when neither configured chairman nor session model resolved, so Phase 2 picks from successfulMembers. */
+  deferredToMember?: boolean | undefined;
 }
 
 export interface ResolvedLineup {
@@ -229,6 +231,47 @@ function filterLatestAliases(
   return concrete.length > 0 ? concrete : entries;
 }
 
+function requestedTag(reference: string): string {
+  const trimmed = reference.trim().toLowerCase();
+  const colon = trimmed.lastIndexOf(':');
+  return colon !== -1 ? trimmed.slice(colon) : '';
+}
+
+function matchesImplicitFilters(
+  model: AvailableModel,
+  reqTag: string,
+  allowDated: boolean,
+  allowVirtual: boolean,
+): boolean {
+  if (!allowVirtual && model.id.startsWith('~')) return false;
+  const mp = parseModelId(model.id);
+  if (!mp) return reqTag === '' && allowVirtual;
+  if (mp.tag !== reqTag) return false;
+  if (mp.dated && !allowDated) return false;
+  return true;
+}
+
+function matchesConfiguredVersion(
+  configuredRef: string,
+  candidateKey: string,
+  available: readonly AvailableModel[],
+): boolean {
+  if (sameModelReference(configuredRef, candidateKey)) return true;
+  const cfg = splitProvider(configuredRef, available);
+  const cand = splitProvider(candidateKey, available);
+  if (cfg.provider && cfg.provider.toLowerCase() !== cand.provider?.toLowerCase()) return false;
+  const cfgParsed = parseModelId(cfg.modelId);
+  const candParsed = parseModelId(cand.modelId);
+  return Boolean(
+    cfgParsed &&
+    candParsed &&
+    cfgParsed.family === candParsed.family &&
+    cfgParsed.tag === candParsed.tag &&
+    cfgParsed.version !== null &&
+    compareVersions(cfgParsed.version, candParsed.version) === 0,
+  );
+}
+
 function buildCandidatesForReference(
   reference: string,
   available: readonly AvailableModel[],
@@ -254,6 +297,7 @@ function buildCandidatesForReference(
   const indexed = available
     .map((model) => ({ model, parsed: parseModelId(model.id) }))
     .filter((entry): entry is { model: AvailableModel; parsed: ParsedModelId } => entry.parsed !== null);
+  const allowDated = Boolean(parsed?.dated);
 
   if (provider) {
     const providerLower = provider.toLowerCase();
@@ -271,7 +315,8 @@ function buildCandidatesForReference(
           (entry) =>
             entry.model.provider.toLowerCase() === providerLower &&
             entry.parsed.family === parsed.family &&
-            entry.parsed.tag === parsed.tag,
+            entry.parsed.tag === parsed.tag &&
+            (!entry.parsed.dated || allowDated),
         ),
       ).sort(compareByLatest);
 
@@ -280,7 +325,8 @@ function buildCandidatesForReference(
         const sameVersion =
           parsed.version !== null
             ? familyMatches.find(
-                (entry) => !entry.parsed.dated && compareVersions(entry.parsed.version, parsed.version) === 0,
+                (entry) =>
+                  (!entry.parsed.dated || allowDated) && compareVersions(entry.parsed.version, parsed.version) === 0,
               )
             : undefined;
 
@@ -294,13 +340,16 @@ function buildCandidatesForReference(
           if (!exact && sameVersion) push(sameVersion.model, 'upgraded');
           push(best.model, 'upgraded');
         }
+      } else if (exact) {
+        push(exact, 'exact');
       }
 
-      // Cross-provider fallback: best model per other authenticated provider in the same family.
+      // Cross-provider fallback: best non-dated model per other authenticated provider in the same family.
       const otherByProvider = new Map<string, { model: AvailableModel; parsed: ParsedModelId }[]>();
       for (const entry of indexed) {
         if (entry.model.provider.toLowerCase() === providerLower) continue;
         if (entry.parsed.family !== parsed.family || entry.parsed.tag !== parsed.tag) continue;
+        if (entry.parsed.dated && !allowDated) continue;
         const list = otherByProvider.get(entry.model.provider) ?? [];
         list.push(entry);
         otherByProvider.set(entry.model.provider, list);
@@ -330,6 +379,7 @@ function buildCandidatesForReference(
     const byProvider = new Map<string, { model: AvailableModel; parsed: ParsedModelId }[]>();
     for (const entry of indexed) {
       if (entry.parsed.family !== parsed.family || entry.parsed.tag !== parsed.tag) continue;
+      if (entry.parsed.dated && !allowDated) continue;
       const list = byProvider.get(entry.model.provider) ?? [];
       list.push(entry);
       byProvider.set(entry.model.provider, list);
@@ -355,8 +405,12 @@ function buildCandidatesForReference(
   if (out.length === 0) {
     const normalize = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
     const normQuery = normalize(trimmed);
+    const reqTag = requestedTag(trimmed);
+    const allowVirtual = modelId.startsWith('~');
     const fuzzy = available.filter(
-      (model) => normalize(modelKey(model)).includes(normQuery) || normalize(model.name ?? '').includes(normQuery),
+      (model) =>
+        matchesImplicitFilters(model, reqTag, allowDated, allowVirtual) &&
+        (normalize(modelKey(model)).includes(normQuery) || normalize(model.name ?? '').includes(normQuery)),
     );
     if (fuzzy.length === 1) push(fuzzy[0]!, 'upgraded');
   }
@@ -421,7 +475,9 @@ export function formatCandidateDisplay(
 
   const displayName = providerChanged
     ? candidate.name
-      ? `${candidate.name} · ${actualProvider}`
+      ? candidate.name.endsWith(` · ${actualProvider}`)
+        ? candidate.name
+        : `${candidate.name} · ${actualProvider}`
       : candidate.model
     : (candidate.name ?? candidate.model);
 
@@ -480,16 +536,21 @@ export function resolveCouncilLineup(
     }),
   );
 
-  // Claim exact-already-latest (or pinned) slots first so another member in the
-  // same family does not steal an explicitly configured newer member's slot,
-  // while still letting duplicate-model personas upgrade together.
+  // Claim exact-already-latest (including separator-equivalent) or pinned slots
+  // first so another member in the same family does not steal an explicitly
+  // configured newer member's slot, while still letting duplicate-model personas
+  // upgrade together.
   const claimedBy = new Map<string, string>();
   const chosenPrimary: (ModelCandidate | undefined)[] = Array.from({ length: council.member.council.length });
   memberCandidateLists.forEach((candidates, i) => {
     const top = candidates[0];
-    if (top && (options.pinnedMembers || top.reason === 'exact')) {
+    const configured = council.member.council[i]!.model;
+    if (
+      top &&
+      (options.pinnedMembers || top.reason === 'exact' || matchesConfiguredVersion(configured, top.model, available))
+    ) {
       chosenPrimary[i] = top;
-      claimedBy.set(top.model, council.member.council[i]!.model.toLowerCase());
+      claimedBy.set(top.model, configured.toLowerCase());
     }
   });
   memberCandidateLists.forEach((candidates, i) => {
@@ -549,19 +610,14 @@ export function resolveCouncilLineup(
       includeSessionFallback: true,
     },
   );
-  const seenChair = new Set(chairCandidates.map((c) => c.model));
-  for (const m of resolvedMembers) {
-    if (seenChair.has(m.model)) continue;
-    seenChair.add(m.model);
-    const catalogMatch = available.find((a) => modelKey(a) === m.model);
-    chairCandidates.push({
-      model: m.model,
-      name: catalogMatch?.name || undefined,
-      reason: 'member-fallback',
-    });
-  }
-
-  const chairPrimary = chairCandidates[0]!;
+  const deferredToMember = chairCandidates.length === 0;
+  const chairPrimary: ModelCandidate = deferredToMember
+    ? {
+        model: resolvedMembers[0]!.model,
+        name: available.find((a) => modelKey(a) === resolvedMembers[0]!.model)?.name || undefined,
+        reason: 'member-fallback',
+      }
+    : chairCandidates[0]!;
   const chairDisplay = formatCandidateDisplay(council.chairman.model, council.chairman.displayName, chairPrimary);
 
   return {
@@ -575,7 +631,8 @@ export function resolveCouncilLineup(
       model: chairPrimary.model,
       displayName: chairDisplay.displayName,
       note: chairDisplay.note,
-      fallbacks: chairCandidates.slice(1),
+      fallbacks: deferredToMember ? [] : chairCandidates.slice(1),
+      ...(deferredToMember ? { deferredToMember: true } : {}),
     },
   };
 }
@@ -690,13 +747,13 @@ export async function resolveCouncilModel(
   if (!/[a-z0-9]/.test(query))
     throw new Error('Council model must contain a model name. Use /council settings to choose a model.');
 
-  const qualified = reference.includes('/');
-  const exact = models.filter(
-    (model) => modelKey(model).toLowerCase() === query || (!qualified && model.id.toLowerCase() === query),
-  );
-  if (exact.length === 1) return modelKey(exact[0]!);
+  const exactKey = models.filter((model) => modelKey(model).toLowerCase() === query);
+  if (exactKey.length === 1) return modelKey(exactKey[0]!);
 
-  if (qualified) {
+  const exactId = models.filter((model) => model.id.toLowerCase() === query);
+  if (exactId.length === 1) return modelKey(exactId[0]!);
+
+  if (exactId.length === 0 && reference.includes('/')) {
     const providerRank = makeProviderRank(ctx, new Set());
     const candidates = buildCandidatesForReference(reference, models, providerRank, false, false);
     if (candidates.length > 0) return candidates[0]!.model;
@@ -706,16 +763,36 @@ export async function resolveCouncilModel(
   }
 
   const normalize = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
-  let matches = exact.length
-    ? exact
+  const parsedQuery = parseModelId(reference);
+  const reqTag = requestedTag(reference);
+  const allowDated = Boolean(parsedQuery?.dated);
+  const allowVirtual = reference.trim().startsWith('~');
+  let matches = exactId.length
+    ? exactId
     : models.filter(
         (model) =>
-          normalize(modelKey(model)).includes(normalize(query)) ||
-          normalize(model.name ?? '').includes(normalize(query)),
+          matchesImplicitFilters(model, reqTag, allowDated, allowVirtual) &&
+          (normalize(modelKey(model)).includes(normalize(query)) ||
+            normalize(model.name ?? '').includes(normalize(query))),
       );
 
-  if (matches.length > 1) {
-    matches = collapseVersionsPerProvider(matches);
+  if (matches.length > 1 && exactId.length === 0) {
+    if (parsedQuery && parsedQuery.version !== null) {
+      const sameVersion = matches.filter((model) => {
+        const mp = parseModelId(model.id);
+        return (
+          mp !== null &&
+          mp.family === parsedQuery.family &&
+          mp.tag === parsedQuery.tag &&
+          (!mp.dated || allowDated) &&
+          compareVersions(mp.version, parsedQuery.version) === 0
+        );
+      });
+      if (sameVersion.length > 0) matches = sameVersion;
+    }
+    if (matches.length > 1) {
+      matches = collapseVersionsPerProvider(matches);
+    }
   }
 
   if (!matches.length) {

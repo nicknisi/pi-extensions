@@ -361,6 +361,7 @@ function resolveResourceNames(kind: 'extensions' | 'skills', names: string[] | n
 // ── Council logic ─────────────────────────────────────────────────────────
 
 const MAX_RUNTIME_FALLBACKS = 3;
+const READ_ONLY_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
 
 function addUsage(base: SpawnUsage | undefined, next: SpawnUsage | undefined): SpawnUsage | undefined {
   if (!base) return next;
@@ -375,17 +376,25 @@ function addUsage(base: SpawnUsage | undefined, next: SpawnUsage | undefined): S
 }
 
 /**
- * Cap runtime retries while keeping a cross-family escape hatch (session or
- * working-member fallback) in the final slot when same-family providers fill the cap.
+ * Cap runtime retries while reserving slots for distinct recovery tiers
+ * (session model, working member, and explicit config fallback) when automatic
+ * same-family candidates would otherwise fill the budget.
  */
-function selectRuntimeFallbacks(fallbacks: readonly ModelCandidate[], limit = MAX_RUNTIME_FALLBACKS): ModelCandidate[] {
+export function selectRuntimeFallbacks(
+  fallbacks: readonly ModelCandidate[],
+  limit = MAX_RUNTIME_FALLBACKS,
+): ModelCandidate[] {
   if (fallbacks.length <= limit) return [...fallbacks];
-  const head = fallbacks.slice(0, limit);
-  const hasSafetyNet = head.some((c) => c.reason === 'session-fallback' || c.reason === 'member-fallback');
-  if (hasSafetyNet) return head;
-  const safetyNet =
-    fallbacks.find((c) => c.reason === 'session-fallback') ?? fallbacks.find((c) => c.reason === 'member-fallback');
-  return safetyNet ? [...head.slice(0, limit - 1), safetyNet] : head;
+  const picked = new Set<number>();
+  for (const reason of ['session-fallback', 'member-fallback', 'config-fallback'] as const) {
+    if (picked.size >= limit) break;
+    const idx = fallbacks.findIndex((c, i) => !picked.has(i) && c.reason === reason);
+    if (idx !== -1) picked.add(idx);
+  }
+  for (let i = 0; i < fallbacks.length && picked.size < limit; i++) {
+    picked.add(i);
+  }
+  return [...picked].sort((a, b) => a - b).map((i) => fallbacks[i]!);
 }
 
 async function spawnWithFallbacks(opts: {
@@ -450,8 +459,10 @@ async function spawnWithFallbacks(opts: {
       return;
     }
     lastError = result.error || defaultError;
-    if (result.text) lastText = result.text;
+    lastText = result.text || '';
     if (signal?.aborted || result.kind === 'aborted') break;
+    // Do not repeat a prompt after a non-read-only tool (write, edit, bash, custom) already ran.
+    if (result.executedTools?.some((tool) => !READ_ONLY_TOOLS.has(tool))) break;
   }
 
   target.status = 'error';
@@ -548,12 +559,42 @@ async function runCouncil(
   }
 
   // Phase 2: Run chairman
+  let chairPrimary: { model: string; displayName?: string | undefined; note?: string | undefined };
+  let chairmanFallbacks: ModelCandidate[];
+  if (council.chairman.deferredToMember) {
+    // Choose member-based chairman candidates strictly from members that succeeded.
+    const memberCandidates: ModelCandidate[] = [];
+    const seenModels = new Set<string>();
+    for (const m of successfulMembers) {
+      if (seenModels.has(m.model)) continue;
+      seenModels.add(m.model);
+      memberCandidates.push({ model: m.model, name: m.displayName, reason: 'member-fallback' });
+    }
+    const first = memberCandidates[0]!;
+    const display = formatCandidateDisplay(council.chairman.configuredModel, undefined, first);
+    chairPrimary = { model: first.model, displayName: display.displayName, note: display.note };
+    chairmanFallbacks = memberCandidates.slice(1);
+  } else {
+    chairPrimary = {
+      model: council.chairman.model,
+      displayName: council.chairman.displayName,
+      note: council.chairman.note,
+    };
+    chairmanFallbacks = [...council.chairman.fallbacks];
+    const seenChairModels = new Set([council.chairman.model, ...chairmanFallbacks.map((c) => c.model)]);
+    for (const m of successfulMembers) {
+      if (seenChairModels.has(m.model)) continue;
+      seenChairModels.add(m.model);
+      chairmanFallbacks.push({ model: m.model, name: m.displayName, reason: 'member-fallback' });
+    }
+  }
+
   // Held in a local so the mutations below don't each have to re-narrow
   // the optional `details.chairman`; both reference the same object.
   const chairman: NonNullable<CouncilDetails['chairman']> = {
-    model: council.chairman.model,
-    displayName: council.chairman.displayName,
-    note: council.chairman.note,
+    model: chairPrimary.model,
+    displayName: chairPrimary.displayName,
+    note: chairPrimary.note,
     status: 'working',
     text: '',
     startedAt: Date.now(),
@@ -572,23 +613,11 @@ async function runCouncil(
   }
   chairmanPrompt += '\n---\nSynthesize a unified answer incorporating the best points from each response.';
 
-  const chairmanFallbacks = [...council.chairman.fallbacks];
-  const seenChairModels = new Set([council.chairman.model, ...chairmanFallbacks.map((c) => c.model)]);
-  for (const m of successfulMembers) {
-    if (seenChairModels.has(m.model)) continue;
-    seenChairModels.add(m.model);
-    chairmanFallbacks.push({ model: m.model, name: m.displayName, reason: 'member-fallback' });
-  }
-
   await spawnWithFallbacks({
     subagents,
     agent: 'chairman',
     configuredModel: council.chairman.configuredModel,
-    primary: {
-      model: council.chairman.model,
-      displayName: council.chairman.displayName,
-      note: council.chairman.note,
-    },
+    primary: chairPrimary,
     fallbacks: chairmanFallbacks,
     spawnArgs: {
       prompt: chairmanPrompt,

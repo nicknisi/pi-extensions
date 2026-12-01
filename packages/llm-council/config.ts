@@ -335,13 +335,16 @@ export async function saveCouncilDefaults(selection: CouncilSelection): Promise<
       })),
       thinking: selection.memberThinking,
     };
+    const previousChairman =
+      typeof value.chairman?.model === 'string' && value.chairman.model.trim()
+        ? value.chairman.model
+        : DEFAULT_CONFIG.CHAIRMAN.MODEL;
+    const sameChairman = sameModelReference(previousChairman, selection.chairman);
     value.chairman = {
       ...value.chairman,
       model: selection.chairman,
-      displayName:
-        value.chairman?.model && sameModelReference(value.chairman.model, selection.chairman)
-          ? value.chairman.displayName
-          : undefined,
+      displayName: sameChairman ? value.chairman?.displayName : undefined,
+      fallbacks: sameChairman ? value.chairman?.fallbacks : undefined,
       thinking: selection.chairmanThinking,
     };
     mkdirSync(dirname(target), { recursive: true });

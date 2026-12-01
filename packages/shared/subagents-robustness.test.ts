@@ -110,6 +110,23 @@ describe('subagent runtime robustness', () => {
       stallMs: 30,
     });
     expect(result).toMatchObject({ ok: false, kind: 'stalled' });
+    expect(result.ok ? undefined : result.executedTools).toBeUndefined();
+  });
+
+  it('reports distinct executedTools on failure so callers can avoid retrying side effects', async () => {
+    harness.turns.push(async (emit) => {
+      emit({ type: 'tool_execution_start', toolName: 'read' });
+      emit({ type: 'tool_execution_end', toolName: 'read' });
+      emit({ type: 'tool_execution_start', toolName: 'write' });
+      emit({ type: 'tool_execution_end', toolName: 'write' });
+      emit({ type: 'tool_execution_start', toolName: 'write' });
+      emit({ type: 'tool_execution_end', toolName: 'write' });
+    });
+    const result = await createSubagentRuntime({ namespace: 'tool-fail-test' }).spawn({
+      prompt: 'edit file',
+      timeoutMs: 0,
+    });
+    expect(result).toMatchObject({ ok: false, kind: 'empty', executedTools: ['read', 'write'] });
   });
 
   it("doesn't count time inside the child's tool calls toward the stall window", async () => {
