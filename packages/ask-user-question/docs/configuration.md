@@ -49,13 +49,14 @@ type are likewise dropped back to their default without a warning.
 
 ## Settings
 
-| Setting                     | What it does                                                                                           | Default               |
-| --------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------- |
-| `collapseKey`               | Key that collapses and expands the dialog.                                                             | `"ctrl+]"`            |
-| `notesKey`                  | Key that opens the notes editor.                                                                       | `"n"`                 |
-| `guidance.description`      | Full text of the tool description the model sees. Replaces the built-in default entirely — no merging. | built-in description  |
-| `guidance.promptSnippet`    | One-line snippet describing the tool in the system prompt.                                             | built-in snippet      |
-| `guidance.promptGuidelines` | List of usage guidelines given to the model.                                                           | 4 built-in guidelines |
+| Setting                     | What it does                                                                                           | Default                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------ |
+| `collapseKey`               | Key that collapses and expands the dialog.                                                             | `"ctrl+]"`               |
+| `notesKey`                  | Key that opens the notes editor.                                                                       | `"n"`                    |
+| `timeoutMessage`            | Message returned to the model when the 5-minute AFK timeout fires.                                     | built-in timeout message |
+| `guidance.description`      | Full text of the tool description the model sees. Replaces the built-in default entirely — no merging. | built-in description     |
+| `guidance.promptSnippet`    | One-line snippet describing the tool in the system prompt.                                             | built-in snippet         |
+| `guidance.promptGuidelines` | List of usage guidelines given to the model.                                                           | 4 built-in guidelines    |
 
 ### `collapseKey`
 
@@ -97,6 +98,13 @@ works on non-Latin layouts, because the terminal reports the key's Latin equival
 A spec that does not match the grammar, or that names a key the dialog already uses
 (`space`, `enter`, `return`, `tab`, `escape`, `esc`, and the arrow keys), is rejected and
 `"n"` is used. The notes hints in the dialog name whatever key you configure.
+
+### `timeoutMessage`
+
+Replaces the built-in message returned to the model when a terminal questionnaire times
+out after 5 minutes without interaction. Must be a non-empty string after trimming;
+missing, blank, or non-string values fall back to the built-in default. Read on each
+questionnaire call, so edits take effect without restarting Pi.
 
 ### `guidance.description`, `guidance.promptSnippet` and `guidance.promptGuidelines`
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { TIMEOUT_MESSAGE } from './afk-timeout.js';
 import { useTempAgentDir } from './test-utils/index.js';
 import {
   type AskUserQuestionConfig,
@@ -10,6 +11,7 @@ import {
   loadConfig,
   resolveCollapseKey,
   resolveNotesKey,
+  resolveTimeoutMessage,
 } from './config.js';
 
 describe('formatKeySpecForDisplay', () => {
@@ -114,6 +116,22 @@ describe('resolveNotesKey', () => {
     for (const notesKey of ['ctr+n', 'тт', 'space', 'Enter', 'tab', 'escape', 'up', 'left']) {
       expect(resolveNotesKey({ notesKey }), notesKey).toBe('n');
     }
+  });
+});
+
+describe('resolveTimeoutMessage', () => {
+  it('defaults to TIMEOUT_MESSAGE when missing, blank, or not a string', () => {
+    expect(resolveTimeoutMessage({})).toBe(TIMEOUT_MESSAGE);
+    expect(resolveTimeoutMessage({ timeoutMessage: undefined })).toBe(TIMEOUT_MESSAGE);
+    expect(resolveTimeoutMessage({ timeoutMessage: '' })).toBe(TIMEOUT_MESSAGE);
+    expect(resolveTimeoutMessage({ timeoutMessage: '   \n\t  ' })).toBe(TIMEOUT_MESSAGE);
+    expect(resolveTimeoutMessage({ timeoutMessage: 123 as never })).toBe(TIMEOUT_MESSAGE);
+  });
+
+  it('returns a trimmed custom timeout message', () => {
+    expect(resolveTimeoutMessage({ timeoutMessage: '  Pick the safest option and keep going.  ' })).toBe(
+      'Pick the safest option and keep going.',
+    );
   });
 });
 
