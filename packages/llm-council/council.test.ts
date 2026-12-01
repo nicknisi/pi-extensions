@@ -1384,10 +1384,18 @@ describe('latest version resolution and fallbacks', () => {
       'cloudflare-ai-gateway/claude-fable-5-2',
     ]);
 
-    // 4. Exact registry model.id containing a slash resolves directly instead of falling back cross-provider.
+    // 4. Exact registry model.id containing a slash resolves directly instead of falling back cross-provider,
+    // both in explicit per-call overrides and in configured lineups.
     expect(await resolveOverrides({ models: ['z-ai/glm-5.3'] }, h.ctx)).toEqual({
       models: ['openrouter/z-ai/glm-5.3'],
     });
+    writeConfig({
+      member: { council: [{ model: 'z-ai/glm-5.3' }] },
+      chairman: { model: 'z-ai/glm-5.3' },
+    });
+    const slashLineup = resolveCouncilLineup(loadCouncil(dir, true), h.ctx);
+    expect(slashLineup.member.council[0]!.model).toBe('openrouter/z-ai/glm-5.3');
+    expect(slashLineup.chairman.model).toBe('openrouter/z-ai/glm-5.3');
 
     // 5. Bare versioned override prefers normalized equivalent (atlas-5-1) over longer prefix match (atlas-5.1.2).
     expect(await resolveOverrides({ models: ['atlas-5.1'] }, h.ctx)).toEqual({

@@ -193,6 +193,14 @@ function splitProvider(
   if (matchedProvider) {
     return { provider: matchedProvider, modelId: trimmed.slice(matchedProvider.length + 1).trim() };
   }
+  // Exact full registry model ID containing slashes (e.g. OpenRouter's `z-ai/glm-5.3`).
+  const exactIdMatches = available.filter((model) => model.id.toLowerCase() === lower);
+  if (exactIdMatches.length === 1) {
+    return { provider: exactIdMatches[0]!.provider, modelId: exactIdMatches[0]!.id };
+  }
+  if (exactIdMatches.length > 1) {
+    return { modelId: trimmed };
+  }
   const provider = trimmed.slice(0, firstSlash).trim();
   const modelId = trimmed.slice(firstSlash + 1).trim();
   return provider && modelId ? { provider, modelId } : { modelId: trimmed };
