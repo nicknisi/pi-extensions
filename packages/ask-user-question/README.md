@@ -1,14 +1,14 @@
 # @nicknisi/pi-ask-user-question
 
-A fork of [`@juicesharp/rpiv-ask-user-question`](https://github.com/juicesharp/rpiv-mono/tree/main/packages/rpiv-ask-user-question) (MIT, by juicesharp) that adds an **AFK timeout**: if you don't touch a question for 5 minutes, the dialog closes and the agent carries on with work it's already allowed to do. Everything else is upstream's dialog: option descriptions, previews, notes, typed answers, collapse.
+A fork of [`@juicesharp/rpiv-ask-user-question`](https://github.com/juicesharp/rpiv-mono/tree/main/packages/rpiv-ask-user-question) (MIT, by juicesharp) that adds an **AFK timeout**: if you don't touch a question for 5 minutes, the dialog closes and the agent picks its recommended option (or best judgment) and keeps going. Everything else is upstream's dialog: option descriptions, previews, notes, typed answers, collapse.
 
 ## Fork notes
 
 **AFK timeout.** Each `ask_user_question` call starts a 5-minute timer. The first key the dialog receives (including the collapse key) stops it for that call, so once you engage there's no time limit. An answer sent through the `rpiv:ask-user:answer` event also ends the wait. When the timer fires, the dialog closes and the model receives:
 
-> The user is away: nobody touched these questions for 5 minutes. A timeout does not answer a material scope, safety, or acceptance question and does not grant approval. Continue already-authorized work, use your best judgement for routine choices, and ask again later about anything that needs the user.
+> The user is away: nobody touched these questions for 5 minutes. Keep going rather than stopping to wait: pick your recommended option (or best judgment) for each question and proceed with the work, including design, direction, and scope choices on reversible work (local edits, tests, git commits/branches). State what you chose so the user can review or redirect when they return. Only pause on unrequested destructive, irreversible, or external actions (deleting data outside version control, messaging people, deploying/publishing, or spending money).
 
-The result's `details` are `{ answers: [], cancelled: false, timedOut: true }`, and the transcript shows `⏱ no answer within 5 minutes, agent moved on`. The idea and wording come from [fitchmultz/pi-ask-question](https://github.com/fitchmultz/pi-ask-question). The timeout is fixed at 5 minutes and only applies in the terminal UI; questions shown through an RPC host's own dialogs wait indefinitely, as upstream does.
+The result's `details` are `{ answers: [], cancelled: false, timedOut: true }`, and the transcript shows `⏱ no answer within 5 minutes, agent moved on`. You can override that message with `timeoutMessage` in `~/.pi/agent/configs/ask-user-question.json`. The timeout idea comes from [fitchmultz/pi-ask-question](https://github.com/fitchmultz/pi-ask-question). The timeout is fixed at 5 minutes and only applies in the terminal UI; questions shown through an RPC host's own dialogs wait indefinitely, as upstream does.
 
 Only keys the dialog receives count. Scrolling the transcript (the mouse wheel in fullscreen, or your terminal's scrollback) or just reading doesn't, because Pi handles those before the extension sees them. If you need longer than 5 minutes to read before answering, press any key in the dialog first, such as an arrow.
 
@@ -68,13 +68,14 @@ When the model asks several things at once, `Tab` moves between them and a Submi
 
 Optional. Settings live in `~/.pi/agent/configs/ask-user-question.json`; the file is read, never written.
 
-| Setting                     | What it does                                                                                                                         | Default               |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------- |
-| `collapseKey`               | Key that collapses and expands the dialog. Accepts Pi keybinding ids such as `alt+o`; `"off"` disables the shortcut.                 | `"ctrl+]"`            |
-| `notesKey`                  | Key that opens the notes editor. Any single character, including non-Latin ones such as `т`, or a Pi keybinding id such as `ctrl+n`. | `"n"`                 |
-| `guidance.description`      | Full replacement for the tool description the model sees. A non-empty string replaces the built-in text entirely — no merging.       | built-in description  |
-| `guidance.promptSnippet`    | One-line description of the tool in the system prompt — tune how eagerly the model asks.                                             | built-in snippet      |
-| `guidance.promptGuidelines` | Usage guidelines given to the model, as a list of strings.                                                                           | 4 built-in guidelines |
+| Setting                     | What it does                                                                                                                         | Default                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------ |
+| `collapseKey`               | Key that collapses and expands the dialog. Accepts Pi keybinding ids such as `alt+o`; `"off"` disables the shortcut.                 | `"ctrl+]"`               |
+| `notesKey`                  | Key that opens the notes editor. Any single character, including non-Latin ones such as `т`, or a Pi keybinding id such as `ctrl+n`. | `"n"`                    |
+| `timeoutMessage`            | Message returned to the model when the 5-minute AFK timeout fires. Non-empty string replaces the built-in timeout message.           | built-in timeout message |
+| `guidance.description`      | Full replacement for the tool description the model sees. A non-empty string replaces the built-in text entirely — no merging.       | built-in description     |
+| `guidance.promptSnippet`    | One-line description of the tool in the system prompt — tune how eagerly the model asks.                                             | built-in snippet         |
+| `guidance.promptGuidelines` | Usage guidelines given to the model, as a list of strings.                                                                           | 4 built-in guidelines    |
 
 ```json
 { "collapseKey": "alt+o" }
