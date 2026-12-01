@@ -17,9 +17,13 @@ export const ENVELOPE_SUFFIX = "You can now continue with the user's answers in 
  * tell "not decided yet" from "settled" (#291); it never counts as an answer, and a fully
  * answered result stays byte-identical.
  */
-export function buildQuestionnaireResponse(result: QuestionnaireResult | null | undefined, params: QuestionParams) {
+export function buildQuestionnaireResponse(
+  result: QuestionnaireResult | null | undefined,
+  params: QuestionParams,
+  timeoutMessage = TIMEOUT_MESSAGE,
+) {
   // Fork: a timeout is neither an answer nor a decline.
-  if (result?.timedOut) return buildToolResult(TIMEOUT_MESSAGE, { answers: [], cancelled: false, timedOut: true });
+  if (result?.timedOut) return buildToolResult(timeoutMessage, { answers: [], cancelled: false, timedOut: true });
   if (!result || result.cancelled) {
     // Decline text stays canonical even when a global note rides the cancelled result;
     // the note survives in `details` (like partial `answers`) for replay consumers.

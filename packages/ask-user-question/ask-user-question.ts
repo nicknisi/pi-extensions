@@ -8,6 +8,7 @@ import {
   loadConfig,
   resolveCollapseKey,
   resolveNotesKey,
+  resolveTimeoutMessage,
   validateGuidanceFields,
 } from './config.js';
 import {
@@ -405,7 +406,13 @@ async function runTuiPath(
     // load it only when the tool runs, not at extension registration.
     const sessionLoad = await loadQuestionnaireSession();
     // Answered during the load: the answer needs no dialog.
-    if (open.settled) return buildQuestionnaireResponse(open.settled, typed);
+    if (open.settled) {
+      return buildQuestionnaireResponse(
+        open.settled,
+        typed,
+        open.settled.timedOut ? resolveTimeoutMessage(loadConfig()) : undefined,
+      );
+    }
     if (!sessionLoad.ok) {
       return buildToolResult(sessionLoad.message, { answers: [], cancelled: true, error: sessionLoad.error });
     }
@@ -452,7 +459,7 @@ async function runTuiPath(
       return await resolveUndefinedResult(ctx, typed, signal);
     }
 
-    return buildQuestionnaireResponse(result, typed);
+    return buildQuestionnaireResponse(result, typed, resolveTimeoutMessage(config));
   } finally {
     presentation?.release?.();
     emitAskUserBlockedEvent(pi, false, open.toolCallId);

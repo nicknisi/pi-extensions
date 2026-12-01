@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QUESTION_TIMEOUT_MS, startAfkTimer, TIMEOUT_MESSAGE } from './afk-timeout.js';
 import { ASK_USER_ANSWER_EVENT } from './events.js';
 import { askTool } from './test-utils/dialog.js';
+import { useTempAgentDir } from './test-utils/index.js';
+
+const { writeConfig } = useTempAgentDir();
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
@@ -31,6 +34,30 @@ function openDialog() {
 
 describe('ask_user_question AFK timeout', () => {
   it('closes an untouched dialog and tells the model the user is away', async () => {
+    const { result, mounted } = openDialog();
+    await mounted;
+    await vi.advanceTimersByTimeAsync(QUESTION_TIMEOUT_MS);
+    const r = await result;
+    expect(r.content[0]).toEqual({ type: 'text', text: TIMEOUT_MESSAGE });
+    expect(r.details).toEqual({ answers: [], cancelled: false, timedOut: true });
+    expect(TIMEOUT_MESSAGE).toContain('Keep going rather than stopping to wait');
+    expect(TIMEOUT_MESSAGE).toContain('recommended option');
+    expect(TIMEOUT_MESSAGE).not.toContain('does not grant approval');
+    expect(TIMEOUT_MESSAGE).not.toContain('ask again later');
+  });
+
+  it('uses a configured timeoutMessage from ask-user-question.json when set', async () => {
+    writeConfig({ timeoutMessage: 'Away from keyboard. Pick option 1 and continue.' });
+    const { result, mounted } = openDialog();
+    await mounted;
+    await vi.advanceTimersByTimeAsync(QUESTION_TIMEOUT_MS);
+    const r = await result;
+    expect(r.content[0]).toEqual({ type: 'text', text: 'Away from keyboard. Pick option 1 and continue.' });
+    expect(r.details).toEqual({ answers: [], cancelled: false, timedOut: true });
+  });
+
+  it('falls back to TIMEOUT_MESSAGE when configured timeoutMessage is blank', async () => {
+    writeConfig({ timeoutMessage: '   ' });
     const { result, mounted } = openDialog();
     await mounted;
     await vi.advanceTimersByTimeAsync(QUESTION_TIMEOUT_MS);

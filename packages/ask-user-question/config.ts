@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
+import { TIMEOUT_MESSAGE } from './afk-timeout.js';
 
 /** Model-facing text overrides (vendored from @juicesharp/rpiv-config). */
 export interface GuidanceFields {
@@ -54,6 +55,11 @@ export interface AskUserQuestionConfig {
    * key spec in the `collapseKey` format, e.g. `"ctrl+n"`.
    */
   notesKey?: string | undefined;
+  /**
+   * Fork: message returned to the model when the AFK timeout fires. Replaces the built-in
+   * default when set to a non-empty string; blank or non-string values fall back to the default.
+   */
+  timeoutMessage?: string | undefined;
 }
 
 // Named keys accepted by pi-tui's `matchesKey` (keys.js switch on the parsed base key).
@@ -115,6 +121,12 @@ export function resolveNotesKey(config: Pick<AskUserQuestionConfig, 'notesKey'>)
   if ([...raw].length === 1) return raw;
   const spec = raw.toLowerCase();
   return isValidCollapseKeySpec(spec) && !NOTES_KEY_RESERVED.has(spec) ? spec : DEFAULT_NOTES_KEY;
+}
+
+/** Fork: resolves `timeoutMessage` from config, falling back to `TIMEOUT_MESSAGE` on blank/invalid values. */
+export function resolveTimeoutMessage(config: Pick<AskUserQuestionConfig, 'timeoutMessage'>): string {
+  const raw = typeof config.timeoutMessage === 'string' ? config.timeoutMessage.trim() : '';
+  return raw.length > 0 ? raw : TIMEOUT_MESSAGE;
 }
 
 /** A single-character notes key shows as configured (`n`, not `N`); a spec is display-cased. */
