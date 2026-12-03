@@ -31,6 +31,7 @@ import {
   type Classifier,
   classifyBool,
   findClassifier,
+  recordUsage,
   selectSideModel,
   withSessionFallback,
 } from '@nicknisi/pi-shared';
@@ -323,6 +324,7 @@ export default function headsUp(pi: ExtensionAPI) {
           { systemPrompt, messages: [{ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() }] },
           { cacheRetention: 'none', sessionId: uuidv7(), signal },
         );
+        recordUsage(pi, 'heads-up', reply);
         if (reply.stopReason === 'error') throw new Error(reply.errorMessage ?? 'request failed');
         return reply;
       },

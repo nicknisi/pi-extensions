@@ -1,4 +1,27 @@
-import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { AssistantMessage } from '@earendil-works/pi-ai';
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+
+/**
+ * Count a side request in the session's cost and stats with `pi.appendUsage` (pi >= 1.8; a no-op
+ * before). Never throws: the session may have been replaced while the request ran.
+ */
+export function recordUsage(
+  pi: Pick<ExtensionAPI, 'appendUsage'>,
+  kind: string,
+  message: Pick<AssistantMessage, 'provider' | 'model' | 'responseModel' | 'usage'>,
+): void {
+  if (!message.usage?.totalTokens && !message.usage?.cost?.total) return;
+  try {
+    pi.appendUsage?.({
+      kind,
+      provider: message.provider,
+      model: message.responseModel ?? message.model,
+      usage: message.usage,
+    });
+  } catch {
+    // A stale pi (session replaced mid-request) throws; the cost goes unrecorded.
+  }
+}
 
 /** Choose an available optional chat model, otherwise the current session model. */
 export async function selectSideModel(

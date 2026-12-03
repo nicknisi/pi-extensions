@@ -38,6 +38,7 @@ import type {
   ModelRegistry,
   ModelRuntime,
   SessionManager,
+  UsageRecord,
 } from '@earendil-works/pi-coding-agent';
 import { Type, type TSchema } from 'typebox';
 import { Value } from 'typebox/value';
@@ -434,6 +435,23 @@ function addMessageUsage(usage: SpawnUsage, message: any): void {
   }
 }
 
+/** Sum an assistant message's usage into its provider/model's record, for pi.appendUsage on settle. */
+function addModelUsage(byModel: Map<string, UsageRecord>, kind: string, note: string, message: any): void {
+  if (message?.role !== 'assistant' || !message.usage) return;
+  const provider = String(message.provider);
+  const model = String(message.responseModel ?? message.model);
+  const prev = byModel.get(`${provider}/${model}`);
+  if (!prev) {
+    byModel.set(`${provider}/${model}`, { kind, note, provider, model, usage: structuredClone(message.usage) });
+    return;
+  }
+  const sum = (into: Record<string, unknown>, from: Record<string, unknown>) => {
+    for (const [k, v] of Object.entries(from)) if (typeof v === 'number') into[k] = Number(into[k] ?? 0) + v;
+  };
+  sum(prev.usage as unknown as Record<string, unknown>, message.usage);
+  sum(prev.usage.cost as unknown as Record<string, unknown>, message.usage.cost ?? {});
+}
+
 function sumUsage(messages: readonly any[]): SpawnUsage {
   const usage: SpawnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   for (const message of messages) addMessageUsage(usage, message);
@@ -733,6 +751,11 @@ export function createSubagentRuntime(options: {
    * runtime over the user's auth/models config.
    */
   parent?: () => SubagentParent | undefined;
+  /**
+   * Receives each run's usage, one record per provider/model, when the run settles.
+   * Pass `(record) => pi.appendUsage?.(record)` so the parent session's cost counts it (pi >= 1.8).
+   */
+  appendUsage?: (record: UsageRecord) => void;
 }): SubagentRuntime {
   const namespace = options.namespace;
   const maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
@@ -1136,6 +1159,9 @@ export function createSubagentRuntime(options: {
     let responseStarted = false;
     const transcript: TranscriptEntry[] = [];
     const liveUsage: SpawnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    // From message_end, not session.messages, so a resumed run doesn't count its first attempt again.
+    const modelUsage = new Map<string, UsageRecord>();
+    const usageNote = opts.agent ? `${namespace}: ${opts.agent}` : namespace;
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       // Typed narrowing: a pi event rename fails the build here instead of
       // silently disabling budget enforcement.
@@ -1178,6 +1204,7 @@ export function createSubagentRuntime(options: {
         }
         case 'message_end': {
           addMessageUsage(liveUsage, event.message);
+          addModelUsage(modelUsage, 'subagent', usageNote, event.message);
           if (event.message.role === 'assistant') {
             record.usage = { ...liveUsage };
             if (opts.parentSession !== undefined) record.sessionFile ??= sessionManager.getSessionFile();
@@ -1280,6 +1307,13 @@ export function createSubagentRuntime(options: {
         if (interrupted) record.interrupted = true;
       }
       persist(record, result.text);
+      for (const usage of modelUsage.values()) {
+        try {
+          options.appendUsage?.(usage);
+        } catch {
+          // shortcut: a run that settles after its session was replaced (stale pi) goes unrecorded.
+        }
+      }
       return result;
     };
 

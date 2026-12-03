@@ -1,4 +1,4 @@
-import { selectSideModel, withSessionFallback } from '@nicknisi/pi-shared';
+import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared';
 import { uuidv7 } from '@earendil-works/pi-ai';
 import {
   buildSessionContext,
@@ -178,6 +178,7 @@ export default function (pi: ExtensionAPI) {
         },
       )
       .result();
+    recordUsage(pi, 'recap', response);
     if (signal.aborted) return '';
     // Provider/auth failures resolve with stopReason 'error'/'aborted' rather than throwing.
     if (response.stopReason === 'error' || response.stopReason === 'aborted') {

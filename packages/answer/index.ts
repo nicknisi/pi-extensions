@@ -4,6 +4,7 @@ import {
   type Classifier,
   classifyBool,
   findClassifier,
+  recordUsage,
   selectSideModel,
   withSessionFallback,
 } from '@nicknisi/pi-shared';
@@ -599,6 +600,7 @@ export default function (pi: ExtensionAPI) {
                 { systemPrompt: SYSTEM_PROMPT, messages: [userMessage] },
                 { signal: loader.signal },
               );
+              recordUsage(pi, 'answer', response);
               // complete() reports provider failures (auth, rate limit, network) in the message instead of throwing.
               if (response.stopReason === 'error')
                 throw new Error(response.errorMessage ?? 'Question extraction failed');

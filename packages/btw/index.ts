@@ -35,7 +35,7 @@ import { join, resolve } from 'node:path';
 import type { AssistantMessage, Message, ThinkingLevel } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, SessionEntry, SessionProjection, Theme } from '@earendil-works/pi-coding-agent';
 import { convertToLlm, CURRENT_SESSION_VERSION, getAgentDir, getMarkdownTheme } from '@earendil-works/pi-coding-agent';
-import { selectSideModel, withSessionFallback } from '@nicknisi/pi-shared';
+import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared';
 import { loadBtwConfig } from './config.js';
 import {
   Box,
@@ -548,8 +548,10 @@ export default function (pi: ExtensionAPI) {
                     streamed = true;
                     win.append(event.delta);
                   } else if (event.type === 'done') {
+                    recordUsage(pi, 'btw', event.message);
                     final = extractText(event.message.content);
                   } else if (event.type === 'error') {
+                    recordUsage(pi, 'btw', event.error);
                     if (event.reason === 'aborted' || signal?.aborted) return undefined;
                     throw new Error(event.error.errorMessage ?? 'Request failed');
                   }
