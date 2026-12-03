@@ -432,6 +432,7 @@ export default function workflows(pi: ExtensionAPI): void {
     maxConcurrent: workflowMaxConcurrent(),
     artifactsDir: artifactsRoot(),
     parent: () => parentCtx,
+    appendUsage: (record) => pi.appendUsage?.(record),
   });
   sweepRunArtifactsOnce(artifactsRoot());
   let swept = false;

@@ -1424,6 +1424,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     namespace: 'subagents',
     artifactsDir: artifactsRoot(),
     parent: () => parentCtx,
+    appendUsage: (record) => pi.appendUsage?.(record),
   });
   const extraProfileDirs = options.profileDirs ?? [];
 

@@ -29,13 +29,13 @@
 
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { AssistantMessage, Message, ThinkingLevel } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, SessionEntry, SessionProjection, Theme } from '@earendil-works/pi-coding-agent';
 import { convertToLlm, CURRENT_SESSION_VERSION, getAgentDir, getMarkdownTheme } from '@earendil-works/pi-coding-agent';
-import { selectSideModel, withSessionFallback } from '@nicknisi/pi-shared';
+import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared';
 import { loadBtwConfig } from './config.js';
 import {
   Box,
@@ -548,8 +548,10 @@ export default function (pi: ExtensionAPI) {
                     streamed = true;
                     win.append(event.delta);
                   } else if (event.type === 'done') {
+                    recordUsage(pi, 'btw', event.message);
                     final = extractText(event.message.content);
                   } else if (event.type === 'error') {
+                    recordUsage(pi, 'btw', event.error);
                     if (event.reason === 'aborted' || signal?.aborted) return undefined;
                     throw new Error(event.error.errorMessage ?? 'Request failed');
                   }
@@ -702,6 +704,8 @@ export function forkSessionWithThread(
   // In-memory sessions (--no-session) have no session dir; don't drop the
   // fork into the user's project via a relative path.
   const dir = sessionManager.getSessionDir() || tmpdir();
+  // pi >= 1.8 creates the session dir on first write, so it may not exist yet.
+  mkdirSync(dir, { recursive: true });
   const file = join(dir, `${iso.replace(/[:.]/g, '-')}_${header.id}.jsonl`);
   // Owner-only, exclusive create: the transcript may land in a shared /tmp.
   writeFileSync(file, [header, ...entries].map((e) => JSON.stringify(e)).join('\n') + '\n', {
