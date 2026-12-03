@@ -84,6 +84,17 @@ it('forks with a valid parentId chain, labels dropped and header fields set', ()
   expect(entries.at(-1).name).toBe('btw: why?');
 });
 
+it('creates a session dir that does not exist yet', () => {
+  tmp = mkdtempSync(join(tmpdir(), 'btw-fork-'));
+  const dir = join(tmp, 'sessions', '--proj--');
+  const file = forkSessionWithThread(
+    { getBranch: () => branch, getCwd: () => '/proj', getSessionDir: () => dir, getSessionFile: () => undefined },
+    [{ question: 'q', answer: 'a' }],
+    makeAssistant,
+  );
+  expect(dirname(file)).toBe(dir);
+});
+
 it('passes each turn index to makeAssistant so forked answers keep their own model', () => {
   const indexes: number[] = [];
   const file = forkSessionWithThread(

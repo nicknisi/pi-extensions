@@ -29,7 +29,7 @@
 
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { AssistantMessage, Message, ThinkingLevel } from '@earendil-works/pi-ai';
@@ -702,6 +702,8 @@ export function forkSessionWithThread(
   // In-memory sessions (--no-session) have no session dir; don't drop the
   // fork into the user's project via a relative path.
   const dir = sessionManager.getSessionDir() || tmpdir();
+  // pi >= 1.8 creates the session dir on first write, so it may not exist yet.
+  mkdirSync(dir, { recursive: true });
   const file = join(dir, `${iso.replace(/[:.]/g, '-')}_${header.id}.jsonl`);
   // Owner-only, exclusive create: the transcript may land in a shared /tmp.
   writeFileSync(file, [header, ...entries].map((e) => JSON.stringify(e)).join('\n') + '\n', {
