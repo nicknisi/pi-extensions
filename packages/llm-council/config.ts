@@ -134,6 +134,14 @@ function validCouncil(value: unknown, source: string): CouncilMemberUserConfig[]
   return valid.length > 0 ? valid : undefined;
 }
 
+/** Keep non-empty string fallback references; ignore malformed entries. */
+function validFallbacks(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
+    .map((entry) => entry.trim());
+}
+
 // ── Global config (shared + display) ───────────────────────────────────────
 // Loaded once at module load. Rendering uses this for shared/display settings
 // (which don't vary per project). The council lineup + exec config is resolved
@@ -210,7 +218,13 @@ export const CONFIG = {
 
 export interface ResolvedCouncil {
   member: {
-    council: { model: string; displayName?: string | undefined; label: string; systemPrompt: string }[];
+    council: {
+      model: string;
+      fallbacks: string[];
+      displayName?: string | undefined;
+      label: string;
+      systemPrompt: string;
+    }[];
     defaultSystemPrompt: string;
     tools: string[] | null;
     thinking: string | null;
@@ -220,6 +234,7 @@ export interface ResolvedCouncil {
   };
   chairman: {
     model: string;
+    fallbacks: string[];
     displayName?: string | undefined;
     systemPrompt: string;
     exposePersonas: boolean;
@@ -252,11 +267,14 @@ export function loadCouncil(cwd: string, projectTrusted: boolean): ResolvedCounc
     DEFAULT_CONFIG.MEMBER.COUNCIL
   ).map((m: CouncilMemberUserConfig, i) => ({
     model: m.model,
+    fallbacks: validFallbacks(m.fallbacks),
     displayName: m.displayName,
     label: m.label ?? String(i + 1),
     systemPrompt: m.systemPrompt ?? defaultSystemPrompt,
   }));
   const chairmanModel = pc?.model ?? gc?.model ?? DEFAULT_CONFIG.CHAIRMAN.MODEL;
+  const chairmanFallbacks =
+    pc?.fallbacks !== undefined ? validFallbacks(pc.fallbacks) : pc?.model ? [] : validFallbacks(gc?.fallbacks);
 
   return {
     member: {
@@ -275,6 +293,7 @@ export function loadCouncil(cwd: string, projectTrusted: boolean): ResolvedCounc
     },
     chairman: {
       model: chairmanModel,
+      fallbacks: chairmanFallbacks,
       displayName:
         pc?.displayName ??
         (pc?.model ? undefined : gc?.displayName) ??
@@ -316,13 +335,16 @@ export async function saveCouncilDefaults(selection: CouncilSelection): Promise<
       })),
       thinking: selection.memberThinking,
     };
+    const previousChairman =
+      typeof value.chairman?.model === 'string' && value.chairman.model.trim()
+        ? value.chairman.model
+        : DEFAULT_CONFIG.CHAIRMAN.MODEL;
+    const sameChairman = sameModelReference(previousChairman, selection.chairman);
     value.chairman = {
       ...value.chairman,
       model: selection.chairman,
-      displayName:
-        value.chairman?.model && sameModelReference(value.chairman.model, selection.chairman)
-          ? value.chairman.displayName
-          : undefined,
+      displayName: sameChairman ? value.chairman?.displayName : undefined,
+      fallbacks: sameChairman ? value.chairman?.fallbacks : undefined,
       thinking: selection.chairmanThinking,
     };
     mkdirSync(dirname(target), { recursive: true });

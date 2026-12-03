@@ -32,15 +32,19 @@ import {
   declareUnlessSearchable,
 } from '@nicknisi/pi-shared';
 import { Type } from 'typebox';
-import { CONFIG, councilConfigPath, loadCouncil, saveCouncilDefaults, type ResolvedCouncil } from './config.js';
+import { CONFIG, councilConfigPath, loadCouncil, saveCouncilDefaults } from './config.js';
 import { CouncilPicker, type PickerResult } from './picker.js';
 import {
   applySelection,
+  formatCandidateDisplay,
+  resolveCouncilLineup,
   resolveOverrides,
   restoreSelection,
   selectionFromCouncil,
   SELECTION_ENTRY,
   updateCouncilStatus,
+  type ModelCandidate,
+  type ResolvedLineup,
 } from './selection.js';
 import { applyColor, formatElapsed, getVisibleWidth } from './utils.js';
 
@@ -93,18 +97,30 @@ function statusIcon(status: MemberResult['status'], theme: Theme, spinnerFrame: 
   }
 }
 
+function noteSuffix(theme: Theme, note: string | undefined): string {
+  return note ? applyColor(theme, CONFIG.shared.status.elapsedColor, ` (${note})`) : '';
+}
+
 /** `<icon> <label> <model>` member row. */
-function memberHeader(icon: string, m: Pick<MemberResult, 'label' | 'model' | 'displayName'>, theme: Theme): string {
+function memberHeader(
+  icon: string,
+  m: Pick<MemberResult, 'label' | 'model' | 'displayName' | 'note'>,
+  theme: Theme,
+): string {
   return indentLine(
-    `${icon} ${applyColor(theme, CONFIG.member.display.labelColor, m.label)} ${applyColor(theme, CONFIG.member.display.modelColor, m.displayName ?? m.model)}`,
+    `${icon} ${applyColor(theme, CONFIG.member.display.labelColor, m.label)} ${applyColor(theme, CONFIG.member.display.modelColor, m.displayName ?? m.model)}${noteSuffix(theme, m.note)}`,
   );
 }
 
 /** `<icon> [badge] Chairman <model>` row. */
-function chairmanHeader(icon: string, c: { model: string; displayName?: string | undefined }, theme: Theme): string {
+function chairmanHeader(
+  icon: string,
+  c: { model: string; displayName?: string | undefined; note?: string | undefined },
+  theme: Theme,
+): string {
   const badge = CONFIG.chairman.display.icon ? `${CONFIG.chairman.display.icon} ` : '';
   return indentLine(
-    `${icon} ${badge}${applyColor(theme, CONFIG.chairman.display.labelColor, 'Synthesizer')} ${applyColor(theme, CONFIG.chairman.display.modelColor, c.displayName ?? c.model)}`,
+    `${icon} ${badge}${applyColor(theme, CONFIG.chairman.display.labelColor, 'Synthesizer')} ${applyColor(theme, CONFIG.chairman.display.modelColor, c.displayName ?? c.model)}${noteSuffix(theme, c.note)}`,
   );
 }
 
@@ -116,7 +132,7 @@ function tokenSuffix(theme: Theme, usage: SpawnUsage | undefined): string {
 }
 
 /** "done + elapsed + tokens" sub-line. */
-function doneLine(theme: Theme, m: { startedAt?: number; doneAt?: number; usage?: SpawnUsage }): string {
+function doneLine(theme: Theme, m: { startedAt?: number; doneAt?: number; usage?: SpawnUsage | undefined }): string {
   return `${applyColor(theme, CONFIG.shared.status.doneColor, CONFIG.shared.status.doneLabel)} ${applyColor(theme, CONFIG.shared.status.elapsedColor, formatElapsed(m.startedAt, m.doneAt))}${tokenSuffix(theme, m.usage)}`;
 }
 
@@ -295,13 +311,14 @@ interface MemberResult {
   label: string;
   model: string;
   displayName?: string | undefined;
+  note?: string | undefined;
   systemPrompt: string;
   status: 'pending' | 'working' | 'done' | 'error';
   text: string;
   error?: string;
   startedAt?: number;
   doneAt?: number;
-  usage?: SpawnUsage;
+  usage?: SpawnUsage | undefined;
 }
 
 interface CouncilDetails {
@@ -310,12 +327,13 @@ interface CouncilDetails {
   chairman?: {
     model: string;
     displayName?: string | undefined;
+    note?: string | undefined;
     status: 'pending' | 'working' | 'done' | 'error';
     text: string;
     error?: string;
     startedAt?: number;
     doneAt?: number;
-    usage?: SpawnUsage;
+    usage?: SpawnUsage | undefined;
   };
 }
 
@@ -342,11 +360,123 @@ function resolveResourceNames(kind: 'extensions' | 'skills', names: string[] | n
 
 // ── Council logic ─────────────────────────────────────────────────────────
 
+const MAX_RUNTIME_FALLBACKS = 3;
+const READ_ONLY_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
+
+function addUsage(base: SpawnUsage | undefined, next: SpawnUsage | undefined): SpawnUsage | undefined {
+  if (!base) return next;
+  if (!next) return base;
+  const cost = base.cost !== undefined || next.cost !== undefined ? (base.cost ?? 0) + (next.cost ?? 0) : undefined;
+  return {
+    inputTokens: base.inputTokens + next.inputTokens,
+    outputTokens: base.outputTokens + next.outputTokens,
+    totalTokens: base.totalTokens + next.totalTokens,
+    ...(cost !== undefined ? { cost } : {}),
+  };
+}
+
+/**
+ * Cap runtime retries while reserving slots for distinct recovery tiers
+ * (session model, working member, and explicit config fallback) when automatic
+ * same-family candidates would otherwise fill the budget.
+ */
+export function selectRuntimeFallbacks(
+  fallbacks: readonly ModelCandidate[],
+  limit = MAX_RUNTIME_FALLBACKS,
+): ModelCandidate[] {
+  if (fallbacks.length <= limit) return [...fallbacks];
+  const picked = new Set<number>();
+  for (const reason of ['session-fallback', 'member-fallback', 'config-fallback'] as const) {
+    if (picked.size >= limit) break;
+    const idx = fallbacks.findIndex((c, i) => !picked.has(i) && c.reason === reason);
+    if (idx !== -1) picked.add(idx);
+  }
+  for (let i = 0; i < fallbacks.length && picked.size < limit; i++) {
+    picked.add(i);
+  }
+  return [...picked].sort((a, b) => a - b).map((i) => fallbacks[i]!);
+}
+
+async function spawnWithFallbacks(opts: {
+  subagents: SubagentRuntime;
+  agent: string;
+  configuredModel: string;
+  primary: { model: string; displayName?: string | undefined; note?: string | undefined };
+  fallbacks: readonly ModelCandidate[];
+  spawnArgs: Omit<Parameters<SubagentRuntime['spawn']>[0], 'agent' | 'model' | 'onUsage'>;
+  target: {
+    model: string;
+    displayName?: string | undefined;
+    note?: string | undefined;
+    status: 'pending' | 'working' | 'done' | 'error';
+    text: string;
+    error?: string;
+    startedAt?: number;
+    doneAt?: number;
+    usage?: SpawnUsage | undefined;
+  };
+  defaultError: string;
+  signal: AbortSignal | undefined;
+  emit: () => void;
+}): Promise<void> {
+  const { subagents, agent, configuredModel, primary, fallbacks, spawnArgs, target, defaultError, signal, emit } = opts;
+  const attempts = [
+    primary,
+    ...selectRuntimeFallbacks(fallbacks).map((candidate) => {
+      const display = formatCandidateDisplay(configuredModel, undefined, candidate, true);
+      return { model: candidate.model, displayName: display.displayName, note: display.note };
+    }),
+  ];
+
+  let priorUsage: SpawnUsage | undefined;
+  let lastError = defaultError;
+  let lastText = '';
+
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i]!;
+    if (i > 0) {
+      target.model = attempt.model;
+      target.displayName = attempt.displayName;
+      target.note = attempt.note;
+      emit();
+    }
+    const result = await subagents.spawn({
+      ...spawnArgs,
+      agent,
+      model: attempt.model,
+      onUsage: (usage) => {
+        target.usage = addUsage(priorUsage, usage);
+        emit();
+      },
+    });
+    priorUsage = addUsage(priorUsage, result.usage);
+    target.usage = priorUsage;
+    if (result.ok) {
+      target.status = 'done';
+      target.doneAt = Date.now();
+      target.text = result.text;
+      emit();
+      return;
+    }
+    lastError = result.error || defaultError;
+    lastText = result.text || '';
+    if (signal?.aborted || result.kind === 'aborted') break;
+    // Do not repeat a prompt after a non-read-only tool (write, edit, bash, custom) already ran.
+    if (result.executedTools?.some((tool) => !READ_ONLY_TOOLS.has(tool))) break;
+  }
+
+  target.status = 'error';
+  target.doneAt = Date.now();
+  target.error = lastError;
+  target.text = lastText;
+  emit();
+}
+
 async function runCouncil(
   subagents: SubagentRuntime,
   question: string,
   cwd: string,
-  council: ResolvedCouncil,
+  council: ResolvedLineup,
   signal: AbortSignal | undefined,
   onUpdate: (details: CouncilDetails) => void,
   // The chairman synthesizes member answers; it only needs the bare question,
@@ -367,13 +497,16 @@ async function runCouncil(
       label: m.label,
       model: m.model,
       displayName: m.displayName,
+      note: m.note,
       systemPrompt: m.systemPrompt,
-      status: 'pending' as const,
+      status: m.unresolvedError ? ('error' as const) : ('pending' as const),
       text: '',
+      ...(m.unresolvedError ? { error: m.unresolvedError } : {}),
     })),
     chairman: {
       model: council.chairman.model,
       displayName: council.chairman.displayName,
+      note: council.chairman.note,
       status: 'pending',
       text: '',
     },
@@ -384,36 +517,31 @@ async function runCouncil(
   // Phase 1: Run members in parallel
   emit();
 
-  const memberPromises = details.members.map(async (m) => {
+  const memberPromises = details.members.map(async (m, i) => {
+    const plan = council.member.council[i]!;
+    if (plan.unresolvedError) return;
     m.status = 'working';
     m.startedAt = Date.now();
     emit();
-    const result = await subagents.spawn({
+    await spawnWithFallbacks({
+      subagents,
       agent: `member-${m.label}`,
-      model: m.model,
-      prompt: question,
-      systemPrompt: m.systemPrompt,
-      cwd,
-      ...(signal ? { signal } : {}),
-      ...(council.member.thinking ? { thinkingLevel: council.member.thinking } : {}),
-      ...memberSpawn,
-      onUsage: (usage) => {
-        m.usage = usage;
-        emit();
+      configuredModel: plan.configuredModel,
+      primary: { model: plan.model, displayName: plan.displayName, note: plan.note },
+      fallbacks: plan.fallbacks,
+      spawnArgs: {
+        prompt: question,
+        systemPrompt: m.systemPrompt,
+        cwd,
+        ...(signal ? { signal } : {}),
+        ...(council.member.thinking ? { thinkingLevel: council.member.thinking } : {}),
+        ...memberSpawn,
       },
+      target: m,
+      defaultError: 'Failed',
+      signal,
+      emit,
     });
-    m.usage = result.usage;
-    if (result.ok) {
-      m.status = 'done';
-      m.doneAt = Date.now();
-      m.text = result.text;
-    } else {
-      m.status = 'error';
-      m.doneAt = Date.now();
-      m.error = result.error || 'Failed';
-      m.text = result.text || '';
-    }
-    emit();
   });
 
   await Promise.all(memberPromises);
@@ -431,11 +559,42 @@ async function runCouncil(
   }
 
   // Phase 2: Run chairman
+  let chairPrimary: { model: string; displayName?: string | undefined; note?: string | undefined };
+  let chairmanFallbacks: ModelCandidate[];
+  if (council.chairman.deferredToMember) {
+    // Choose member-based chairman candidates strictly from members that succeeded.
+    const memberCandidates: ModelCandidate[] = [];
+    const seenModels = new Set<string>();
+    for (const m of successfulMembers) {
+      if (seenModels.has(m.model)) continue;
+      seenModels.add(m.model);
+      memberCandidates.push({ model: m.model, name: m.displayName, reason: 'member-fallback' });
+    }
+    const first = memberCandidates[0]!;
+    const display = formatCandidateDisplay(council.chairman.configuredModel, undefined, first);
+    chairPrimary = { model: first.model, displayName: display.displayName, note: display.note };
+    chairmanFallbacks = memberCandidates.slice(1);
+  } else {
+    chairPrimary = {
+      model: council.chairman.model,
+      displayName: council.chairman.displayName,
+      note: council.chairman.note,
+    };
+    chairmanFallbacks = [...council.chairman.fallbacks];
+    const seenChairModels = new Set([council.chairman.model, ...chairmanFallbacks.map((c) => c.model)]);
+    for (const m of successfulMembers) {
+      if (seenChairModels.has(m.model)) continue;
+      seenChairModels.add(m.model);
+      chairmanFallbacks.push({ model: m.model, name: m.displayName, reason: 'member-fallback' });
+    }
+  }
+
   // Held in a local so the mutations below don't each have to re-narrow
   // the optional `details.chairman`; both reference the same object.
   const chairman: NonNullable<CouncilDetails['chairman']> = {
-    model: council.chairman.model,
-    displayName: council.chairman.displayName,
+    model: chairPrimary.model,
+    displayName: chairPrimary.displayName,
+    note: chairPrimary.note,
     status: 'working',
     text: '',
     startedAt: Date.now(),
@@ -454,37 +613,30 @@ async function runCouncil(
   }
   chairmanPrompt += '\n---\nSynthesize a unified answer incorporating the best points from each response.';
 
-  const chairmanResult = await subagents.spawn({
+  await spawnWithFallbacks({
+    subagents,
     agent: 'chairman',
-    model: council.chairman.model,
-    prompt: chairmanPrompt,
-    systemPrompt: council.chairman.systemPrompt,
-    cwd,
-    ...(signal ? { signal } : {}),
-    ...(council.chairman.thinking ? { thinkingLevel: council.chairman.thinking } : {}),
-    tools: council.chairman.tools ?? [],
-    extensionPaths: resolveResourceNames('extensions', council.chairman.extensions, path.join('src', 'index.ts')),
-    skillPaths: resolveResourceNames('skills', council.chairman.skills, 'SKILL.md'),
-    includeContextFiles: council.chairman.contextFiles,
-    onUsage: (usage) => {
-      chairman.usage = usage;
-      emit();
+    configuredModel: council.chairman.configuredModel,
+    primary: chairPrimary,
+    fallbacks: chairmanFallbacks,
+    spawnArgs: {
+      prompt: chairmanPrompt,
+      systemPrompt: council.chairman.systemPrompt,
+      cwd,
+      ...(signal ? { signal } : {}),
+      ...(council.chairman.thinking ? { thinkingLevel: council.chairman.thinking } : {}),
+      tools: council.chairman.tools ?? [],
+      extensionPaths: resolveResourceNames('extensions', council.chairman.extensions, path.join('src', 'index.ts')),
+      skillPaths: resolveResourceNames('skills', council.chairman.skills, 'SKILL.md'),
+      includeContextFiles: council.chairman.contextFiles,
     },
+    target: chairman,
+    defaultError: 'Chairman failed',
+    signal,
+    emit,
   });
 
   signal?.throwIfAborted();
-  chairman.usage = chairmanResult.usage;
-  if (chairmanResult.ok) {
-    chairman.status = 'done';
-    chairman.doneAt = Date.now();
-    chairman.text = chairmanResult.text;
-  } else {
-    chairman.status = 'error';
-    chairman.doneAt = Date.now();
-    chairman.error = chairmanResult.error || 'Chairman failed';
-    chairman.text = chairmanResult.text || '';
-  }
-
   details.stage = 'complete';
   emit();
 
@@ -618,13 +770,16 @@ export default function (pi: ExtensionAPI) {
           return;
         }
 
-        const council = applySelection(configured, await resolveModels(selectionFromCouncil(configured), ctx));
+        const council = resolveCouncilLineup(configured, ctx);
         let question = args.trim();
         if (!question) {
+          const memberLine = council.member.council
+            .map((member) => (member.unresolvedError ? `${member.model} (unavailable)` : member.model))
+            .join(' + ');
           ctx.ui.setWidget(
             'llm-council-question',
             [
-              `Members: ${council.member.council.map((member) => member.model).join(' + ')}`,
+              `Members: ${memberLine}`,
               `Synthesizer: ${council.chairman.model}`,
               'Conversation context included · /council settings to change models',
             ],
@@ -743,7 +898,10 @@ export default function (pi: ExtensionAPI) {
       runningCalls.add(toolCallId);
       try {
         const overrides = await resolveModels(params, ctx, signal);
-        const council = applySelection(currentCouncil(ctx), overrides);
+        const council = resolveCouncilLineup(applySelection(currentCouncil(ctx), overrides), ctx, {
+          pinnedMembers: params.models !== undefined,
+          pinnedChairman: params.chairman !== undefined,
+        });
         signal?.throwIfAborted();
         return await runCouncil(subagents, params.question, ctx.cwd, council, signal, (details) => {
           const stageLabels: Record<string, string> = {

@@ -240,6 +240,8 @@ export type SpawnFailure = {
   text: string;
   usage: SpawnUsage;
   durationMs: number;
+  /** Distinct tool names that started executing before this failure, if any. */
+  executedTools?: string[] | undefined;
 };
 
 export type SpawnResult =
@@ -1134,6 +1136,7 @@ export function createSubagentRuntime(options: {
     let turnCount = 0;
     let toolCallCount = 0;
     let responseStarted = false;
+    const executedTools = new Set<string>();
     const transcript: TranscriptEntry[] = [];
     const liveUsage: SpawnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
@@ -1159,6 +1162,7 @@ export function createSubagentRuntime(options: {
             typeof (event as { toolName?: unknown }).toolName === 'string'
               ? ((event as { toolName?: string }).toolName as string)
               : 'tool';
+          executedTools.add(toolName);
           transcript.push({ kind: 'tool', label: toolName });
           if (opts.maxToolCalls !== undefined && toolCallCount > opts.maxToolCalls) {
             abortOnce(`Tool-call budget exceeded (${opts.maxToolCalls})`);
@@ -1275,6 +1279,9 @@ export function createSubagentRuntime(options: {
       if (result.ok) {
         record.status = 'completed';
       } else {
+        if (executedTools.size > 0 && result.executedTools === undefined) {
+          result = { ...result, executedTools: [...executedTools] };
+        }
         record.status = result.kind === 'aborted' ? 'aborted' : 'failed';
         record.error = result.error;
         if (interrupted) record.interrupted = true;
