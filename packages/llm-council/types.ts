@@ -64,6 +64,7 @@ export interface ChairmanDisplayUserConfig {
 
 export interface CouncilMemberUserConfig {
   model: string;
+  fallbacks?: string[];
   displayName?: string;
   label?: string;
   systemPrompt?: string;
@@ -84,6 +85,7 @@ export interface MemberUserConfig {
 
 export interface ChairmanUserConfig {
   model?: string;
+  fallbacks?: string[];
   displayName?: string;
   systemPrompt?: string;
   exposePersonas?: boolean;

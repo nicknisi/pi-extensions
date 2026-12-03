@@ -24,7 +24,7 @@ pi install npm:@nicknisi/pi-llm-council
 | `models`   | `string[]`, optional | Replace the members for this call only. At least one distinct model is required. |
 | `chairman` | `string`, optional   | Replace the chairman for this call only.                                         |
 
-Use exact `provider/model` IDs or unambiguous names. Qualified IDs must match exactly, so a missing model is never silently replaced by a newer variant. Ambiguous references open a provider/model selection dialog in interactive or RPC mode. Headless calls return an error listing the matches. Unknown models, duplicate members, and cancelled selections fail before any member starts. Per-call overrides never change session or global defaults.
+Use exact `provider/model` IDs or unambiguous names. Explicit per-call overrides stay pinned when exact, and fall back to the same-version normalized match, latest version in the family, or another authenticated provider when missing. Ambiguous unqualified references open a provider/model selection dialog in interactive or RPC mode (collapsing multiple versions on the same provider to the latest); headless calls return an error listing the matches. Unknown models, duplicate members, and cancelled selections fail before any member starts. Per-call overrides never change session or global defaults.
 
 Prompt guidance registered with the tool tells the agent to use it for complex questions that benefit from multiple perspectives, and not for simple factual questions.
 
@@ -74,7 +74,7 @@ Run `/council <question>` to start immediately with the current lineup. Bare `/c
 
 The command sends the current branch's conversation context to every member. The synthesizer gets only the bare question plus the member answers. Compaction summaries are included, rather than discarded history or other branches. Pi's text serializer shortens tool outputs and omits image data. No extra summarization call is made. Very long context can still exceed a selected model's context window.
 
-Runs reuse the selected or configured lineup without changing it or switching the main chat model. Missing or ambiguous models must be resolved before any member starts. Use `/council settings` to edit the lineup without running models.
+Runs reuse the selected or configured lineup without changing it or switching the main chat model. Configured and default entries automatically resolve to the latest available version in each model family on their configured provider (ignoring separator differences like `.` vs `-` and skipping dated snapshots or `:batch`/`:free` variants), and fall back across other authenticated providers and any explicit `fallbacks` list when a model is unavailable or errors at request time. If a configured member still cannot be resolved, it is marked failed while the remaining members run; only a lineup with zero resolvable members fails up front. An unavailable or failing chairman falls back through its fallbacks, the current session model, and finally a working member so member answers are not lost. Upgrades and fallbacks are noted inline next to the model name in the council tree. Use `/council settings` to edit the lineup without running models.
 
 Open **Members** to edit a searchable checklist. Every model available through your configured providers is searchable immediately, regardless of the session's model scope. Selected models appear first with `[x]`, followed by scoped models and the rest of the catalog. Type a model name, provider, or exact ID to filter. Space toggles the highlighted member, even while searching. Enter keeps your choices and returns to settings. Escape returns without changing the checklist's original selection.
 
@@ -117,23 +117,24 @@ No environment variables are read for configuration. (`PI_SUBAGENT_DEPTH` is set
 
 ### `member`
 
-| Key                   | Type               | Default                       | Description                                                                                                       |
-| --------------------- | ------------------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `council`             | `object[]`         | _(3 members, above)_          | Each entry: `model` (required), `label` (default: `"1"`, `"2"`, …), `displayName`, `systemPrompt` (both optional) |
-| `defaultSystemPrompt` | `string`           | _(built-in; see `config.ts`)_ | System prompt for members without their own. The built-in default forbids spawning subprocesses                   |
-| `display.labelColor`  | `string`           | `"accent"`                    | Member label color                                                                                                |
-| `display.modelColor`  | `string`           | `"dim"`                       | Model name color                                                                                                  |
-| `tools`               | `string[] \| null` | `["read","grep","find","ls"]` | Tool allowlist for member child sessions (`null`/`[]` → no tools)                                                 |
-| `thinking`            | `string \| null`   | `"medium"`                    | Thinking level (`null` → pi default)                                                                              |
-| `extensions`          | `string[] \| null` | `[]`                          | Extension names, resolved to `~/.pi/agent/extensions/<name>/src/index.ts` (`null`/`[]` → none)                    |
-| `skills`              | `string[] \| null` | `[]`                          | Skill names, resolved to `~/.pi/agent/skills/<name>/SKILL.md` (`null`/`[]` → none)                                |
-| `contextFiles`        | `boolean`          | `false`                       | Load AGENTS.md / project context files into the child session (`includeContextFiles`)                             |
+| Key                   | Type               | Default                       | Description                                                                                                                                      |
+| --------------------- | ------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `council`             | `object[]`         | _(3 members, above)_          | Each entry: `model` (required), `fallbacks` (`string[]`, optional), `label` (default: `"1"`, `"2"`, …), `displayName`, `systemPrompt` (optional) |
+| `defaultSystemPrompt` | `string`           | _(built-in; see `config.ts`)_ | System prompt for members without their own. The built-in default forbids spawning subprocesses                                                  |
+| `display.labelColor`  | `string`           | `"accent"`                    | Member label color                                                                                                                               |
+| `display.modelColor`  | `string`           | `"dim"`                       | Model name color                                                                                                                                 |
+| `tools`               | `string[] \| null` | `["read","grep","find","ls"]` | Tool allowlist for member child sessions (`null`/`[]` → no tools)                                                                                |
+| `thinking`            | `string \| null`   | `"medium"`                    | Thinking level (`null` → pi default)                                                                                                             |
+| `extensions`          | `string[] \| null` | `[]`                          | Extension names, resolved to `~/.pi/agent/extensions/<name>/src/index.ts` (`null`/`[]` → none)                                                   |
+| `skills`              | `string[] \| null` | `[]`                          | Skill names, resolved to `~/.pi/agent/skills/<name>/SKILL.md` (`null`/`[]` → none)                                                               |
+| `contextFiles`        | `boolean`          | `false`                       | Load AGENTS.md / project context files into the child session (`includeContextFiles`)                                                            |
 
 ### `chairman`
 
 | Key                  | Type               | Default                       | Description                                                        |
 | -------------------- | ------------------ | ----------------------------- | ------------------------------------------------------------------ |
 | `model`              | `string`           | `"anthropic/claude-opus-5"`   | Chairman model                                                     |
+| `fallbacks`          | `string[]`         | `[]`                          | Optional ordered fallback models tried after same-family providers |
 | `displayName`        | `string`           | `"Claude Opus 5"`             | Human-readable name shown in the UI                                |
 | `systemPrompt`       | `string`           | _(built-in; see `config.ts`)_ | Chairman system prompt (treats member answers as anonymous)        |
 | `exposePersonas`     | `boolean`          | `true`                        | Include each member's system prompt as a persona in chairman input |

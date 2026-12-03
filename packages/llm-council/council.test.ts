@@ -13,11 +13,14 @@ import {
   type Theme,
 } from '@earendil-works/pi-coding-agent';
 import { CURSOR_MARKER, getKeybindings, visibleWidth, type TUI } from '@earendil-works/pi-tui';
-import councilExtension from './index.js';
+import councilExtension, { selectRuntimeFallbacks } from './index.js';
 import { councilConfigPath, loadCouncil, saveCouncilDefaults } from './config.js';
 import { CouncilPicker, type PickerResult } from './picker.js';
 import {
   applySelection,
+  compareVersions,
+  parseModelId,
+  resolveCouncilLineup,
   resolveOverrides,
   restoreSelection,
   SELECTION_ENTRY,
@@ -279,7 +282,8 @@ describe('council selection and execution', () => {
     h.entries.push({ type: 'custom', customType: SELECTION_ENTRY, data: selection });
     runProgressDialog(h);
     await h.commands.get('council')!('', h.ctx);
-    expect(spawn).toHaveBeenCalledTimes(2);
+    // astra retries on the other authenticated provider (openai/gpt-6-astra) before failing.
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([fable, astra, apiAstra]);
     expect(h.sendMessage.mock.calls[0]![0].content).toContain('Council failed');
     expect(h.sendMessage.mock.calls[0]![0].details.members[0].error).toBe('Provider unavailable');
     spawn
@@ -302,13 +306,8 @@ describe('council selection and execution', () => {
     ).toContain('Connection lost');
   });
 
-  it('requires fixing an unavailable qualified model instead of choosing another provider or newer variant', async () => {
+  it('fails before starting when no configured member matches any available model', async () => {
     const h = harness();
-    const models = h.ctx.modelRegistry.getAvailable();
-    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue([
-      ...models,
-      { ...models[0]!, provider: 'other', id: 'openai-codex/gpt-6' },
-    ]);
     h.entries.push({
       type: 'custom',
       customType: SELECTION_ENTRY,
@@ -807,5 +806,635 @@ describe('native council picker keyboard behavior', () => {
     down(picker, 5);
     picker.handleInput('\r');
     expect(done).toHaveBeenCalledWith({ selection: defaults, saveDefault: true });
+  });
+});
+
+describe('latest version resolution and fallbacks', () => {
+  it('parses model families and compares versions across separator styles and non-semver decimals', () => {
+    expect(parseModelId('claude-fable-5-1')).toEqual(parseModelId('claude-fable-5.1'));
+    expect(parseModelId('claude-fable-5-2')).toMatchObject({ family: 'claude-fable', version: '5.2', dated: false });
+    expect(parseModelId('accounts/fireworks/models/glm-5p2')).toMatchObject({ family: 'glm', version: '5.2' });
+    expect(parseModelId('zai-org/GLM-5.3')).toMatchObject({ family: 'glm', version: '5.3' });
+    expect(parseModelId('workers-ai/@cf/zai-org/glm-5.3')).toMatchObject({ family: 'glm', version: '5.3' });
+    expect(parseModelId('claude-opus-4-5-20251101')).toMatchObject({
+      family: 'claude-opus',
+      version: '4.5',
+      dated: true,
+    });
+    expect(parseModelId('anthropic/claude-fable-5.2:batch')).toMatchObject({
+      family: 'claude-fable',
+      version: '5.2',
+      tag: ':batch',
+    });
+    expect(parseModelId('~anthropic/claude-fable-latest')).toBeNull();
+    expect(parseModelId('gpt-4o')?.family).toBe('gpt-4o');
+    expect(parseModelId('gpt-6-astra')?.family).toBe('gpt-astra');
+    expect(parseModelId('gpt-6-astra-healthcare')?.family).toBe('gpt-astra-healthcare');
+    expect(parseModelId('gpt-6-astra-pro')?.family).toBe('gpt-astra-pro');
+    expect(parseModelId('gpt-6-sol')?.family).toBe('gpt-sol');
+
+    expect(compareVersions('5.2', '5.1')).toBeGreaterThan(0);
+    expect(compareVersions('6.2', '6')).toBeGreaterThan(0);
+    expect(compareVersions('4.7', '4.20')).toBeGreaterThan(0);
+    expect(compareVersions('4.3', '4.20')).toBeGreaterThan(0);
+    expect(compareVersions('5.5', '5')).toBeGreaterThan(0);
+    expect(compareVersions('4.0', null)).toBeGreaterThan(0);
+  });
+
+  it('auto-upgrades configured members and chairman to the latest version in each family, clearing stale labels', async () => {
+    const h = harness();
+    const catalog = [
+      { provider: 'cloudflare-ai-gateway', id: 'gpt-6-astra', name: 'GPT-6 Astra' },
+      { provider: 'cloudflare-ai-gateway', id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+      { provider: 'cloudflare-ai-gateway', id: 'gpt-6.2-astra-healthcare', name: 'GPT-6.2 Astra Healthcare' },
+      { provider: 'cloudflare-ai-gateway', id: 'claude-fable-5-1', name: 'Claude Fable 5.1' },
+      { provider: 'cloudflare-ai-gateway', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+      { provider: 'cloudflare-ai-gateway', id: 'claude-fable-5-2-20260901', name: 'Claude Fable 5.2 Dated' },
+      { provider: 'openrouter', id: 'anthropic/claude-fable-5.2:batch', name: 'Claude Fable 5.2 Batch' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    writeConfig({
+      member: {
+        council: [
+          { model: 'cloudflare-ai-gateway/gpt-6-astra', displayName: 'Old Astra' },
+          { model: 'cloudflare-ai-gateway/claude-fable-5.1', displayName: 'Old Fable' },
+        ],
+      },
+      chairman: { model: 'cloudflare-ai-gateway/gpt-6-astra', displayName: 'Old Chair' },
+    });
+
+    const result = await h.run();
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([
+      'cloudflare-ai-gateway/gpt-6.2-astra',
+      'cloudflare-ai-gateway/claude-fable-5-2',
+      'cloudflare-ai-gateway/gpt-6.2-astra',
+    ]);
+    expect(result.details.members[0]).toMatchObject({
+      model: 'cloudflare-ai-gateway/gpt-6.2-astra',
+      displayName: 'GPT-6.2 Astra',
+      note: 'latest for gpt-6-astra',
+    });
+    expect(result.details.members[1]).toMatchObject({
+      model: 'cloudflare-ai-gateway/claude-fable-5-2',
+      displayName: 'Claude Fable 5.2',
+      note: 'latest for claude-fable-5.1',
+    });
+    expect(result.details.chairman).toMatchObject({
+      model: 'cloudflare-ai-gateway/gpt-6.2-astra',
+      displayName: 'GPT-6.2 Astra',
+      note: 'latest for gpt-6-astra',
+    });
+    const rendered = h.tool
+      .renderResult({ content: result.content, details: result.details }, { expanded: false }, theme, {
+        state: {},
+        keyText: () => 'ctrl+o',
+      })
+      .render(120)
+      .join('\n');
+    expect(rendered).toContain('GPT-6.2 Astra (latest for gpt-6-astra)');
+    expect(rendered).toContain('Claude Fable 5.2 (latest for claude-fable-5.1)');
+  });
+
+  it('keeps explicit per-call overrides pinned when exact and falls back only when missing', async () => {
+    const h = harness();
+    const catalog = [
+      { provider: 'cloudflare-ai-gateway', id: 'claude-fable-5-1', name: 'Claude Fable 5.1' },
+      { provider: 'cloudflare-ai-gateway', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+      { provider: 'cloudflare-ai-gateway', id: 'gpt-6-astra', name: 'GPT-6 Astra' },
+      { provider: 'cloudflare-ai-gateway', id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    // Exact pinned per-call overrides stay pinned to the requested versions.
+    await h.run({
+      models: ['cloudflare-ai-gateway/claude-fable-5-1', 'cloudflare-ai-gateway/gpt-6-astra'],
+      chairman: 'cloudflare-ai-gateway/gpt-6-astra',
+    });
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([
+      'cloudflare-ai-gateway/claude-fable-5-1',
+      'cloudflare-ai-gateway/gpt-6-astra',
+      'cloudflare-ai-gateway/gpt-6-astra',
+    ]);
+
+    // Missing separator variant matches normalized version; completely missing version jumps to latest.
+    spawn.mockClear();
+    await h.run({
+      models: ['cloudflare-ai-gateway/claude-fable-5.1', 'cloudflare-ai-gateway/gpt-5-astra'],
+      chairman: 'cloudflare-ai-gateway/gpt-6-astra',
+    });
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([
+      'cloudflare-ai-gateway/claude-fable-5-1',
+      'cloudflare-ai-gateway/gpt-6.2-astra',
+      'cloudflare-ai-gateway/gpt-6-astra',
+    ]);
+  });
+
+  it('keeps distinct versions separate when both are configured in the same family', () => {
+    const h = harness();
+    const catalog = [
+      { provider: 'anthropic', id: 'claude-fable-5-1', name: 'Claude Fable 5.1' },
+      { provider: 'anthropic', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    writeConfig({
+      member: {
+        council: [
+          { model: 'anthropic/claude-fable-5-1', label: 'Older' },
+          { model: 'anthropic/claude-fable-5-2', label: 'Newer' },
+        ],
+      },
+      chairman: { model: 'anthropic/claude-fable-5-2' },
+    });
+    const lineup = resolveCouncilLineup(loadCouncil(dir, true), h.ctx);
+    expect(lineup.member.council.map((m) => m.model)).toEqual([
+      'anthropic/claude-fable-5-1',
+      'anthropic/claude-fable-5-2',
+    ]);
+  });
+
+  it('falls back across providers and explicit config fallbacks when a configured provider is unavailable', async () => {
+    const h = harness();
+    const catalog = [
+      { provider: 'openrouter', id: 'z-ai/glm-5.3', name: 'GLM 5.3' },
+      { provider: 'baseten', id: 'zai-org/GLM-5.3', name: 'GLM 5.3' },
+      { provider: 'anthropic', id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    writeConfig({
+      member: {
+        council: [
+          { model: 'fireworks/accounts/fireworks/models/glm-5p2' },
+          { model: 'missing/custom-model', fallbacks: ['anthropic/claude-opus-5'] },
+        ],
+      },
+      chairman: { model: 'missing/chair', fallbacks: ['anthropic/claude-opus-5'] },
+    });
+
+    const result = await h.run();
+    // Direct provider (baseten) beats openrouter aggregator; explicit fallback auto-upgrades to 5-5.
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([
+      'baseten/zai-org/GLM-5.3',
+      'anthropic/claude-opus-5-5',
+      'anthropic/claude-opus-5-5',
+    ]);
+    expect(result.details.members[0]).toMatchObject({
+      displayName: 'GLM 5.3 · baseten',
+      note: 'fallback for glm-5p2',
+    });
+    expect(result.details.members[1]).toMatchObject({
+      displayName: 'Claude Opus 5.5 · anthropic',
+      note: 'fallback for custom-model',
+    });
+  });
+
+  it('skips an unresolvable member while running remaining members and falls back the chairman to the session model', async () => {
+    const h = harness();
+    const sessionModel = { provider: 'openai-codex', id: 'gpt-6-astra', name: 'GPT-6 Astra' };
+    Object.assign(h.ctx, { model: sessionModel });
+    writeConfig({
+      member: {
+        council: [
+          { model: fable, label: 'Member A' },
+          { model: 'missing/model', label: 'Member B' },
+        ],
+      },
+      chairman: { model: 'missing/chair' },
+    });
+
+    const result = await h.run();
+    expect(result.isError).toBeUndefined();
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([fable, astra]);
+    expect(result.details.members[0]!.status).toBe('done');
+    expect(result.details.members[1]).toMatchObject({
+      status: 'error',
+      model: 'missing/model',
+      error: expect.stringContaining('missing/model'),
+    });
+    expect(result.details.chairman).toMatchObject({
+      status: 'done',
+      model: astra,
+      note: 'session fallback for chair',
+    });
+  });
+
+  it('retries failed members and chairman on fallbacks at runtime without retrying aborts', async () => {
+    const h = harness();
+    const catalog = [
+      { provider: 'cloudflare-ai-gateway', id: 'gpt-6-astra', name: 'GPT-6 Astra' },
+      { provider: 'cloudflare-ai-gateway', id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+      { provider: 'openai-codex', id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+      { provider: 'anthropic', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    Object.assign(h.ctx, { model: catalog[3] });
+    writeConfig({
+      member: {
+        council: [{ model: 'cloudflare-ai-gateway/gpt-6-astra' }],
+      },
+      chairman: { model: 'cloudflare-ai-gateway/gpt-6-astra' },
+    });
+
+    // Member fails on upgraded 6.2 -> falls back to original 6 on same provider -> fails -> succeeds on openai-codex.
+    // Chairman fails on upgraded 6.2 -> succeeds on original 6 on same provider.
+    spawn
+      .mockResolvedValueOnce({
+        ok: false,
+        kind: 'crashed',
+        text: '',
+        error: '404 model not enabled on gateway',
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        kind: 'crashed',
+        text: '',
+        error: '503 gateway outage',
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: 'Member recovered',
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        kind: 'empty',
+        text: '',
+        error: '410 deprecated',
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: 'Synthesized after fallback',
+        usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 },
+      });
+
+    const result = await h.run();
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]!.text).toBe('Synthesized after fallback');
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([
+      'cloudflare-ai-gateway/gpt-6.2-astra',
+      'cloudflare-ai-gateway/gpt-6-astra',
+      'openai-codex/gpt-6.2-astra',
+      'cloudflare-ai-gateway/gpt-6.2-astra',
+      'cloudflare-ai-gateway/gpt-6-astra',
+    ]);
+    expect(result.details.members[0]).toMatchObject({
+      status: 'done',
+      model: 'openai-codex/gpt-6.2-astra',
+      displayName: 'GPT-6.2 Astra · openai-codex',
+      note: 'retry fallback for gpt-6-astra',
+    });
+    expect(result.details.chairman).toMatchObject({
+      status: 'done',
+      model: 'cloudflare-ai-gateway/gpt-6-astra',
+      note: 'retry fallback',
+    });
+
+    // Aborted spawns must never retry on fallbacks.
+    spawn.mockReset().mockResolvedValue({ ok: false, kind: 'aborted', text: '', error: 'Aborted by caller' });
+    const aborted = await h.run();
+    expect(aborted.isError).toBe(true);
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back a failing chairman to the session model or a successful member so member answers are kept', async () => {
+    const h = harness();
+    const catalog = [
+      { provider: 'anthropic', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+      { provider: 'openai', id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    writeConfig({
+      member: { council: [{ model: 'anthropic/claude-fable-5-2' }] },
+      chairman: { model: 'openai/gpt-6.2-astra' },
+    });
+    spawn
+      .mockResolvedValueOnce({ ok: true, text: 'Member answer' })
+      .mockResolvedValueOnce({ ok: false, kind: 'crashed', text: '', error: 'Quota exceeded' })
+      .mockResolvedValueOnce({ ok: true, text: 'Recovered via member model' });
+
+    const result = await h.run();
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]!.text).toBe('Recovered via member model');
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([
+      'anthropic/claude-fable-5-2',
+      'openai/gpt-6.2-astra',
+      'anthropic/claude-fable-5-2',
+    ]);
+  });
+
+  it('reserves the final chairman retry slot for the session model even when many same-family providers fail', async () => {
+    const h = harness();
+    const catalog = [
+      { provider: 'cloudflare-ai-gateway', id: 'gpt-6-astra', name: 'GPT-6 Astra' },
+      { provider: 'cloudflare-ai-gateway', id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+      { provider: 'openai', id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+      { provider: 'openai-codex', id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+      { provider: 'openrouter', id: 'openai/gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+      { provider: 'cloudflare-google', id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    Object.assign(h.ctx, { model: catalog[5] });
+    writeConfig({
+      member: { council: [{ model: 'cloudflare-google/gemini-4-neon' }] },
+      chairman: { model: 'cloudflare-ai-gateway/gpt-6-astra' },
+    });
+    spawn
+      .mockResolvedValueOnce({ ok: true, text: 'Member answer' })
+      .mockResolvedValueOnce({ ok: false, kind: 'crashed', text: '', error: 'Outage 1' })
+      .mockResolvedValueOnce({ ok: false, kind: 'crashed', text: '', error: 'Outage 2' })
+      .mockResolvedValueOnce({ ok: false, kind: 'crashed', text: '', error: 'Outage 3' })
+      .mockResolvedValueOnce({ ok: true, text: 'Synthesized on session model' });
+
+    const result = await h.run();
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]!.text).toBe('Synthesized on session model');
+    expect(spawn.mock.calls.at(-1)![0].model).toBe('cloudflare-google/gemini-4-neon');
+  });
+
+  it('upgrades duplicate-model personas together, supports -latest aliases, and collapses versions in overrides', async () => {
+    const h = harness();
+    const catalog = [
+      { provider: 'anthropic', id: 'claude-fable-5-1', name: 'Claude Fable 5.1' },
+      { provider: 'anthropic', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+      { provider: 'cloudflare-google', id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
+      { provider: 'cloudflare-google', id: 'gemini-flash-latest', name: 'Gemini Flash Latest' },
+      { provider: 'openai-codex', id: 'gpt-6-astra', name: 'GPT-6 Astra' },
+      { provider: 'openai-codex', id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+      { provider: 'openai', id: 'gpt-6-astra', name: 'GPT-6 Astra' },
+      { provider: 'openai', id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    writeConfig({
+      member: {
+        council: [
+          { model: 'anthropic/claude-fable-5-1', label: 'Optimist', systemPrompt: 'Argue for.' },
+          { model: 'anthropic/claude-fable-5-1', label: 'Skeptic', systemPrompt: 'Argue against.' },
+          { model: 'cloudflare-google/gemini-flash-latest', label: 'Fast' },
+        ],
+      },
+      chairman: { model: 'anthropic/claude-fable-latest' },
+    });
+    const lineup = resolveCouncilLineup(loadCouncil(dir, true), h.ctx);
+    expect(lineup.member.council.map((m) => m.model)).toEqual([
+      'anthropic/claude-fable-5-2',
+      'anthropic/claude-fable-5-2',
+      'cloudflare-google/gemini-flash-latest',
+    ]);
+    // Virtual -latest ref not in catalog resolves to latest concrete version.
+    expect(lineup.chairman.model).toBe('anthropic/claude-fable-5-2');
+
+    // Unqualified override collapses multiple versions per provider to the latest per provider.
+    expect(await resolveOverrides({ models: ['Claude Fable'] }, h.ctx)).toEqual({
+      models: ['anthropic/claude-fable-5-2'],
+    });
+    h.select.mockResolvedValue('openai-codex/gpt-6.2-astra');
+    expect(await resolveOverrides({ models: ['Astra'] }, h.ctx)).toEqual({
+      models: ['openai-codex/gpt-6.2-astra'],
+    });
+    expect(h.select).toHaveBeenCalledWith(
+      expect.any(String),
+      ['openai-codex/gpt-6.2-astra', 'openai/gpt-6.2-astra'],
+      undefined,
+    );
+  });
+
+  it('preserves fallbacks across config loads, project overrides, and saveCouncilDefaults', async () => {
+    writeConfig({
+      member: {
+        council: [{ model: fable, fallbacks: ['openai-codex/gpt-6-astra'], systemPrompt: 'Keep me.' }],
+      },
+      chairman: { model: fable, fallbacks: ['openai-codex/gpt-6-astra'] },
+    });
+    expect(loadCouncil(dir, true).member.council[0]!.fallbacks).toEqual(['openai-codex/gpt-6-astra']);
+    expect(loadCouncil(dir, true).chairman.fallbacks).toEqual(['openai-codex/gpt-6-astra']);
+
+    await saveCouncilDefaults({ ...selection, models: [fable], chairman: fable });
+    expect(loadCouncil(dir, true).member.council[0]!.fallbacks).toEqual(['openai-codex/gpt-6-astra']);
+    expect(loadCouncil(dir, true).chairman.fallbacks).toEqual(['openai-codex/gpt-6-astra']);
+
+    // Saving a different global chairman clears stale fallbacks instead of keeping the old list.
+    await saveCouncilDefaults({ ...selection, models: [fable], chairman: astra });
+    expect(loadCouncil(dir, true).chairman.fallbacks).toEqual([]);
+
+    // Project chairman model override without fallbacks resets global chairman fallbacks.
+    writeConfig({ chairman: { model: fable, fallbacks: ['openai/gpt-6-astra'] } });
+    writeConfig({ chairman: { model: astra } }, join(dir, '.pi/configs/llm-council.json'));
+    expect(loadCouncil(dir, true).chairman.fallbacks).toEqual([]);
+  });
+
+  it('addresses review edge cases: retry budget reservation, write-tool retry guard, partial text, and deferred member chairman', async () => {
+    // 1. selectRuntimeFallbacks keeps config-fallback for members and both session + member for chairman.
+    const memberFallbacks = selectRuntimeFallbacks([
+      { model: 'p1/m', reason: 'exact' },
+      { model: 'p2/m', reason: 'provider-fallback' },
+      { model: 'p3/m', reason: 'provider-fallback' },
+      { model: 'p4/cfg', reason: 'config-fallback' },
+    ]);
+    expect(memberFallbacks.map((c) => c.model)).toEqual(['p1/m', 'p2/m', 'p4/cfg']);
+
+    const chairFallbacks = selectRuntimeFallbacks([
+      { model: 'p2/c', reason: 'provider-fallback' },
+      { model: 'p3/cfg', reason: 'config-fallback' },
+      { model: 'p4/sess', reason: 'session-fallback' },
+      { model: 'p5/mem', reason: 'member-fallback' },
+    ]);
+    expect(chairFallbacks.map((c) => c.model)).toEqual(['p3/cfg', 'p4/sess', 'p5/mem']);
+
+    // 2. Writable-tool execution stops runtime retries; read-only tool execution still retries.
+    const h = harness();
+    const catalog = [
+      { provider: 'anthropic', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+      { provider: 'openrouter', id: 'anthropic/claude-fable-5.2', name: 'Claude Fable 5.2' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    writeConfig({
+      member: { council: [{ model: 'anthropic/claude-fable-5-2' }], tools: ['read', 'write'] },
+      chairman: { model: 'anthropic/claude-fable-5-2' },
+    });
+    spawn.mockReset().mockResolvedValueOnce({
+      ok: false,
+      kind: 'crashed',
+      text: '',
+      error: 'Provider died after write',
+      executedTools: ['read', 'write'],
+    });
+    const blocked = await h.run();
+    expect(blocked.isError).toBe(true);
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    // Read-only tool execution is safe to retry on fallback.
+    spawn
+      .mockReset()
+      .mockResolvedValueOnce({
+        ok: false,
+        kind: 'crashed',
+        text: '',
+        error: 'Provider died after read',
+        executedTools: ['read'],
+      })
+      .mockResolvedValueOnce({ ok: true, text: 'Recovered after read' })
+      .mockResolvedValueOnce({ ok: true, text: 'Synthesized' });
+    const retried = await h.run();
+    expect(retried.isError).toBeUndefined();
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([
+      'anthropic/claude-fable-5-2',
+      'openrouter/anthropic/claude-fable-5.2',
+      'anthropic/claude-fable-5-2',
+    ]);
+
+    // 3. Partial synthesis text from attempt A is not attributed to attempt B when B fails empty.
+    spawn
+      .mockReset()
+      .mockResolvedValueOnce({ ok: true, text: 'Member answer' })
+      .mockResolvedValueOnce({ ok: false, kind: 'crashed', text: 'Partial from A', error: 'Error A' })
+      .mockResolvedValueOnce({ ok: false, kind: 'empty', text: '', error: 'Error B' });
+    const partialCheck = await h.run();
+    expect(partialCheck.isError).toBe(true);
+    expect(partialCheck.details.chairman).toMatchObject({
+      model: 'openrouter/anthropic/claude-fable-5.2',
+      error: 'Error B',
+      text: '',
+    });
+    expect(partialCheck.content[0]!.text).not.toContain('Partial from A');
+
+    // 4. Deferred member-based chairman selects directly from successfulMembers, skipping failed members.
+    const fiveModels = [
+      { provider: 'p1', id: 'alpha', name: 'Alpha' },
+      { provider: 'p2', id: 'beta', name: 'Beta' },
+      { provider: 'p3', id: 'gamma', name: 'Gamma' },
+      { provider: 'p4', id: 'delta', name: 'Delta' },
+      { provider: 'p5', id: 'epsilon', name: 'Epsilon' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(fiveModels as never);
+    writeConfig({
+      member: {
+        council: fiveModels.map((m) => ({ model: `${m.provider}/${m.id}` })),
+      },
+      chairman: { model: 'missing/chair' },
+    });
+    spawn.mockReset().mockImplementation(async ({ model }) => {
+      if (model === 'p5/epsilon') return { ok: true, text: 'Working answer' };
+      return { ok: false, kind: 'crashed', text: '', error: 'Down' };
+    });
+    const deferred = await h.run();
+    expect(deferred.isError).toBeUndefined();
+    expect(deferred.details.chairman?.model).toBe('p5/epsilon');
+    // Only 5 member spawns + 1 chairman spawn on p5/epsilon (never tried failed p1..p4 as chairman).
+    expect(spawn).toHaveBeenCalledTimes(6);
+    expect(spawn.mock.calls.filter(([args]) => args.agent === 'chairman').map(([args]) => args.model)).toEqual([
+      'p5/epsilon',
+    ]);
+  });
+
+  it('excludes dated snapshots and tagged variants from automatic/fuzzy searches, reserves dot-spelled newer slots, and respects slash IDs & bare version pins', async () => {
+    const h = harness();
+    const catalog = [
+      { provider: 'prov-a', id: 'claude-fable-5-2-20260901', name: 'Claude Fable 5.2 Dated' },
+      { provider: 'prov-b', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+      { provider: 'openrouter', id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 Free' },
+      { provider: 'openrouter', id: 'z-ai/glm-5.3', name: 'GLM 5.3' },
+      { provider: 'baseten', id: 'zai-org/GLM-5.3', name: 'GLM 5.3' },
+      { provider: 'cloudflare-ai-gateway', id: 'claude-fable-5-1', name: 'Claude Fable 5.1' },
+      { provider: 'cloudflare-ai-gateway', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+      { provider: 'atlas', id: 'atlas-5-1', name: 'Atlas 5.1' },
+      { provider: 'atlas', id: 'atlas-5.1.2', name: 'Atlas 5.1.2' },
+    ];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+
+    // 1. Dated snapshot excluded from automatic family search; crosses to non-dated prov-b, while explicit exact dated still works.
+    writeConfig({
+      member: {
+        council: [{ model: 'prov-a/claude-fable-5-1' }, { model: 'prov-a/claude-fable-5-2-20260901' }],
+      },
+      chairman: { model: 'prov-b/claude-fable-5-2' },
+    });
+    const datedLineup = resolveCouncilLineup(loadCouncil(dir, true), h.ctx);
+    expect(datedLineup.member.council[0]!.model).toBe('prov-b/claude-fable-5-2');
+    expect(datedLineup.member.council[0]!.fallbacks.some((f) => f.model.includes('20260901'))).toBe(false);
+    expect(datedLineup.member.council[1]!.model).toBe('prov-a/claude-fable-5-2-20260901');
+
+    // 2. Fuzzy fallback rejects implicit :free variant in both overrides and configured lineups.
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue([
+      { provider: 'openrouter', id: 'z-ai/glm-5.3:free', name: 'GLM 5.3 Free' },
+    ] as never);
+    await expect(resolveOverrides({ models: ['glm-5.3'] }, h.ctx)).rejects.toThrow('/login');
+    writeConfig({ member: { council: [{ model: 'glm-5.3' }] }, chairman: { model: 'glm-5.3' } });
+    expect(() => resolveCouncilLineup(loadCouncil(dir, true), h.ctx)).toThrow('/login');
+    expect(await resolveOverrides({ models: ['glm-5.3:free'] }, h.ctx)).toEqual({
+      models: ['openrouter/z-ai/glm-5.3:free'],
+    });
+
+    // Restore full catalog for remaining checks.
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+
+    // 3. Newer member spelled with '.' reserves its slot so older member does not collide onto it.
+    writeConfig({
+      member: {
+        council: [
+          { model: 'cloudflare-ai-gateway/claude-fable-5-1', label: 'Older' },
+          { model: 'cloudflare-ai-gateway/claude-fable-5.2', label: 'Newer' },
+        ],
+      },
+      chairman: { model: 'cloudflare-ai-gateway/claude-fable-5.2' },
+    });
+    const sepLineup = resolveCouncilLineup(loadCouncil(dir, true), h.ctx);
+    expect(sepLineup.member.council.map((m) => m.model)).toEqual([
+      'cloudflare-ai-gateway/claude-fable-5-1',
+      'cloudflare-ai-gateway/claude-fable-5-2',
+    ]);
+
+    // 4. Exact registry model.id containing a slash resolves directly instead of falling back cross-provider,
+    // both in explicit per-call overrides and in configured lineups.
+    expect(await resolveOverrides({ models: ['z-ai/glm-5.3'] }, h.ctx)).toEqual({
+      models: ['openrouter/z-ai/glm-5.3'],
+    });
+    writeConfig({
+      member: { council: [{ model: 'z-ai/glm-5.3' }] },
+      chairman: { model: 'z-ai/glm-5.3' },
+    });
+    const slashLineup = resolveCouncilLineup(loadCouncil(dir, true), h.ctx);
+    expect(slashLineup.member.council[0]!.model).toBe('openrouter/z-ai/glm-5.3');
+    expect(slashLineup.chairman.model).toBe('openrouter/z-ai/glm-5.3');
+
+    // 5. Bare versioned override prefers normalized equivalent (atlas-5-1) over longer prefix match (atlas-5.1.2).
+    expect(await resolveOverrides({ models: ['atlas-5.1'] }, h.ctx)).toEqual({
+      models: ['atlas/atlas-5-1'],
+    });
+  });
+
+  it('runs /council with upgraded and partially unavailable members, showing both in the question widget', async () => {
+    const h = harness();
+    const catalog = [{ provider: 'cloudflare-ai-gateway', id: 'claude-fable-5-2', name: 'Claude Fable 5.2' }];
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog as never);
+    writeConfig({
+      member: {
+        council: [{ model: 'cloudflare-ai-gateway/claude-fable-5.1' }, { model: 'missing/model' }],
+      },
+      chairman: { model: 'missing/chair' },
+    });
+    h.editor.mockResolvedValue('Should we ship?');
+    runProgressDialog(h);
+
+    await h.commands.get('council')!('', h.ctx);
+    expect(h.setWidget).toHaveBeenCalledWith(
+      'llm-council-question',
+      [
+        'Members: cloudflare-ai-gateway/claude-fable-5-2 + missing/model (unavailable)',
+        'Synthesizer: cloudflare-ai-gateway/claude-fable-5-2',
+        'Conversation context included · /council settings to change models',
+      ],
+      { placement: 'belowEditor' },
+    );
+    expect(spawn.mock.calls.map(([args]) => args.model)).toEqual([
+      'cloudflare-ai-gateway/claude-fable-5-2',
+      'cloudflare-ai-gateway/claude-fable-5-2',
+    ]);
+    expect(h.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        customType: 'llm-council-result',
+        content: expect.stringContaining('1 member(s) failed'),
+      }),
+    );
   });
 });
