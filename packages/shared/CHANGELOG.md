@@ -1,5 +1,15 @@
 # @nicknisi/pi-shared
 
+## 0.13.0
+
+### Minor Changes
+
+- 51af509: Count side model calls in the session's cost. On pi 1.8+, subagent, workflow and council runs, plus the model calls behind answer, session-name, heads-up, btw, recap, handoff and the goal evaluator, record their usage with `pi.appendUsage()`, so pi's footer cost and `/session` stats include them. Older pi is unaffected. shared adds `recordUsage()` and an `appendUsage` option on `createSubagentRuntime`.
+
+### Patch Changes
+
+- 7f8fc08: Auto-resolve configured and default council members and chairman to the latest available version in each model family (normalizing `.` vs `-` separators and skipping dated snapshots or `:batch`/`:free` variants), while keeping explicit per-call overrides pinned unless missing. Add fallback chains across authenticated providers, explicit `fallbacks` lists in config, graceful partial runs when individual members cannot be resolved, chairman fallback to the session model or a working member, and runtime fallback retries on non-abort provider errors (stopping retries if a non-read-only tool already executed, using `executedTools` now reported on `SpawnFailure`).
+
 ## 0.12.0
 
 ### Minor Changes
