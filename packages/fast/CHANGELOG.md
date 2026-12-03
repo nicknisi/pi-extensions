@@ -1,5 +1,13 @@
 # @nicknisi/pi-fast
 
+## 0.5.1
+
+### Patch Changes
+
+- Updated dependencies [51af509]
+- Updated dependencies [7f8fc08]
+  - @nicknisi/pi-shared@0.13.0
+
 ## 0.5.0
 
 ### Minor Changes

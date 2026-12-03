@@ -1,5 +1,15 @@
 # @nicknisi/pi-btw
 
+## 0.3.8
+
+### Patch Changes
+
+- 51af509: Count side model calls in the session's cost. On pi 1.8+, subagent, workflow and council runs, plus the model calls behind answer, session-name, heads-up, btw, recap, handoff and the goal evaluator, record their usage with `pi.appendUsage()`, so pi's footer cost and `/session` stats include them. Older pi is unaffected. shared adds `recordUsage()` and an `appendUsage` option on `createSubagentRuntime`.
+- 51af509: Create the session folder before writing a fork. pi 1.8 no longer creates it when a session is opened, so forking a session opened with `pi --session <path>` (or continued in another cwd) failed with ENOENT.
+- Updated dependencies [51af509]
+- Updated dependencies [7f8fc08]
+  - @nicknisi/pi-shared@0.13.0
+
 ## 0.3.7
 
 ### Patch Changes
