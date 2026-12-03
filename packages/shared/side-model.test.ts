@@ -1,6 +1,28 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it, vi } from 'vitest';
-import { selectSideModel, withSessionFallback } from './side-model.js';
+import { recordUsage, selectSideModel, withSessionFallback } from './side-model.js';
+
+describe('recordUsage', () => {
+  const usage = { input: 3, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 5, cost: { total: 0.01 } } as any;
+  const message = { provider: 'p', model: 'alias', responseModel: 'served', usage };
+
+  it('appends the served model and usage', () => {
+    const appendUsage = vi.fn();
+    recordUsage({ appendUsage }, 'recap', message);
+    expect(appendUsage).toHaveBeenCalledWith({ kind: 'recap', provider: 'p', model: 'served', usage });
+  });
+
+  it('skips empty usage, pi without appendUsage, and a stale pi', () => {
+    const appendUsage = vi.fn();
+    recordUsage({ appendUsage }, 'k', { ...message, usage: { ...usage, totalTokens: 0, cost: { total: 0 } } });
+    expect(appendUsage).not.toHaveBeenCalled();
+    expect(() => recordUsage({} as any, 'k', message)).not.toThrow();
+    const stale = () => {
+      throw new Error('stale');
+    };
+    expect(() => recordUsage({ appendUsage: stale }, 'k', message)).not.toThrow();
+  });
+});
 
 describe('selectSideModel', () => {
   const current = { provider: 'session', id: 'current' };

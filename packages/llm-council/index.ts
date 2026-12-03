@@ -506,7 +506,11 @@ export default function (pi: ExtensionAPI) {
   bindPiSdk(piSdk);
   // Members may sit on runtime-registered providers; children need the parent's registry.
   let parentCtx: ExtensionContext | undefined;
-  const subagents = createSubagentRuntime({ namespace: 'llm-council', parent: () => parentCtx });
+  const subagents = createSubagentRuntime({
+    namespace: 'llm-council',
+    parent: () => parentCtx,
+    appendUsage: (record) => pi.appendUsage?.(record),
+  });
   // Parallel tool calls must not replace one another's model-selection dialogs.
   let modelSelections = Promise.resolve();
   const resolveModels = (

@@ -54,6 +54,7 @@ import {
   classifyBool,
   DEFAULT_CLASSIFIERS,
   findClassifier,
+  recordUsage,
   selectSideModel,
   withSessionFallback,
 } from '@nicknisi/pi-shared';
@@ -504,6 +505,7 @@ export default function sessionNameExtension(pi: ExtensionAPI): void {
             { systemPrompt, messages: [userMessage] },
             { signal: controller.signal },
           );
+          recordUsage(pi, 'session-name', response);
           if (response.stopReason === 'error') throw new Error(response.errorMessage ?? 'request failed');
           return response;
         },

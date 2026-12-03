@@ -364,6 +364,17 @@ async function evaluateGoal(ctx: ExtensionContext, condition: string, signal: Ab
           )
           .result(),
       ]);
+      try {
+        // pi >= 1.8: count the evaluator call in the session's cost.
+        api?.appendUsage?.({
+          kind: 'goal-evaluator',
+          provider: message.provider,
+          model: message.responseModel ?? message.model,
+          usage: message.usage,
+        });
+      } catch {
+        // A stale pi (session replaced mid-evaluation) throws; don't let that change the verdict.
+      }
       if (message.stopReason === 'error' || message.stopReason === 'aborted' || message.stopReason === 'length') {
         throw new Error(message.errorMessage || `Evaluator stopped: ${message.stopReason}`);
       }

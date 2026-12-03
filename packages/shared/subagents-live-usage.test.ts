@@ -7,6 +7,8 @@ const assistantMessages = [
   {
     role: 'assistant',
     content: [{ type: 'text', text: 'first turn' }],
+    provider: 'prov',
+    model: 'mod',
     usage: {
       input: 10,
       output: 5,
@@ -18,6 +20,8 @@ const assistantMessages = [
   {
     role: 'assistant',
     content: [{ type: 'text', text: 'final answer' }],
+    provider: 'prov',
+    model: 'mod',
     usage: {
       input: 12,
       output: 3,
@@ -116,6 +120,37 @@ describe('live subagent usage', () => {
     expect(recorded).toEqual([15, 30]);
     expect(persisted).toEqual([15, 30]);
     expect(result.usage).toEqual({ inputTokens: 22, outputTokens: 8, totalTokens: 30, cost: 0.03 });
+  });
+
+  it('appends one usage record per model when the run settles', async () => {
+    const appendUsage = vi.fn();
+    const runtime = createSubagentRuntime({ namespace: 'ns', appendUsage });
+    const result = await runtime.spawn({ prompt: 'p', agent: 'reviewer', timeoutMs: 0 });
+
+    expect(result.ok).toBe(true);
+    expect(appendUsage.mock.calls).toEqual([
+      [
+        {
+          kind: 'subagent',
+          note: 'ns: reviewer',
+          provider: 'prov',
+          model: 'mod',
+          usage: { input: 22, output: 8, totalTokens: 30, cost: { total: 0.03 } },
+        },
+      ],
+    ]);
+    // Summing must not mutate the session's own messages.
+    expect(assistantMessages[0]!.usage.totalTokens).toBe(15);
+  });
+
+  it('does not fail a run when appendUsage throws (stale pi)', async () => {
+    const runtime = createSubagentRuntime({
+      namespace: 'ns',
+      appendUsage: () => {
+        throw new Error('stale');
+      },
+    });
+    expect((await runtime.spawn({ prompt: 'p', timeoutMs: 0 })).ok).toBe(true);
   });
 
   it('does not fail a run when a progress observer throws', async () => {

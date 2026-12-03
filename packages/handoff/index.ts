@@ -165,6 +165,7 @@ export async function buildSessionChain(
 type GenerateResult = { text: string | null; error?: string };
 
 async function generatePrompt(
+  pi: ExtensionAPI,
   ctx: ExtensionCommandContext,
   conversationText: string,
   goal: string,
@@ -192,6 +193,13 @@ async function generatePrompt(
     { systemPrompt: SYSTEM_PROMPT, messages: [userMessage] },
     { signal },
   );
+  // pi >= 1.8: count the call in the session's cost.
+  pi.appendUsage?.({
+    kind: 'handoff',
+    provider: response.provider,
+    model: response.responseModel ?? response.model,
+    usage: response.usage,
+  });
 
   if (response.stopReason === 'aborted') return { text: null };
   if (response.stopReason === 'error') return { text: null, error: response.errorMessage || 'Unknown error' };
@@ -270,14 +278,14 @@ export default function (pi: ExtensionAPI) {
         result = await ctx.ui.custom<GenerateResult>((tui, theme, _kb, done) => {
           const loader = new BorderedLoader(tui, theme, `Generating handoff prompt...`);
           loader.onAbort = () => done({ text: null });
-          generatePrompt(ctx, conversationText, goal, loader.signal)
+          generatePrompt(pi, ctx, conversationText, goal, loader.signal)
             .then(done)
             .catch((err) => done(toError(err)));
           return loader;
         });
       } else {
         ctx.ui.notify('Generating handoff prompt...', 'info');
-        result = await generatePrompt(ctx, conversationText, goal, undefined).catch(toError);
+        result = await generatePrompt(pi, ctx, conversationText, goal, undefined).catch(toError);
       }
       result ??= { text: null };
 
