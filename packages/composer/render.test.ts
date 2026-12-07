@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { loadFrom, STATES } from './config.js';
 import { ansiTheme, plainTheme, renderAll, runtimeFor, SCENARIOS, stockLines } from './fixtures.js';
 import { geometry, renderEditor, renderFooter } from './render.js';
+import { activeStates, contextLeft } from './state.js';
 import { clipStats } from './layout.js';
 import { STYLES, type StyleName } from './styles.js';
 
@@ -176,5 +177,75 @@ describe('robustness', () => {
       },
     } as unknown as typeof plainTheme;
     expect(() => renderAll(cfg, SCENARIOS.idle, 80, throwing)).not.toThrow();
+  });
+});
+
+describe('context auto-compact scaling', () => {
+  const cfg = loadFrom({ slots: { footerLeft: ['context'], footerRight: [] } }).config;
+
+  function withCompaction(
+    tokens: number,
+    contextWindow: number,
+    compaction: Record<string, unknown>,
+    model = { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', provider: 'anthropic', reasoning: true },
+  ) {
+    const rt = runtimeFor(SCENARIOS.idle);
+    rt.ctx = {
+      ...rt.ctx,
+      model,
+      getContextUsage: () => ({ tokens, percent: (tokens / contextWindow) * 100, contextWindow }),
+    } as typeof rt.ctx;
+    rt.pi = {
+      ...rt.pi,
+      getSettings: () => ({ compaction }),
+    } as typeof rt.pi;
+    return rt;
+  }
+
+  it('scales percent, nearFull state, and tokens ceiling against compaction.modelOverrides', () => {
+    const compaction = {
+      enabled: true,
+      reserveTokens: 16_384,
+      modelOverrides: { 'anthropic/claude-opus-5-5': { reserveTokens: 600_000 } },
+    };
+    const mid = withCompaction(200_000, 1_000_000, compaction);
+    expect(contextLeft(mid)).toBe(50);
+    expect(renderFooter({ cfg, rt: mid, theme: plainTheme }, 80)[0]).toContain('50% ctx (200K)');
+
+    const low = withCompaction(360_000, 1_000_000, compaction);
+    expect(contextLeft(low)).toBe(10);
+    expect(activeStates(low)).toContain('nearFull');
+
+    const tokensCfg = loadFrom({
+      slots: { footerLeft: ['context'], footerRight: [] },
+      items: { context: { show: 'tokens' } },
+    }).config;
+    expect(renderFooter({ cfg: tokensCfg, rt: mid, theme: plainTheme }, 80)[0]).toContain('200K/400K');
+  });
+
+  it('uses the full context window when auto-compaction is disabled or reserveTokens is 0', () => {
+    const disabled = withCompaction(200_000, 1_000_000, {
+      enabled: false,
+      modelOverrides: { 'anthropic/claude-opus-5-5': { reserveTokens: 600_000 } },
+    });
+    expect(contextLeft(disabled)).toBe(80);
+
+    const zero = withCompaction(200_000, 1_000_000, {
+      enabled: true,
+      reserveTokens: 16_384,
+      modelOverrides: { 'anthropic/claude-opus-5-5': { reserveTokens: 0 } },
+    });
+    expect(contextLeft(zero)).toBe(80);
+  });
+
+  it('clamps to 0% when usage or reserve meets or exceeds the ceiling', () => {
+    const past = withCompaction(420_000, 1_000_000, {
+      enabled: true,
+      modelOverrides: { 'anthropic/claude-opus-5-5': { reserveTokens: 600_000 } },
+    });
+    expect(contextLeft(past)).toBe(0);
+
+    const hugeReserve = withCompaction(10_000, 200_000, { enabled: true, reserveTokens: 250_000 });
+    expect(contextLeft(hugeReserve)).toBe(0);
   });
 });
