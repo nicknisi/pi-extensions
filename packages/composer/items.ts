@@ -15,6 +15,7 @@ import {
   activeStates,
   contextColor,
   contextLeft,
+  contextLimit,
   elapsed,
   isScrolledBack,
   resolveColor,
@@ -236,7 +237,8 @@ function body(name: string, o: ItemOptions, env: ItemEnv): Body | null {
       const pctPainted = urgent ? paint(env, color, pct) : paint(env, o.color, pct);
       const short = urgent ? paint(env, color, `${left}%`) : paint(env, o.color, `${left}%`);
       if (o.show === 'tokens') {
-        const of = usage?.contextWindow ? `/${formatTokens(usage.contextWindow)}` : '';
+        const limit = usage?.contextWindow ? contextLimit(rt, usage.contextWindow) : 0;
+        const of = limit > 0 ? `/${formatTokens(limit)}` : '';
         return { forms: [paint(env, o.color, `${formatTokens(tokens)}${of}`), short] };
       }
       if (o.show === 'percent') return { forms: [pctPainted, short] };

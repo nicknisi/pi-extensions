@@ -72,11 +72,42 @@ export function createRuntime(): Runtime {
   };
 }
 
-/** Context left in percent, or undefined when pi doesn't know yet. */
+const DEFAULT_COMPACTION_RESERVE_TOKENS = 16_384;
+
+function compactionReserve(rt: Runtime): number | undefined {
+  if (typeof rt.pi?.getSettings !== 'function') return undefined;
+  let c: ReturnType<ExtensionAPI['getSettings']>['compaction'];
+  try {
+    c = rt.pi.getSettings()?.compaction;
+  } catch {
+    return undefined;
+  }
+  if (c?.enabled === false) return 0;
+  const model = rt.ctx?.model;
+  const entry = model ? c?.modelOverrides?.[`${model.provider}/${model.id}`] : undefined;
+  const reserve =
+    entry?.reserveTokens !== undefined ? entry.reserveTokens : (c?.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS);
+  return typeof reserve === 'number' && Number.isSafeInteger(reserve) && reserve >= 0 ? reserve : undefined;
+}
+
+/** Effective context ceiling: shrinks by compaction.reserveTokens when auto-compaction is on. */
+export function contextLimit(rt: Runtime, contextWindow: number): number {
+  const reserve = compactionReserve(rt);
+  if (!reserve) return contextWindow;
+  return Math.max(0, contextWindow - reserve);
+}
+
+/** Context left in percent (against the auto-compact ceiling when enabled), or undefined when unknown. */
 export function contextLeft(rt: Runtime): number | undefined {
   if (rt.preview === 'nearFull') return 8;
   const usage = rt.ctx?.getContextUsage();
   if (!usage || usage.percent == null) return undefined;
+  const reserve = compactionReserve(rt);
+  if (reserve && usage.tokens != null && usage.contextWindow > 0) {
+    const limit = usage.contextWindow - reserve;
+    if (limit <= 0) return 0;
+    return Math.max(0, Math.min(100, Math.round(100 - (usage.tokens / limit) * 100)));
+  }
   return Math.max(0, Math.round(100 - usage.percent));
 }
 
