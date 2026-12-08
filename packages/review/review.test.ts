@@ -1,0 +1,243 @@
+import { describe, expect, it } from 'vitest';
+import { review } from './review.js';
+import type { Host, Lens, RunRequest } from './types.js';
+
+const A = `diff --git a/src/a.ts b/src/a.ts
+index 1111111..2222222 100644
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -10,2 +10,3 @@
+ const a = 1;
++const b = 2;
+ return a;
+`;
+
+const B = `diff --git a/src/b.ts b/src/b.ts
+index 3333333..4444444 100644
+--- a/src/b.ts
++++ b/src/b.ts
+@@ -1 +1,2 @@
+ export const x = 1;
++export const y = 2;
+`;
+
+const p1 = (path: string, line: number, title = 'Breaks the caller'): object => ({
+  priority: 'P1',
+  path,
+  line,
+  title,
+  why: 'read the caller',
+});
+
+/** A host whose model answers by lens name: an object is sent as JSON, a string as is, an Error is thrown. */
+function fake(
+  replies: Record<string, unknown>,
+  base: Record<string, string> = {},
+): { host: Host; calls: RunRequest[] } {
+  const calls: RunRequest[] = [];
+  const host: Host = {
+    tools: ['read'],
+    readBase: async (path) => base[path],
+    run: async (request) => {
+      calls.push(request);
+      const reply = replies[request.lens] ?? { findings: [] };
+      if (reply instanceof Error) throw reply;
+      return { text: typeof reply === 'string' ? reply : JSON.stringify(reply), usage: { tokens: 100, usd: 0.01 } };
+    },
+  };
+  return { host, calls };
+}
+
+describe('review', () => {
+  it('scores a clean change 5 and says what it covered', async () => {
+    const { host, calls } = fake({});
+    const result = await review({ diff: A + B, head: 'abc' }, host);
+    expect(result).toMatchObject({
+      version: 1,
+      head: 'abc',
+      score: 5,
+      findings: [],
+      dropped: [],
+      coverage: { files: 2, reviewed: 2, cached: 0, failed: [] },
+      tools: ['read'],
+      usage: { runs: 1, tokens: 100, usd: 0.01 },
+    });
+    expect(result.files.map((file) => file.path)).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(calls.map((call) => call.lens)).toEqual(['general']);
+    expect(calls[0]?.prompt).toContain('+const b = 2;');
+    expect(calls[0]?.prompt).toContain('read-only tools: read');
+  });
+
+  it('keeps a blocker the second look confirms', async () => {
+    const { host, calls } = fake({
+      general: { findings: [p1('src/a.ts', 11)] },
+      verify: { verdicts: [{ n: 1, keep: true, why: 'lines 10-12 prove it' }] },
+    });
+    const result = await review({ diff: A + B, head: 'abc' }, host);
+    expect(result.score).toBe(3);
+    expect(result.findings).toMatchObject([
+      { priority: 'P1', path: 'src/a.ts', line: 11, check: 'lines 10-12 prove it' },
+    ]);
+    expect(result.findings[0]).not.toHaveProperty('was');
+    expect(calls.map((call) => call.lens)).toEqual(['general', 'verify']);
+    expect(calls[1]?.prompt).toContain('1. [P1] src/a.ts:11 Breaks the caller');
+  });
+
+  it('downgrades a blocker the second look rejects, and one it gives no verdict on', async () => {
+    const { host } = fake({
+      general: '```json\n' + JSON.stringify({ findings: [p1('src/a.ts', 11), p1('src/b.ts', 2)] }) + '\n```',
+      verify: { verdicts: [{ n: 1, keep: false, why: 'a matter of taste' }] },
+    });
+    const result = await review({ diff: A + B, head: 'abc' }, host);
+    expect(result.findings).toMatchObject([
+      { priority: 'P2', was: 'P1', path: 'src/a.ts', check: 'a matter of taste' },
+      { priority: 'P2', was: 'P1', path: 'src/b.ts', check: 'the second look gave no verdict' },
+    ]);
+    expect(result.score).toBe(4);
+  });
+
+  it('sets aside findings that do not point at a changed line, without asking for a second look', async () => {
+    const { host, calls } = fake({
+      general: { findings: [p1('src/a.ts', 500), p1('src/other.ts', 1), { priority: 'P9', line: 'x' }, 'junk'] },
+    });
+    const result = await review({ diff: A + B, head: 'abc' }, host);
+    expect(result.findings).toEqual([]);
+    expect(result.dropped.map((entry) => entry.reason)).toEqual([
+      'line 500 is not at a changed line',
+      'not a file under review in this change',
+      'not a file under review in this change',
+    ]);
+    expect(result.dropped[2]?.finding).toMatchObject({ priority: 'P2', path: '', line: 0, title: '(untitled)' });
+    expect(result.score).toBe(5);
+    expect(calls.map((call) => call.lens)).toEqual(['general']);
+  });
+
+  it('counts one finding for a line two lenses both report', async () => {
+    const lenses: Lens[] = [
+      { name: 'general', instructions: 'Find bugs.' },
+      { name: 'security', instructions: 'Find holes.' },
+    ];
+    const { host, calls } = fake({
+      general: { findings: [{ ...p1('src/a.ts', 11), priority: 'P2' }] },
+      security: { findings: [p1('b/src/a.ts', 11, 'Leaks the token')] },
+      verify: { verdicts: [{ n: 1, keep: true, why: 'proved' }] },
+    });
+    const result = await review({ diff: A, head: 'abc', lenses }, host);
+    expect(result.findings).toMatchObject([
+      { priority: 'P1', path: 'src/a.ts', title: 'Leaks the token', lens: 'security' },
+    ]);
+    expect(calls.filter((call) => call.lens === 'security')[0]?.prompt).toContain('Find holes.');
+  });
+
+  it('never scores above 3 when a lens throws or answers with something else', async () => {
+    const thrown = await review({ diff: A, head: 'abc' }, fake({ general: new Error('timed out') }).host);
+    expect(thrown).toMatchObject({
+      score: 3,
+      files: [],
+      coverage: { files: 1, reviewed: 0, failed: [{ lens: 'general', error: 'timed out' }] },
+    });
+    const prose = await review({ diff: A, head: 'abc' }, fake({ general: 'Looks good to me.' }).host);
+    expect(prose.coverage.failed).toEqual([{ lens: 'general', error: 'the reply was not the JSON asked for' }]);
+    expect(prose.score).toBe(3);
+  });
+
+  it('leaves a blocker standing, and the file to be reviewed again, when the second look fails', async () => {
+    const { host } = fake({ general: { findings: [p1('src/a.ts', 11)] }, verify: new Error('overloaded') });
+    const result = await review({ diff: A, head: 'abc' }, host);
+    expect(result.findings).toMatchObject([{ priority: 'P1' }]);
+    expect(result.findings[0]).not.toHaveProperty('check');
+    expect(result).toMatchObject({
+      score: 3,
+      files: [],
+      coverage: { failed: [{ lens: 'verify', error: 'overloaded' }] },
+    });
+  });
+
+  it('reviews only what changed since the prior result and carries the rest over', async () => {
+    const first = await review(
+      { diff: A + B, head: 'one' },
+      fake({ general: { findings: [{ ...p1('src/b.ts', 2, 'Unused export'), priority: 'P2' }] } }).host,
+    );
+    expect(first.findings).toHaveLength(1);
+
+    const { host, calls } = fake({});
+    const second = await review({ diff: A.replace('const b = 2', 'const b = 3') + B, head: 'two', prior: first }, host);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.prompt).toContain('const b = 3');
+    expect(calls[0]?.prompt).not.toContain('export const y = 2');
+    expect(second.coverage).toMatchObject({ files: 2, reviewed: 1, cached: 1 });
+    expect(second.findings).toMatchObject([{ path: 'src/b.ts', title: 'Unused export' }]);
+    expect(second.files).toHaveLength(2);
+
+    const third = await review({ diff: A.replace('const b = 2', 'const b = 3') + B, head: 'two', prior: second }, host);
+    expect(calls).toHaveLength(1);
+    expect(third.coverage).toMatchObject({ reviewed: 0, cached: 2 });
+  });
+
+  it('reviews a file again when its rules, the lenses or the tools changed, even if its hunks did not', async () => {
+    const first = await review({ diff: A, head: 'one' }, fake({}).host);
+    const again = async (change: (host: Host) => Host, lenses?: Lens[]): Promise<number> => {
+      const { host, calls } = fake({});
+      await review({ diff: A, head: 'two', prior: first, ...(lenses ? { lenses } : {}) }, change(host));
+      return calls.length;
+    };
+    expect(await again((host) => host)).toBe(0);
+    expect(await again((host) => ({ ...host, tools: ['read', 'grep'] }))).toBe(1);
+    expect(await again((host) => host, [{ name: 'security', instructions: 'Find holes.' }])).toBe(1);
+    const withRule = JSON.stringify({ rules: [{ id: 'new', rule: 'A new rule.' }] });
+    expect(
+      await again((host) => ({
+        ...host,
+        readBase: async (path) => (path === '.greptile/config.json' ? withRule : undefined),
+      })),
+    ).toBe(1);
+  });
+
+  it('refuses a diff with no files instead of scoring it clean', async () => {
+    await expect(review({ diff: '', head: 'abc' }, fake({}).host)).rejects.toThrow('the diff has no files to review');
+  });
+
+  it('scores a change 5 when every file in it is ignored, and says it covered none', async () => {
+    const { host, calls } = fake({}, { '.greptile/config.json': JSON.stringify({ ignorePatterns: 'src/**' }) });
+    const result = await review({ diff: A + B, head: 'abc' }, host);
+    expect(result).toMatchObject({ score: 5, coverage: { files: 0, reviewed: 0, cached: 0 } });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('puts the rules that apply in the prompt, and leaves ignored files and skipped rules out', async () => {
+    const config = {
+      ignorePatterns: 'src/b.ts',
+      rules: [
+        { id: 'only-a', rule: 'Rule for a.', severity: 'high', scope: ['src/a.ts'] },
+        { id: 'lint-owned', rule: 'A linter already checks this.' },
+        { id: 'docs-only', rule: 'Rule for docs.', scope: ['docs/**'] },
+      ],
+    };
+    const { host, calls } = fake(
+      {},
+      {
+        '.greptile/config.json': JSON.stringify(config),
+        '.greptile/rules.md': 'Prefer small functions.',
+        '.greptile/files.json': JSON.stringify({ files: [{ path: 'AGENTS.md', description: 'Dev guide' }] }),
+      },
+    );
+    const result = await review({ diff: A + B, head: 'abc', skipRules: ['lint-owned'] }, host);
+    const prompt = calls[0]?.prompt ?? '';
+    expect(prompt).toContain('- [only-a] (high) Rule for a.');
+    expect(prompt).toContain('Prefer small functions.');
+    expect(prompt).toContain('- AGENTS.md: Dev guide');
+    expect(prompt).not.toContain('lint-owned');
+    expect(prompt).not.toContain('docs-only');
+    expect(prompt).not.toContain('export const y = 2');
+    expect(result.coverage.files).toBe(1);
+  });
+
+  it('sends a diff larger than a unit as one session per group of whole files', async () => {
+    const { host, calls } = fake({});
+    const result = await review({ diff: A + B, head: 'abc', unitChars: 10 }, host);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.prompt).not.toContain('export const y = 2');
+    expect(calls[1]?.prompt).toContain('export const y = 2');
+    expect(result.coverage.reviewed).toBe(2);
+  });
+});

@@ -1,0 +1,142 @@
+# @nicknisi/pi-review
+
+A local code review engine. It takes a diff, reads the repository's `.greptile/` rules, asks a model to review each part of the change, double-checks anything it would block on, and returns a 1 to 5 score with findings.
+
+The engine does not run models, read files, or touch git itself. The caller passes in a `Host` that does those things, so pi, [Riker](https://github.com/workos/riker), an eval harness and a unit test can all use the same engine without depending on each other.
+
+> **Status: engine only.** This package does not add a `/review` command or any tool to pi yet. It ships `@nicknisi/pi-review/core` for hosts to build on. No recall, precision or cost numbers exist for it yet, because no host has run it against a real model.
+
+## Install
+
+```bash
+npm install @nicknisi/pi-review
+```
+
+There are no dependencies and no peer dependencies. The core imports nothing outside this package and node, and a test (`boundary.test.ts`) fails if that changes.
+
+## Usage
+
+```ts
+import { review, type Host } from '@nicknisi/pi-review/core';
+
+const host: Host = {
+  // Read-only tools your review sessions get. `[]` is allowed.
+  tools: ['read', 'grep'],
+
+  // Run one model session and return its final text.
+  async run({ lens, prompt, tools, schema }) {
+    const text = await myAgent.run({ prompt, tools });
+    return { text, usage: { tokens: 12_000, usd: 0.04 } };
+  },
+
+  // A file as it was at the base commit, or undefined if it did not exist.
+  async readBase(path) {
+    return gitShow(`${base}:${path}`);
+  },
+};
+
+const result = await review({ diff, head: 'abc123' }, host);
+// { version: 1, head, score: 4, findings: [...], dropped: [...], coverage: {...}, files: [...], tools, usage }
+```
+
+Produce the diff with `git -c core.quotePath=false diff <base>..<head>` and the default `a/` and `b/` prefixes.
+
+### Input
+
+| Field       | Type       | Default            | What it does                                                                                        |
+| ----------- | ---------- | ------------------ | --------------------------------------------------------------------------------------------------- |
+| `diff`      | `string`   | required           | The unified diff to review. A diff with no files throws instead of scoring clean.                   |
+| `head`      | `string`   | required           | The head commit. Copied into the result so a host can tell which commit a score belongs to.         |
+| `lenses`    | `Lens[]`   | one `general` lens | Each lens is a name plus instructions, and runs over every unit of the diff.                        |
+| `prior`     | `Result`   | none               | The last result for this change. Files whose review would be the same are carried over, not re-run. |
+| `skipRules` | `string[]` | `[]`               | Rule ids to leave out of prompts, for rules a CI lint check already enforces.                       |
+| `unitChars` | `number`   | `150000`           | Largest diff sent to one session. Whole files are packed into units, and a file is never split.     |
+
+### Host
+
+| Member           | What it does                                                                                                                                                             |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `run(request)`   | Runs one read-only model session. `request.lens` is the lens name, or `verify` for the second look, so a host can use a different model for each. Return the final text. |
+| `readBase(path)` | Returns a file at the base commit. Rules are read from the base so a change cannot edit the rules it is reviewed against.                                                |
+| `tools`          | The read-only tools sessions get: any of `read`, `grep`, `find`, `ast_search`. The prompt tells the model which ones it has.                                             |
+
+The engine starts every session at once (lenses times units). A host that needs a concurrency limit should queue inside `run()`.
+
+`request.schema` is a JSON Schema for the reply, for hosts that can enforce one. The engine parses and checks the reply either way.
+
+## How a review runs
+
+1. **Prepare.** Split the diff into files, load the `.greptile/` config that applies to each file from the base commit, drop ignored files, and set aside files whose review would be unchanged since `prior`.
+2. **Review.** Pack the remaining files into units and run every lens on every unit through `host.run()`.
+3. **Check.** A finding must name a file in the change and a line within 10 lines of a changed hunk, or it moves to `dropped` with the reason. Two lenses reporting the same line count once.
+4. **Second look.** Every P0 and P1 goes to one more session that has to name the lines that prove it. A finding it does not keep is downgraded to P2, with `was` holding the old priority and `check` holding the reason.
+5. **Score.** A fixed table in code turns the findings into the score. No model picks the number.
+
+### Score
+
+| Score | When                            |
+| ----- | ------------------------------- |
+| 5     | No P0 or P1, and at most one P2 |
+| 4     | No P0 or P1, and two or more P2 |
+| 3     | One P1                          |
+| 2     | Two or more P1, or one P0       |
+| 1     | Two or more P0                  |
+
+A review never scores above 3 if a session failed, a reply was not valid JSON, or a file went unreviewed. `coverage.failed` says which.
+
+These thresholds are a starting guess. They have not been tuned against real reviews.
+
+### Re-review
+
+Pass the previous `Result` back as `prior`. A file is carried over, with its findings, only when its hunks, the rules that apply to it, the lenses and the host's tools are all the same as last time. Files in a unit where a session failed are not recorded, so they are reviewed again on the next run.
+
+The engine keeps no state. Where the result is stored is up to the host.
+
+## `.greptile/` support
+
+Rules are read from the repository, at the base commit, the way [Greptile documents its cascade](https://www.greptile.com/docs/code-review/greptile-config):
+
+- Every directory from the repo root down to the changed file can hold a `.greptile/` folder with `config.json`, `rules.md` and `files.json`. A directory with a legacy `greptile.json` and no `.greptile/` folder is read too.
+- Rules, `rules.md` text, `instructions` and `files.json` entries add up from the root down.
+- `scope` globs are relative to the directory holding the `.greptile/` folder. A leading `!` excludes.
+- `disabledRules` in a child turns off a parent rule by id. A rule with `enabled: false` is off.
+- `ignorePatterns` follows `.gitignore` matching, and the nearest folder that sets it replaces its parents'.
+- `files.json` entries are listed in the prompt as files to read. Their contents are not inlined.
+
+Not supported:
+
+- **Rules and context kept only in Greptile's dashboard.** They are not in the repository, so the engine cannot see them. Export them into `.greptile/` first.
+- `strictness`, `commentTypes`, `effort` and the output section settings. They configure Greptile's own reviewer and are not read.
+- Glob patterns do not match dot-directories such as `.github/` with `*` or `**` (node's `path.matchesGlob` defaults).
+
+How Greptile matches `ignorePatterns` and dot-directories in detail has not been compared against `greptile config --json` output. Treat the loader as unverified against the real thing until that comparison is done.
+
+A `config.json` or `files.json` that is not valid JSON throws, naming the file, instead of reviewing without its rules.
+
+## Result
+
+```ts
+interface Result {
+  version: 1;
+  head: string;
+  score: 1 | 2 | 3 | 4 | 5;
+  findings: Finding[]; // { priority, path, line, title, why, lens, check?, was? }
+  dropped: { finding: Finding; reason: string }[];
+  coverage: { files: number; reviewed: number; cached: number; failed: { lens: string; error: string }[] };
+  files: { path: string; hash: string }[];
+  tools: Tool[];
+  usage: { ms: number; runs: number; tokens: number; usd: number };
+}
+```
+
+`usage.tokens` and `usage.usd` are sums of what the host reported from `run()`, and stay 0 if it reports nothing.
+
+## Other exports
+
+`loadRules`, `inScope`, `ignores`, `parseDiff`, `anchored` and `score` are exported from the core for hosts that want one piece, for example to show which rules apply to a path.
+
+## Caveats
+
+- Diff paths must be unquoted (`core.quotePath=false`). Git's quoted form for unusual file names is not decoded.
+- Two findings a few lines apart about the same problem count as two.
+- The package's root entry (`@nicknisi/pi-review`) re-exports the core for now. It will become the pi extension, so import `@nicknisi/pi-review/core` from anything that is not pi.
