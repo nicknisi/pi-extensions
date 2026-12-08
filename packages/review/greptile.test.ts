@@ -124,4 +124,12 @@ describe('inScope and ignores', () => {
     expect(ignores('a.log', ['# logs', '', '*.log', '!a.log'])).toBe(false);
     expect(ignores('b.log', ['*.log', '!a.log'])).toBe(true);
   });
+
+  it('does not re-include a file under an ignored directory, as git does not', () => {
+    expect(ignores('dist/keep.ts', ['dist/', '!dist/keep.ts'])).toBe(true);
+    expect(ignores('dist/sub/keep.ts', ['dist/**', '!dist/sub/keep.ts'])).toBe(true);
+    // Ignoring a directory's contents, and not the directory, leaves room to re-include one of them.
+    expect(ignores('dist/keep.ts', ['dist/*', '!dist/keep.ts'])).toBe(false);
+    expect(ignores('dist/other.ts', ['dist/*', '!dist/keep.ts'])).toBe(true);
+  });
 });

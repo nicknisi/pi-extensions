@@ -37,7 +37,10 @@ export function parseDiff(diff: string): ChangedFile[] {
     const firstHunk = lines.findIndex((line) => HUNK.test(line));
     // Only the header names paths: a removed line that starts with `-- ` also renders as `--- `.
     const header = firstHunk === -1 ? lines : lines.slice(0, firstHunk);
-    let path = (lines[0] ?? '').split(' b/').pop() ?? '';
+    // `a/X b/X`: when both sides name the same path, the second half is that path, even if it contains " b/".
+    const sides = (lines[0] ?? '').slice('diff --git '.length);
+    const half = sides.slice((sides.length + 5) / 2);
+    let path = sides === `a/${half} b/${half}` ? half : (sides.split(' b/').pop() ?? '');
     let oldPath: string | undefined;
     let deleted = false;
     for (const line of header) {
@@ -67,6 +70,7 @@ export function parseDiff(diff: string): ChangedFile[] {
  * The default slack matches the recall eval, where every labelled bug sat within 10 lines of a hunk.
  */
 export function anchored(file: ChangedFile, line: number, slack = 10): boolean {
+  if (!Number.isInteger(line) || line < 1) return false;
   if (file.deleted) return true;
   return file.hunks.some(
     (hunk) => line >= hunk.start - slack && line <= hunk.start + Math.max(hunk.lines, 1) - 1 + slack,

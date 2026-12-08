@@ -75,6 +75,11 @@ describe('parseDiff', () => {
     ]);
   });
 
+  it('keeps a path that contains " b/" when no +++ line names it', () => {
+    const mode = 'diff --git a/src/ b/run.sh b/src/ b/run.sh\nold mode 100644\nnew mode 100755\n';
+    expect(parseDiff(mode)[0]?.path).toBe('src/ b/run.sh');
+  });
+
   it('ignores text before the first file', () => {
     expect(parseDiff(`warning: something\n${ADDED}`)).toHaveLength(1);
     expect(parseDiff('')).toEqual([]);
@@ -102,5 +107,15 @@ describe('anchored', () => {
     expect(anchored(file, 25, 0)).toBe(false);
     expect(anchored(file, 200)).toBe(false);
     expect(anchored(gone, 1)).toBe(true);
+  });
+
+  it('rejects a line that is not a positive whole number, even on a new or deleted file', () => {
+    const [added] = parseDiff(ADDED);
+    if (!added || !gone) throw new Error('fixture did not parse');
+    for (const line of [0, -3, 1.5, Number.NaN]) {
+      expect(anchored(added, line)).toBe(false);
+      expect(anchored(gone, line)).toBe(false);
+    }
+    expect(anchored(added, 1)).toBe(true);
   });
 });

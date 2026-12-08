@@ -141,6 +141,47 @@ describe('review', () => {
     expect(prose.score).toBe(3);
   });
 
+  it('treats a findings list of nothing but junk as a failed reply, not a clean review', async () => {
+    const result = await review({ diff: A, head: 'abc' }, fake({ general: { findings: [null, 'x'] } }).host);
+    expect(result).toMatchObject({ score: 3, files: [], coverage: { reviewed: 0 } });
+    expect(result.coverage.failed).toEqual([{ lens: 'general', error: 'the reply was not the JSON asked for' }]);
+  });
+
+  it('counts a finding once when two units report it, or when it repeats one carried over', async () => {
+    const note = { ...p1('src/a.ts', 11, 'Unused constant'), priority: 'P2' };
+    const twoUnits = fake({ general: { findings: [note] } });
+    const first = await review({ diff: A + B, head: 'one', unitChars: 10 }, twoUnits.host);
+    expect(twoUnits.calls).toHaveLength(2);
+    expect(first.findings).toHaveLength(1);
+    expect(first.score).toBe(5);
+
+    // src/a.ts is unchanged and carried over. The session for src/b.ts reports the same line in it again.
+    const second = await review(
+      { diff: A + B.replace('y = 2', 'y = 3'), head: 'two', prior: first, unitChars: 10 },
+      fake({ general: { findings: [note] } }).host,
+    );
+    expect(second.coverage).toMatchObject({ reviewed: 1, cached: 1 });
+    expect(second.findings).toHaveLength(1);
+  });
+
+  it('works with a host written as a class', async () => {
+    class ClassHost implements Host {
+      tools = ['read'] as const;
+      #base: Record<string, string> = { '.greptile/rules.md': 'From a class.' };
+      prompts: string[] = [];
+      async readBase(path: string): Promise<string | undefined> {
+        return this.#base[path];
+      }
+      async run(request: RunRequest): Promise<{ text: string }> {
+        this.prompts.push(request.prompt);
+        return { text: '{"findings":[]}' };
+      }
+    }
+    const host = new ClassHost();
+    await expect(review({ diff: A, head: 'abc' }, host)).resolves.toMatchObject({ score: 5 });
+    expect(host.prompts[0]).toContain('From a class.');
+  });
+
   it('leaves a blocker standing, and the file to be reviewed again, when the second look fails', async () => {
     const { host } = fake({ general: { findings: [p1('src/a.ts', 11)] }, verify: new Error('overloaded') });
     const result = await review({ diff: A, head: 'abc' }, host);
@@ -230,6 +271,21 @@ describe('review', () => {
     expect(prompt).not.toContain('docs-only');
     expect(prompt).not.toContain('export const y = 2');
     expect(result.coverage.files).toBe(1);
+  });
+
+  it('keeps both texts when two folders give the same rule id different wording', async () => {
+    const WEB = A.replaceAll('src/a.ts', 'web/a.ts');
+    const API = B.replaceAll('src/b.ts', 'api/b.ts');
+    const { host, calls } = fake(
+      {},
+      {
+        'web/.greptile/config.json': JSON.stringify({ rules: [{ id: 'checks', rule: 'Web wording.' }] }),
+        'api/.greptile/config.json': JSON.stringify({ rules: [{ id: 'checks', rule: 'API wording.' }] }),
+      },
+    );
+    await review({ diff: WEB + API, head: 'abc' }, host);
+    expect(calls[0]?.prompt).toContain('- [checks] Web wording. (applies to: web/a.ts)');
+    expect(calls[0]?.prompt).toContain('- [checks] API wording. (applies to: api/b.ts)');
   });
 
   it('sends a diff larger than a unit as one session per group of whole files', async () => {

@@ -91,19 +91,20 @@ function unitsOf(files: readonly ChangedFile[], max: number): Unit[] {
 
 /** The rules, prose and context files that apply to a unit, each named once. */
 function rulesSection(paths: readonly string[], rules: ReadonlyMap<string, FileRules>): string {
-  const byRule = new Map<string, { line: string; paths: string[] }>();
+  const byRule = new Map<string, { line: string; paths: Set<string> }>();
   const prose = new Set<string>();
   const docs = new Map<string, string>();
   for (const path of paths) {
     const file = rules.get(path);
     if (!file) continue;
     for (const rule of file.rules) {
-      const key = rule.id ?? rule.rule;
+      // Two folders can give one id different text, so the text is part of the key.
+      const key = JSON.stringify(rule);
       const entry = byRule.get(key) ?? {
         line: `${rule.id ? `[${rule.id}] ` : ''}${rule.severity ? `(${rule.severity}) ` : ''}${rule.rule}`,
-        paths: [],
+        paths: new Set<string>(),
       };
-      entry.paths.push(path);
+      entry.paths.add(path);
       byRule.set(key, entry);
     }
     for (const text of file.prose) prose.add(text);
@@ -114,7 +115,7 @@ function rulesSection(paths: readonly string[], rules: ReadonlyMap<string, FileR
     const lines = [...byRule.values()].map(
       // Name the files only when a rule covers some of them, to keep the prompt short.
       (entry) =>
-        `- ${entry.line}${entry.paths.length < paths.length ? ` (applies to: ${entry.paths.join(', ')})` : ''}`,
+        `- ${entry.line}${entry.paths.size < paths.length ? ` (applies to: ${[...entry.paths].join(', ')})` : ''}`,
     );
     parts.push(
       `Rules from this repository's .greptile/ config. A violation is a finding, and its title names the rule.\n${lines.join('\n')}`,
@@ -173,7 +174,10 @@ function verifyPrompt(blockers: readonly Finding[], unit: Unit, tools: readonly 
 function findingsOf(text: string, lens: string): Finding[] | undefined {
   const list = jsonObject(text)?.['findings'];
   if (!Array.isArray(list)) return undefined;
-  return list.filter(isRecord).map((item) => {
+  const records = list.filter(isRecord);
+  // A list of nothing but junk is a broken reply, not a clean review.
+  if (list.length > 0 && records.length === 0) return undefined;
+  return records.map((item) => {
     const { priority, path, line, title, why } = item;
     const at = Number.parseInt(String(line), 10);
     return {
@@ -185,6 +189,18 @@ function findingsOf(text: string, lens: string): Finding[] | undefined {
       lens,
     };
   });
+}
+
+/** One finding per line, keeping the highest priority: the same bug reported twice must not count twice. */
+// shortcut: near-duplicates a few lines apart still count twice, merge them if the eval shows inflated scores.
+function onePerLine(findings: readonly Finding[]): Finding[] {
+  const kept = new Map<string, Finding>();
+  for (const finding of findings) {
+    const key = `${finding.path}:${finding.line}`;
+    const other = kept.get(key);
+    if (!other || RANK[finding.priority] < RANK[other.priority]) kept.set(key, finding);
+  }
+  return [...kept.values()];
 }
 
 /**
@@ -199,7 +215,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
   if (changed.length === 0) throw new Error('the diff has no files to review');
   const rules = await loadRules(
     changed.map((file) => file.path),
-    host.readBase,
+    // Called through the host so a class-based host keeps its `this`.
+    (path) => host.readBase(path),
     input.skipRules,
   );
   const files = changed.filter((file) => !rules.get(file.path)?.ignored);
@@ -253,9 +270,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
       );
       let complete = replies.every((reply) => reply !== undefined);
 
-      // Keep one finding per line: the same bug from two lenses must not count twice.
-      // shortcut: near-duplicates a few lines apart still count twice, merge them if the eval shows inflated scores.
-      const kept = new Map<string, Finding>();
+      const pointed: Finding[] = [];
       for (const finding of replies.flatMap((reply) => reply ?? [])) {
         const file = byPath.get(finding.path) ?? byPath.get(finding.path.replace(/^[ab]\//, ''));
         if (!file) {
@@ -263,13 +278,12 @@ export async function review(input: Input, host: Host): Promise<Result> {
         } else if (!anchored(file, finding.line)) {
           dropped.push({ finding, reason: `line ${finding.line} is not at a changed line` });
         } else {
-          const key = `${file.path}:${finding.line}`;
-          const other = kept.get(key);
-          if (!other || RANK[finding.priority] < RANK[other.priority]) kept.set(key, { ...finding, path: file.path });
+          pointed.push({ ...finding, path: file.path });
         }
       }
+      const kept = onePerLine(pointed);
 
-      const blockers = [...kept.values()].filter((finding) => finding.priority !== 'P2');
+      const blockers = kept.filter((finding) => finding.priority !== 'P2');
       if (blockers.length > 0) {
         const text = await ask('verify', verifyPrompt(blockers, unit, host.tools), VERDICTS_SCHEMA);
         const verdicts = text === undefined ? undefined : jsonObject(text)?.['verdicts'];
@@ -289,15 +303,16 @@ export async function review(input: Input, host: Host): Promise<Result> {
           complete = false;
         }
       }
-      return { unit, complete, findings: [...kept.values()] };
+      return { unit, complete, findings: kept };
     }),
   );
 
   const carriedFrom = new Set(cached.map((file) => file.path));
-  const findings = [
+  // A session can report a line in a file from another unit or a carried-over one, so merge once more across all of them.
+  const findings = onePerLine([
     ...(prior?.findings ?? []).filter((finding) => carriedFrom.has(finding.path)),
     ...perUnit.flatMap((unit) => unit.findings),
-  ].sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line);
+  ]).sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line);
   const reviewed = perUnit.filter((unit) => unit.complete).flatMap((unit) => unit.unit.files);
   const coverage = { files: files.length, reviewed: reviewed.length, cached: cached.length, failed };
 

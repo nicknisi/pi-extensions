@@ -64,19 +64,24 @@ export function inScope(path: string, scope: readonly string[] | undefined): boo
 
 /** `.gitignore` matching: the last pattern that matches decides, and a pattern with no slash matches at any depth. */
 export function ignores(path: string, patterns: readonly string[]): boolean {
-  let ignored = false;
-  for (const raw of patterns) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const negated = line.startsWith('!');
-    const directory = line.endsWith('/');
-    const body = line.slice(negated ? 1 : 0, directory ? -1 : undefined);
-    // A slash anywhere but the end anchors the pattern to the config's directory.
-    const glob = (body.includes('/') ? '' : '**/') + body.replace(/^\//, '');
-    const hit = posix.matchesGlob(path, `${glob}/**`) || (!directory && posix.matchesGlob(path, glob));
-    if (hit) ignored = !negated;
-  }
-  return ignored;
+  const parts = path.split('/');
+  // Git never re-includes a file under an ignored directory, so every parent is checked as well as the file.
+  return parts.some((_, index) => {
+    const candidate = parts.slice(0, index + 1).join('/');
+    const isDirectory = index < parts.length - 1;
+    let ignored = false;
+    for (const raw of patterns) {
+      const line = raw.trim();
+      if (!line || line.startsWith('#')) continue;
+      const negated = line.startsWith('!');
+      const directoryOnly = line.endsWith('/');
+      const body = line.slice(negated ? 1 : 0, directoryOnly ? -1 : undefined);
+      // A slash anywhere but the end anchors the pattern to the config's directory.
+      const glob = (body.includes('/') ? '' : '**/') + body.replace(/^\//, '');
+      if ((isDirectory || !directoryOnly) && posix.matchesGlob(candidate, glob)) ignored = !negated;
+    }
+    return ignored;
+  });
 }
 
 function parse(text: string, path: string): Record<string, unknown> {
