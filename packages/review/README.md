@@ -68,7 +68,7 @@ The engine starts every session at once (lenses times units). A host that needs 
 
 1. **Prepare.** Split the diff into files, load the `.greptile/` config that applies to each file from the base commit, drop ignored files, and set aside files whose review would be unchanged since `prior`.
 2. **Review.** Pack the remaining files into units and run every lens on every unit through `host.run()`.
-3. **Check.** A finding must name a file in the change and a line within 10 lines of a changed hunk, or it moves to `dropped` with the reason. Two lenses reporting the same line count once.
+3. **Check.** A finding must name a file in the change and a line within 10 lines of a changed hunk, or it moves to `dropped` with the reason. Two reports of the same line count once, and the one that loses also moves to `dropped`. A reply in which no finding names a file and a line counts as a failed session.
 4. **Second look.** Every P0 and P1 goes to one more session that has to name the lines that prove it. A finding it does not keep is downgraded to P2, with `was` holding the old priority and `check` holding the reason.
 5. **Score.** A fixed table in code turns the findings into the score. No model picks the number.
 

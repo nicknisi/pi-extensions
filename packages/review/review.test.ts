@@ -126,6 +126,10 @@ describe('review', () => {
     expect(result.findings).toMatchObject([
       { priority: 'P1', path: 'src/a.ts', title: 'Leaks the token', lens: 'security' },
     ]);
+    // The report that lost the line may be a different problem, so it is kept where a reader can find it.
+    expect(result.dropped).toMatchObject([
+      { reason: 'another finding is at the same line', finding: { lens: 'general', priority: 'P2' } },
+    ]);
     expect(calls.filter((call) => call.lens === 'security')[0]?.prompt).toContain('Find holes.');
   });
 
@@ -145,6 +149,29 @@ describe('review', () => {
     const result = await review({ diff: A, head: 'abc' }, fake({ general: { findings: [null, 'x'] } }).host);
     expect(result).toMatchObject({ score: 3, files: [], coverage: { reviewed: 0 } });
     expect(result.coverage.failed).toEqual([{ lens: 'general', error: 'the reply was not the JSON asked for' }]);
+  });
+
+  it('treats a reply where nothing names a file and a line as failed, and keeps what is placed in a mixed one', async () => {
+    const empty = await review({ diff: A, head: 'abc' }, fake({ general: { findings: [{}] } }).host);
+    expect(empty).toMatchObject({ score: 3, files: [] });
+    expect(empty.coverage.failed).toEqual([{ lens: 'general', error: 'the reply was not the JSON asked for' }]);
+
+    const note = { ...p1('src/a.ts', 11, 'Unused constant'), priority: 'P2' };
+    const mixed = await review({ diff: A, head: 'abc' }, fake({ general: { findings: [{}, note] } }).host);
+    expect(mixed.coverage.failed).toEqual([]);
+    expect(mixed.findings).toHaveLength(1);
+    expect(mixed.dropped).toHaveLength(1);
+  });
+
+  it('does not round a malformed line into a real one', async () => {
+    const at = (line: unknown): object => ({ ...p1('src/a.ts', 0), priority: 'P2', line });
+    const { host } = fake({ general: { findings: [at(11.5), at('11oops'), at('12'), at(11)] } });
+    const result = await review({ diff: A, head: 'abc' }, host);
+    expect(result.findings.map((finding) => finding.line)).toEqual([11, 12]);
+    expect(result.dropped.map((entry) => entry.reason)).toEqual([
+      'line 11.5 is not at a changed line',
+      'line 0 is not at a changed line',
+    ]);
   });
 
   it('counts a finding once when two units report it, or when it repeats one carried over', async () => {

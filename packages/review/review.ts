@@ -170,35 +170,44 @@ function verifyPrompt(blockers: readonly Finding[], unit: Unit, tools: readonly 
   ].join('\n\n');
 }
 
+/** A line as a model wrote it: a number, or a string of digits. Never rounded: 1.5 and "11oops" must not turn into real lines. */
+const lineOf = (line: unknown): number =>
+  typeof line === 'number' ? line : typeof line === 'string' && /^\d+$/.test(line.trim()) ? Number(line) : 0;
+
 /** Every object a lens returned, coerced into a Finding. One with a bad path or line fails the anchor check later and lands in `dropped`. */
 function findingsOf(text: string, lens: string): Finding[] | undefined {
   const list = jsonObject(text)?.['findings'];
   if (!Array.isArray(list)) return undefined;
-  const records = list.filter(isRecord);
-  // A list of nothing but junk is a broken reply, not a clean review.
-  if (list.length > 0 && records.length === 0) return undefined;
-  return records.map((item) => {
+  const findings = list.filter(isRecord).map((item): Finding => {
     const { priority, path, line, title, why } = item;
-    const at = Number.parseInt(String(line), 10);
     return {
       priority: priority === 'P0' || priority === 'P1' ? priority : 'P2',
-      path: typeof path === 'string' ? path.replace(/^\.\//, '') : '',
-      line: Number.isNaN(at) ? 0 : at,
+      path: typeof path === 'string' ? path.trim().replace(/^\.\//, '') : '',
+      line: lineOf(line),
       title: typeof title === 'string' && title.trim() ? title.trim() : '(untitled)',
       why: typeof why === 'string' ? why : '',
       lens,
     };
   });
+  // A list where nothing names a file and a line is a broken reply, not a clean review.
+  const placed = findings.some((f) => f.path !== '' && Number.isInteger(f.line) && f.line > 0);
+  return list.length > 0 && !placed ? undefined : findings;
 }
 
-/** One finding per line, keeping the highest priority: the same bug reported twice must not count twice. */
+/**
+ * One finding per line, keeping the highest priority: the same bug reported twice must not count twice.
+ * The one that loses goes to `dropped`, since it may be a different problem on that line.
+ */
 // shortcut: near-duplicates a few lines apart still count twice, merge them if the eval shows inflated scores.
-function onePerLine(findings: readonly Finding[]): Finding[] {
+function onePerLine(findings: readonly Finding[], dropped: Result['dropped']): Finding[] {
   const kept = new Map<string, Finding>();
   for (const finding of findings) {
     const key = `${finding.path}:${finding.line}`;
     const other = kept.get(key);
-    if (!other || RANK[finding.priority] < RANK[other.priority]) kept.set(key, finding);
+    const wins = !other || RANK[finding.priority] < RANK[other.priority];
+    const loser = wins ? other : finding;
+    if (loser) dropped.push({ finding: loser, reason: 'another finding is at the same line' });
+    if (wins) kept.set(key, finding);
   }
   return [...kept.values()];
 }
@@ -281,7 +290,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
           pointed.push({ ...finding, path: file.path });
         }
       }
-      const kept = onePerLine(pointed);
+      const kept = onePerLine(pointed, dropped);
 
       const blockers = kept.filter((finding) => finding.priority !== 'P2');
       if (blockers.length > 0) {
@@ -309,10 +318,13 @@ export async function review(input: Input, host: Host): Promise<Result> {
 
   const carriedFrom = new Set(cached.map((file) => file.path));
   // A session can report a line in a file from another unit or a carried-over one, so merge once more across all of them.
-  const findings = onePerLine([
-    ...(prior?.findings ?? []).filter((finding) => carriedFrom.has(finding.path)),
-    ...perUnit.flatMap((unit) => unit.findings),
-  ]).sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line);
+  const findings = onePerLine(
+    [
+      ...(prior?.findings ?? []).filter((finding) => carriedFrom.has(finding.path)),
+      ...perUnit.flatMap((unit) => unit.findings),
+    ],
+    dropped,
+  ).sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line);
   const reviewed = perUnit.filter((unit) => unit.complete).flatMap((unit) => unit.unit.files);
   const coverage = { files: files.length, reviewed: reviewed.length, cached: cached.length, failed };
 
