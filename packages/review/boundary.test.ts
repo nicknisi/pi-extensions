@@ -7,7 +7,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 
 describe('the core stays free of any host', () => {
   it('imports nothing but its own files and node, outside the pi extension entry', () => {
-    // index.ts is where a pi adapter goes. Everything else is what Riker or any other host imports.
+    // index.ts is where a pi adapter goes. Everything else is what any other host imports.
     const sources = readdirSync(here).filter(
       (name) => name.endsWith('.ts') && !name.endsWith('.test.ts') && name !== 'index.ts',
     );

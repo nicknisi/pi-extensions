@@ -2,7 +2,7 @@
 
 A local code review engine. It takes a diff, reads the repository's `.greptile/` rules, asks a model to review each part of the change, double-checks anything it would block on, and returns a 1 to 5 score with findings.
 
-The engine does not run models, read files, or touch git itself. The caller passes in a `Host` that does those things, so pi, [Riker](https://github.com/workos/riker), an eval harness and a unit test can all use the same engine without depending on each other.
+The engine does not run models, read files, or touch git itself. The caller passes in a `Host` that does those things, so pi, another agent harness, an eval harness and a unit test can all use the same engine without depending on each other.
 
 > **Status: engine only.** This package does not add a `/review` command or any tool to pi yet. It ships `@nicknisi/pi-review/core` for hosts to build on. No recall, precision or cost numbers exist for it yet, because no host has run it against a real model.
 
