@@ -5,7 +5,7 @@ A local code review. It reviews a branch against its base, double-checks anythin
 There are three ways to run it, all on the same engine:
 
 - **`/review`** in a pi session.
-- **`pi-review`** on the command line, for scripts and CI.
+- **`pi-review`** on the command line, for scripts and CI. A [GitHub Action](#github-action) wraps it for pull requests.
 - **`@nicknisi/pi-review/core`** as a library, for another host. The engine does not run models, read files, or touch git itself. The caller passes in a `Host` that does those things, so pi, another agent harness, an eval harness and a unit test can all use the same engine without depending on each other.
 
 > **Status: new.** It is unit-tested and has been run end to end on small changes. No recall or precision numbers are published for it yet.
@@ -113,6 +113,55 @@ Things to know:
 - Sessions get `read`, `grep` and `find`, and load none of the repository's or your own pi extensions, skills, prompt templates or context files. A change under review could otherwise bring its own and steer the reviewer.
 - pi's `read` is not limited to the repository. On a machine that reviews other people's changes, run it as a user that cannot read your own files.
 - At most 3 sessions run at once, and a session is stopped after 30 minutes.
+
+## GitHub Action
+
+A composite action that runs `pi-review` on a pull request and keeps one comment with the result up to date. It is meant for a self-hosted runner: the machine needs `pi` signed in to a model, plus `gh` and `node`.
+
+```yaml
+name: review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+concurrency:
+  group: review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  review:
+    # Only branches of this repository. See the warnings below.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: nicknisi/pi-extensions/packages/review@main
+        with:
+          min-score: 5
+```
+
+| Input       | Default                                | Meaning                                                                                                              |
+| ----------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `base`      | the pull request's base commit         | What the change is compared against.                                                                                 |
+| `model`     | pi's default                           | Model for the review sessions.                                                                                       |
+| `min-score` | none                                   | Fail the job when the score is below this. The comment is posted either way.                                         |
+| `command`   | `npx --yes @nicknisi/pi-review@latest` | How to start `pi-review`. Point it at an installed copy to skip `npx`.                                               |
+| `state-dir` | `~/.cache/pi-review`                   | Where results are kept between runs, so a new push reviews only what moved. This needs a runner that keeps its disk. |
+
+The comment is written with the workflow token, so its author is `github-actions[bot]`. It starts with `Confidence Score: N/5` and names the reviewed commit, so a tool that reads Greptile's summary comment can read this one once it is told that author's name. Later runs update the same comment.
+
+Check out the pull request's head commit, as shown. With the default merge commit, the comment would name a commit that is not the pull request's head.
+
+Two warnings for a runner on your own machine:
+
+- A self-hosted runner runs whatever the workflow says, and a pull request from a fork can change the workflow. On a public repository, keep GitHub's approval requirement for outside contributors on. The `if:` above only keeps out forks that left it in place.
+- The review sessions can read any file the runner's user can read, and what they report ends up in a public comment. Run the runner as a user that cannot read your own files.
+
+> **Status.** The script behind the action is tested locally against a stand-in for `gh`. The action itself has not run on a GitHub runner yet.
 
 ## How a review runs
 

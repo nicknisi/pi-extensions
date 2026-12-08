@@ -1,0 +1,31 @@
+name: pi-review
+description: Review a pull request with pi-review on your own runner and keep one comment with its 1 to 5 score up to date
+inputs:
+  base:
+    description: What the pull request is compared against
+    default: ${{ github.event.pull_request.base.sha }}
+  model:
+    description: Model for the review sessions, as pi names it. Empty uses pi's default
+    default: ''
+  min-score:
+    description: Fail the job when the score is below this. Empty never fails it
+    default: ''
+  command:
+    description: How to start pi-review. Point it at an installed copy to skip npx
+    default: npx --yes @nicknisi/pi-review@latest
+  state-dir:
+    description: Where results are kept between runs, so a new push reviews only what moved. Needs a runner that keeps its disk
+    default: ''
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.pull_request.number }}
+        BASE: ${{ inputs.base }}
+        MODEL: ${{ inputs.model }}
+        MIN_SCORE: ${{ inputs.min-score }}
+        COMMAND: ${{ inputs.command }}
+        STATE_DIR: ${{ inputs.state-dir }}
+      run: bash "$GITHUB_ACTION_PATH/action.sh"
