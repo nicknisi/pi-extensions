@@ -64,6 +64,37 @@ The engine starts every session at once (lenses times units). A host that needs 
 
 `request.schema` is a JSON Schema for the reply, for hosts that can enforce one. The engine parses and checks the reply either way.
 
+## Command line
+
+```sh
+pi-review --base origin/main              # review this branch against main
+pi-review --base origin/main --comment    # print the pull request comment instead
+pi-review --base "$BASE_SHA" --state review.json --min-score 5
+```
+
+`pi-review` reviews the commits between a base and a head in the current git repository. It takes the diff and the base's files from git, and runs each review session through the `pi` CLI, so it uses whatever models pi is signed in to on that machine.
+
+| Option                               | Meaning                                                                                                                 |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `--base <ref>`                       | What the change is compared against. Default `origin/HEAD`. The review starts from the merge base of this and the head. |
+| `--head <ref>`                       | The change to review. Default `HEAD`.                                                                                   |
+| `--model <id>`, `--thinking <level>` | Passed to pi for every session. Default: pi's own.                                                                      |
+| `--no-tools`                         | Review from the diff alone.                                                                                             |
+| `--state <file>`                     | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.         |
+| `--comment`                          | Print the pull request comment (Markdown) instead of terminal text.                                                     |
+| `--json`                             | Print the `Result` as JSON.                                                                                             |
+| `--min-score <n>`                    | Exit 1 when the score is below `n`.                                                                                     |
+
+Exit codes: 0 when the review ran, 1 when the score is under `--min-score`, 2 when the review could not run.
+
+Things to know:
+
+- It reviews commits. Uncommitted changes are not in the diff.
+- It needs the history back to the merge base, so a CI checkout must not be shallow (`fetch-depth: 0`).
+- Sessions get `read`, `grep` and `find`, and load none of the repository's or your own pi extensions, skills, prompt templates or context files. A change under review could otherwise bring its own and steer the reviewer.
+- pi's `read` is not limited to the repository. On a machine that reviews other people's changes, run it as a user that cannot read your own files.
+- At most 3 sessions run at once, and a session is stopped after 30 minutes.
+
 ## How a review runs
 
 1. **Prepare.** Split the diff into files, load the `.greptile/` config that applies to each file from the base commit, drop ignored files, and set aside files whose review would be unchanged since `prior`.

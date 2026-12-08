@@ -14,6 +14,9 @@
     "url": "git+https://github.com/nicknisi/pi-extensions.git",
     "directory": "packages/review"
   },
+  "bin": {
+    "pi-review": "./dist/bin.js"
+  },
   "files": [
     "dist",
     "index.ts",
@@ -21,6 +24,8 @@
     "review.ts",
     "score.ts",
     "format.ts",
+    "cli.ts",
+    "bin.ts",
     "greptile.ts",
     "diff.ts",
     "types.ts",
