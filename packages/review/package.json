@@ -44,5 +44,13 @@
   },
   "scripts": {
     "build": "node ../../scripts/build.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
   }
 }

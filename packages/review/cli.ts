@@ -130,13 +130,16 @@ function piSession(session: Session): Promise<{ text: string; usage?: Usage }> {
 
 const run = promisify(execFile);
 
-export const real: Deps = {
-  // LC_ALL=C keeps git's messages in the wording readBase() matches on.
-  git: async (args) =>
-    (await run('git', [...args], { maxBuffer: 1 << 28, env: { ...process.env, LC_ALL: 'C' } })).stdout,
-  session: piSession,
-  write: (text) => process.stdout.write(`${text}\n`),
-};
+/** The real git and the real pi, with git run in `cwd`. */
+export function realDeps(cwd: string = process.cwd()): Deps {
+  return {
+    // LC_ALL=C keeps git's messages in the wording readBase() matches on.
+    git: async (args) =>
+      (await run('git', [...args], { cwd, maxBuffer: 1 << 28, env: { ...process.env, LC_ALL: 'C' } })).stdout,
+    session: piSession,
+    write: (text) => process.stdout.write(`${text}\n`),
+  };
+}
 
 /** Runs at most `max` tasks at once, the rest in the order they came. */
 function limited(max: number): <T>(task: () => Promise<T>) => Promise<T> {
@@ -178,7 +181,7 @@ async function priorFrom(path: string): Promise<Result | undefined> {
 }
 
 /** The CLI. Returns the exit code: 0, or 1 when the score is under --min-score. Throws on anything that stopped the review. */
-export async function main(argv: readonly string[], deps: Deps = real): Promise<number> {
+export async function main(argv: readonly string[], deps: Deps = realDeps()): Promise<number> {
   const { values } = parseArgs({
     args: [...argv],
     options: {

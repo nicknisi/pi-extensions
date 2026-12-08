@@ -1,20 +1,39 @@
 # @nicknisi/pi-review
 
-A local code review engine. It takes a diff, reads the repository's `.greptile/` rules, asks a model to review each part of the change, double-checks anything it would block on, and returns a 1 to 5 score with findings.
+A local code review. It reviews a branch against its base, double-checks anything it would block on, and gives the change a 1 to 5 score with findings. It always runs a built-in review, and adds the repository's `.greptile/` rules when there are any.
 
-The engine does not run models, read files, or touch git itself. The caller passes in a `Host` that does those things, so pi, another agent harness, an eval harness and a unit test can all use the same engine without depending on each other.
+There are three ways to run it, all on the same engine:
 
-> **Status: engine only.** This package does not add a `/review` command or any tool to pi yet. It ships `@nicknisi/pi-review/core` for hosts to build on. No recall, precision or cost numbers exist for it yet, because no host has run it against a real model.
+- **`/review`** in a pi session.
+- **`pi-review`** on the command line, for scripts and CI.
+- **`@nicknisi/pi-review/core`** as a library, for another host. The engine does not run models, read files, or touch git itself. The caller passes in a `Host` that does those things, so pi, another agent harness, an eval harness and a unit test can all use the same engine without depending on each other.
+
+> **Status: new.** It is unit-tested and has been run end to end on small changes. No recall or precision numbers are published for it yet.
 
 ## Install
 
 ```bash
-npm install @nicknisi/pi-review
+pi install npm:@nicknisi/pi-review     # /review in pi
+npm install -g @nicknisi/pi-review     # the pi-review command
 ```
 
-There are no dependencies and no peer dependencies. The core imports nothing outside this package and node, and a test (`boundary.test.ts`) fails if that changes.
+Both need the `pi` CLI on the machine, because review sessions run through it. The library entry (`/core`) has no dependencies: it imports nothing outside this package and node, and a test (`boundary.test.ts`) fails if that changes.
 
-## Usage
+## `/review` in pi
+
+```
+/review                 review this branch against origin/HEAD
+/review main            against another base
+/review main --model anthropic/claude-sonnet-4-5 --no-tools
+```
+
+A first word that is not an option is the base. Everything else is passed on as [command line](#command-line) options. The command runs in the session's directory.
+
+While it runs, the status line says so. The result is added to the transcript as a message the model can see, so "fix the P1" works as your next prompt. It does not start a turn on its own. A failure shows as a notice.
+
+The review sessions are separate `pi -p` processes that load none of your extensions. They use pi's default model unless you pass `--model`, not the session's current one. If you quit pi during a review, sessions that already started run to their end.
+
+## Library
 
 ```ts
 import { review, type Host } from '@nicknisi/pi-review/core';
@@ -183,4 +202,4 @@ Finding text is written by a model that read the code under review, so both func
 
 - Diff paths must be unquoted (`core.quotePath=false`). Git's quoted form for unusual file names is not decoded.
 - Two findings a few lines apart about the same problem count as two.
-- The package's root entry (`@nicknisi/pi-review`) re-exports the core for now. It will become the pi extension, so import `@nicknisi/pi-review/core` from anything that is not pi.
+- The package's root entry (`@nicknisi/pi-review`) is the pi extension. Import `@nicknisi/pi-review/core` from anything that is not pi.
