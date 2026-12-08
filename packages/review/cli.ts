@@ -106,6 +106,7 @@ function piSession(session: Session): Promise<{ text: string; usage?: Usage }> {
     ...(session.thinking ? ['--thinking', session.thinking] : []),
   ];
   return new Promise((resolve, reject) => {
+    // shortcut: macOS and Linux only. On Windows npm installs pi as pi.cmd, which spawn can't start without a shell. Use cross-spawn when someone needs it.
     const child = spawn('pi', args, { cwd: session.cwd, timeout: SESSION_MS });
     let stdout = '';
     let stderr = '';
@@ -271,9 +272,10 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   if (result.usage.runs > 0 && result.coverage.failed.length >= result.usage.runs) {
     throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
   }
-  if (values.state !== undefined) await writeFile(values.state, `${JSON.stringify(result, null, 2)}\n`);
   // The sessions read files from disk, so an edit made while they ran can leave part of the review resting on another version.
   const moved = (await deps.git(working)) !== diff;
+  // Such a result is not kept: a later run would carry it over for a diff it may not have been made from.
+  if (values.state !== undefined && !moved) await writeFile(values.state, `${JSON.stringify(result, null, 2)}\n`);
   const stale = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
   if (moved && (values.json || values.comment)) throw new Error(stale);
 

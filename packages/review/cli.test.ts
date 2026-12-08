@@ -128,21 +128,27 @@ describe('main', () => {
     expect(JSON.parse(onlyNew.out[0] ?? '')).toMatchObject({ head: HEAD });
   });
 
-  it('says so when files changed while the review ran', async () => {
+  it('says so when files changed while the review ran, and does not keep that result', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'pi-review-'));
+    const state = join(dir, 'state.json');
     const edited = DIFF.replace('queue.push(job);', 'queue.unshift(job);');
     const during = (): Fake => {
       let asked = 0;
       return { diff: () => (asked++ === 0 ? DIFF : edited) };
     };
     const text = fake(during());
-    expect(await main([], text.deps)).toBe(0);
+    expect(await main(['--state', state], text.deps)).toBe(0);
     expect(text.out[0]).toContain('Confidence  5/5');
     expect(text.out[1]).toBe(
       'note: files changed while the review ran, so parts of it may be out of date. Run it again.',
     );
+    // A later run would carry this result over for a diff it may not have been made from.
+    await expect(readFile(state, 'utf8')).rejects.toThrow('ENOENT');
+
     // A format with no room for the note must not pass the result off as current.
-    await expect(main(['--json'], fake(during()).deps)).rejects.toThrow('files changed while the review ran');
-    expect(fake().out).toHaveLength(0);
+    const json = fake(during());
+    await expect(main(['--json'], json.deps)).rejects.toThrow('files changed while the review ran');
+    expect(json.out).toHaveLength(0);
   });
 
   it('fails, and keeps the last result, when no session could run', async () => {

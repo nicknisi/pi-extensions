@@ -110,7 +110,8 @@ Exit codes: 0 when the review ran, 1 when the score is under `--min-score`, 2 wh
 Things to know:
 
 - It reviews what is on disk, because that is what the review sessions read. Uncommitted changes to tracked files are included, and the result's `head` then ends in `-dirty`. A new file git does not track yet is left out, and the terminal output says how many were. `git add` it to include it. To review another branch, check it out first, in a `git worktree` if you don't want to leave yours.
-- If a file changes while the review runs, part of the review may rest on another version. The terminal output ends with a note saying so, and `--json` and `--comment` fail instead.
+- If a file changes while the review runs, part of the review may rest on another version. The terminal output ends with a note saying so, `--json` and `--comment` fail instead, and the result is not written to `--state`.
+- macOS and Linux only for now. On Windows, npm installs pi as `pi.cmd`, which this does not start. The engine at `/core` has no such limit.
 - It needs the history back to the merge base, so a CI checkout must not be shallow (`fetch-depth: 0`).
 - Sessions get `read`, `grep` and `find`, and load none of the repository's or your own pi extensions, skills, prompt templates or context files. A change under review could otherwise bring its own and steer the reviewer.
 - pi's `read` is not limited to the repository. On a machine that reviews other people's changes, run it as a user that cannot read your own files.
