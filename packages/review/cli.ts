@@ -57,6 +57,7 @@ export function piReply(stdout: string): { text: string; usage: Usage } {
   let text: string | undefined;
   let tokens = 0;
   let usd = 0;
+  let failure: string | undefined;
   for (const line of stdout.split('\n')) {
     if (!line.startsWith('{')) continue;
     let event: PiEvent;
@@ -67,7 +68,9 @@ export function piReply(stdout: string): { text: string; usage: Usage } {
     }
     const message = event.message;
     if (event.type !== 'message_end' || message?.role !== 'assistant') continue;
-    if (message.stopReason === 'error') throw new Error(message.errorMessage ?? 'pi stopped with an error');
+    // pi retries a failed model call itself, so an error counts only when no reply came after it.
+    failure = message.stopReason === 'error' ? (message.errorMessage ?? 'pi stopped with an error') : undefined;
+    if (failure !== undefined) continue;
     tokens += message.usage?.totalTokens ?? 0;
     usd += message.usage?.cost?.total ?? 0;
     if (!Array.isArray(message.content)) continue;
@@ -77,6 +80,7 @@ export function piReply(stdout: string): { text: string; usage: Usage } {
     // A turn that only calls tools has no text. Keep the last one that says something.
     if (parts.join('').trim()) text = parts.join('');
   }
+  if (failure !== undefined) throw new Error(failure);
   if (text === undefined) throw new Error('pi gave no reply');
   return { text, usage: { tokens, usd } };
 }
@@ -105,8 +109,9 @@ function piSession(session: Session): Promise<{ text: string; usage?: Usage }> {
     const child = spawn('pi', args, { cwd: session.cwd, timeout: SESSION_MS });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
-    child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
+    // Decoded as a stream: a chunk can end in the middle of a character, and a mangled path would lose its finding.
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
     child.on('error', (error) => reject(new Error(`could not start pi: ${error.message}`)));
     child.on('close', (code, signal) => {
       if (code !== 0) {
@@ -213,7 +218,19 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   // The merge base, so the review covers what this change adds and reads its rules from before the change.
   const base = await one(['merge-base', values.base, commit]);
   // Against the working tree, not the head commit: the sessions read files from disk, so the diff has to be of what is on disk.
-  const diff = await deps.git(['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', base]);
+  // The flags undo what a user's git config can change about a diff's shape: its colors, its scope and its path prefixes.
+  const working = [
+    '-c',
+    'core.quotePath=false',
+    'diff',
+    '--no-color',
+    '--no-ext-diff',
+    '--no-relative',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+    base,
+  ];
+  const diff = await deps.git(working);
   if (!diff.trim()) {
     const nothing = `nothing to review: no changes against ${values.base}`;
     // These formats have no way to say that, and a plain line would be taken for a result.
@@ -255,8 +272,13 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
   }
   if (values.state !== undefined) await writeFile(values.state, `${JSON.stringify(result, null, 2)}\n`);
+  // The sessions read files from disk, so an edit made while they ran can leave part of the review resting on another version.
+  const moved = (await deps.git(working)) !== diff;
+  const stale = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
+  if (moved && (values.json || values.comment)) throw new Error(stale);
 
   deps.write(values.json ? JSON.stringify(result, null, 2) : values.comment ? toComment(result) : toText(result));
+  if (moved) deps.write(`note: ${stale}`);
   // shortcut: files git does not track yet are left out, diff them with --no-index if people expect them reviewed.
   if (untracked > 0 && !values.json && !values.comment) {
     deps.write(

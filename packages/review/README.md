@@ -29,7 +29,7 @@ Both need the `pi` CLI on the machine, because review sessions run through it. T
 
 A first word that is not an option is the base. Everything else is passed on as [command line](#command-line) options. The command runs in the session's directory.
 
-It reviews the branch as it is on disk, so edits you have not committed are included. A new file needs a `git add` first.
+It reviews the branch as it is on disk, so edits you have not committed are included. A new file needs a `git add` first. Asked for while the agent is working, it waits for that turn to end.
 
 While it runs, the status line says so. The result is added to the transcript as a message the model can see, so "fix the P1" works as your next prompt. It does not start a turn on its own, and if the agent is busy when the review ends, the message is added after that turn. A failure shows as a notice.
 
@@ -105,11 +105,12 @@ pi-review --base "$BASE_SHA" --state review.json --min-score 5
 | `--json`                             | Print the `Result` as JSON.                                                                                           |
 | `--min-score <n>`                    | Exit 1 when the score is below `n`.                                                                                   |
 
-Exit codes: 0 when the review ran, 1 when the score is under `--min-score`, 2 when the review could not run. That includes every session failing, for example when pi is not signed in, and nothing to review when `--json` or `--comment` was asked for.
+Exit codes: 0 when the review ran, 1 when the score is under `--min-score`, 2 when the review could not run. That includes every session failing, for example when pi is not signed in. With `--json` or `--comment` it also includes nothing to review, and files that changed during the run.
 
 Things to know:
 
 - It reviews what is on disk, because that is what the review sessions read. Uncommitted changes to tracked files are included, and the result's `head` then ends in `-dirty`. A new file git does not track yet is left out, and the terminal output says how many were. `git add` it to include it. To review another branch, check it out first, in a `git worktree` if you don't want to leave yours.
+- If a file changes while the review runs, part of the review may rest on another version. The terminal output ends with a note saying so, and `--json` and `--comment` fail instead.
 - It needs the history back to the merge base, so a CI checkout must not be shallow (`fetch-depth: 0`).
 - Sessions get `read`, `grep` and `find`, and load none of the repository's or your own pi extensions, skills, prompt templates or context files. A change under review could otherwise bring its own and steer the reviewer.
 - pi's `read` is not limited to the repository. On a machine that reviews other people's changes, run it as a user that cannot read your own files.

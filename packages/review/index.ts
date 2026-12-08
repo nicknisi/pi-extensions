@@ -17,6 +17,8 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
       const out: string[] = [];
       if (ctx.hasUI) ctx.ui.setStatus(STATUS, 'reviewing…');
       try {
+        // Asked for mid-turn, the review is of the work once that turn is done, not of files still being edited.
+        await ctx.waitForIdle();
         await main(argvOf(args), { ...depsFor(ctx.cwd), write: (text) => out.push(text) });
       } catch (error) {
         // Without a UI there is nowhere to show a notice, so let pi report the failure itself.

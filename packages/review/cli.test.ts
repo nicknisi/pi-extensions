@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { main, piReply, type Deps, type Session } from './cli.js';
+import { main, piReply, realDeps, type Deps, type Session } from './cli.js';
 
 const HEAD = 'a1b2c3d4'.repeat(5);
 const BASE = 'b'.repeat(40);
@@ -27,7 +28,7 @@ const blocker = (session: Session): string =>
     : '{"findings":[{"priority":"P1","path":"src/jobs.ts","line":11,"title":"Cancelled job is queued again","why":"cancel() pushes the job back."}]}';
 
 interface Fake {
-  diff?: string;
+  diff?: string | (() => string);
   files?: Record<string, string>;
   reply?: (session: Session) => string;
   showFails?: string;
@@ -43,7 +44,7 @@ function fake(over: Fake = {}) {
       git.push([...args]);
       if (args[0] === 'rev-parse') return args[1] === '--show-toplevel' ? '/repo\n' : `${HEAD}\n`;
       if (args[0] === 'merge-base') return `${BASE}\n`;
-      if (args.includes('diff')) return over.diff ?? DIFF;
+      if (args.includes('diff')) return typeof over.diff === 'function' ? over.diff() : (over.diff ?? DIFF);
       if (args[0] === 'status') return over.status ?? '';
       if (args[0] === 'show') {
         if (over.showFails) throw new Error(`Command failed: git show\n${over.showFails}`);
@@ -76,7 +77,7 @@ describe('main', () => {
     expect(await main([], deps)).toBe(0);
     expect(git).toContainEqual(['merge-base', 'origin/HEAD', HEAD]);
     // No head in the range: the sessions read files from disk, so the diff is of the working tree.
-    expect(git).toContainEqual(['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', BASE]);
+    expect(git.find((args) => args.includes('diff'))?.at(-1)).toBe(BASE);
     expect(sessions).toHaveLength(1);
     expect(sessions[0]).toMatchObject({ tools: ['read', 'grep', 'find'], cwd: '/repo', model: undefined });
     expect(sessions[0]?.prompt).toContain('queue.push(job);');
@@ -125,6 +126,23 @@ describe('main', () => {
     const onlyNew = fake({ status: '?? notes.md\n' });
     await main(['--json'], onlyNew.deps);
     expect(JSON.parse(onlyNew.out[0] ?? '')).toMatchObject({ head: HEAD });
+  });
+
+  it('says so when files changed while the review ran', async () => {
+    const edited = DIFF.replace('queue.push(job);', 'queue.unshift(job);');
+    const during = (): Fake => {
+      let asked = 0;
+      return { diff: () => (asked++ === 0 ? DIFF : edited) };
+    };
+    const text = fake(during());
+    expect(await main([], text.deps)).toBe(0);
+    expect(text.out[0]).toContain('Confidence  5/5');
+    expect(text.out[1]).toBe(
+      'note: files changed while the review ran, so parts of it may be out of date. Run it again.',
+    );
+    // A format with no room for the note must not pass the result off as current.
+    await expect(main(['--json'], fake(during()).deps)).rejects.toThrow('files changed while the review ran');
+    expect(fake().out).toHaveLength(0);
   });
 
   it('fails, and keeps the last result, when no session could run', async () => {
@@ -204,10 +222,89 @@ describe('piReply', () => {
     expect(piReply(stdout)).toEqual({ text: '{"findings":[]}', usage: { tokens: 150, usd: 0.03 } });
   });
 
+  it('takes the reply that follows an error pi retried', () => {
+    const failed = { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'overloaded' };
+    const fine = { role: 'assistant', content: [{ type: 'text', text: '{"findings":[]}' }], stopReason: 'stop' };
+    const stream = (...messages: object[]): string =>
+      messages.map((message) => JSON.stringify({ type: 'message_end', message })).join('\n');
+    expect(piReply(stream(failed, fine)).text).toBe('{"findings":[]}');
+    // An error with nothing after it is still the outcome, whatever was said before it.
+    expect(() => piReply(stream(fine, failed))).toThrow('overloaded');
+  });
+
   it('fails when the model call failed or said nothing', () => {
     expect(() =>
       piReply(line({ role: 'assistant', content: [], stopReason: 'error', errorMessage: 'rate limited' })),
     ).toThrow('rate limited');
     expect(() => piReply(line({ role: 'user', content: [{ type: 'text', text: 'hi' }] }))).toThrow('pi gave no reply');
+  });
+});
+
+// These two run the real git and a real child process, which the fakes above stand in for everywhere else.
+describe.skipIf(process.platform === 'win32')('realDeps', () => {
+  it('gets the whole change with a/ b/ paths, whatever the git config says about diffs', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'pi-review-'));
+    const git = (...args: string[]): string => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+    git('init', '-q');
+    await mkdir(join(dir, 'sub'));
+    await writeFile(join(dir, 'root.txt'), 'one\n');
+    await writeFile(join(dir, 'sub', 'inner.txt'), 'one\n');
+    git('add', '.');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+    // Each of these changes what `git diff` prints: only the current directory, no prefixes, c/ and w/ prefixes.
+    for (const key of ['diff.relative', 'diff.noprefix', 'diff.mnemonicPrefix']) git('config', key, 'true');
+    await writeFile(join(dir, 'root.txt'), 'two\n');
+    await writeFile(join(dir, 'sub', 'inner.txt'), 'two\n');
+
+    const prompts: string[] = [];
+    const out: string[] = [];
+    await main(['--base', 'HEAD', '--json'], {
+      ...realDeps(join(dir, 'sub')),
+      session: async ({ prompt }) => {
+        prompts.push(prompt);
+        return { text: '{"findings":[]}' };
+      },
+      write: (text) => out.push(text),
+    });
+    expect(prompts[0]).toContain('diff --git a/root.txt b/root.txt');
+    expect(prompts[0]).toContain('diff --git a/sub/inner.txt b/sub/inner.txt');
+    const result = JSON.parse(out[0] ?? '') as { head: string; files: { path: string }[] };
+    expect(result.files.map((file) => file.path).sort()).toEqual(['root.txt', 'sub/inner.txt']);
+    expect(result.head).toMatch(/^[0-9a-f]{40}-dirty$/);
+  });
+
+  it('starts pi with read-only tools and nothing loaded, and reads a reply split in the middle of a character', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'pi-review-'));
+    // A stand-in for pi: it answers with its own arguments and the prompt, in two writes that split the é.
+    const stub = `#!/usr/bin/env node
+let prompt = '';
+process.stdin.on('data', (chunk) => (prompt += chunk));
+process.stdin.on('end', () => {
+  const text = 'h\\u00e9llo|' + process.argv.slice(2).join(' ') + '|' + prompt;
+  const message = { role: 'assistant', content: [{ type: 'text', text }], stopReason: 'stop' };
+  const line = Buffer.from(JSON.stringify({ type: 'message_end', message }) + '\\n');
+  const at = line.indexOf(0xc3) + 1;
+  process.stdout.write(line.subarray(0, at));
+  setTimeout(() => process.stdout.write(line.subarray(at)), 60);
+});
+`;
+    await writeFile(join(dir, 'pi'), stub);
+    await chmod(join(dir, 'pi'), 0o755);
+    const path = process.env['PATH'];
+    process.env['PATH'] = `${dir}:${path}`;
+    try {
+      const reply = await realDeps(dir).session({
+        prompt: 'the prompt',
+        tools: ['read', 'grep'],
+        cwd: dir,
+        model: 'some/model',
+        thinking: undefined,
+      });
+      expect(reply.text).toBe(
+        'h\u00e9llo|-p --mode json --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files --no-mcp --no-approve --tools read,grep --model some/model|the prompt',
+      );
+    } finally {
+      process.env['PATH'] = path;
+    }
   });
 });

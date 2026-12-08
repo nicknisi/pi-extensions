@@ -19,6 +19,7 @@ const DIFF = [
 function setup(git: Deps['git']) {
   const sent: { customType: string; content: string; display: boolean }[] = [];
   const options: unknown[] = [];
+  const waited: number[] = [];
   const notices: string[] = [];
   const status: (string | undefined)[] = [];
   const seen: { cwd?: string; argv: string[][] } = { argv: [] };
@@ -45,13 +46,14 @@ function setup(git: Deps['git']) {
   const ctx = (hasUI: boolean) => ({
     cwd: '/work',
     hasUI,
+    waitForIdle: async () => void waited.push(seen.argv.length),
     ui: { setStatus: (_key: string, text?: string) => status.push(text), notify: (text: string) => notices.push(text) },
   });
   const run = (args: string, hasUI = true): Promise<void> => {
     if (!handler) throw new Error('no command was registered');
     return handler(args, ctx(hasUI));
   };
-  return { run, sent, options, notices, status, seen };
+  return { run, sent, options, waited, notices, status, seen };
 }
 
 const repo: Deps['git'] = async (args) => {
@@ -72,7 +74,7 @@ describe('argvOf', () => {
 
 describe('/review', () => {
   it('reviews in the session directory and puts the result in the transcript', async () => {
-    const { run, sent, options, status, seen } = setup(repo);
+    const { run, sent, options, waited, status, seen } = setup(repo);
     await run('main');
     expect(seen.cwd).toBe('/work');
     expect(seen.argv).toContainEqual(['merge-base', 'main', 'a'.repeat(40)]);
@@ -81,6 +83,8 @@ describe('/review', () => {
     expect(sent[0]?.content).toContain('Confidence  5/5  nothing blocking');
     // Without this a review that ends while the agent is busy is steered into that run.
     expect(options).toEqual([{ triggerTurn: false }]);
+    // It waited for the turn to end before it looked at any file.
+    expect(waited).toEqual([0]);
     expect(status).toEqual(['reviewing…', undefined]);
   });
 
