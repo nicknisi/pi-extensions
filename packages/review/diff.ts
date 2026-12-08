@@ -13,11 +13,12 @@ export interface ChangedFile {
   hunks: Hunk[];
   /** This file's section of the diff, as given. */
   text: string;
-  /** Covers the path and the hunks with their line numbers, not blob ids, so it survives a rebase that leaves this file's hunks where they were. */
+  /** Covers the path, a mode change and the hunks with their line numbers, not blob ids, so it survives a rebase that leaves this file's hunks where they were. */
   hash: string;
 }
 
 const HUNK = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+const MODE = /^(old|new|new file|deleted file) mode /;
 
 /** `a/src/x.ts` -> `src/x.ts`; `/dev/null` -> undefined. */
 function sidePath(value: string): string | undefined {
@@ -56,7 +57,9 @@ export function parseDiff(diff: string): ChangedFile[] {
       if (match) hunks.push({ start: Number(match[1]), lines: match[2] === undefined ? 1 : Number(match[2]) });
     }
     // With no hunks (a binary file, a pure rename) the header is all there is, blob ids included.
-    const body = firstHunk === -1 ? text : lines.slice(firstHunk).join('\n');
+    // With hunks, the header's mode lines still count: losing the executable bit is a change with no hunk of its own.
+    const modes = header.filter((line) => MODE.test(line));
+    const body = firstHunk === -1 ? text : [...modes, ...lines.slice(firstHunk)].join('\n');
     const hash = createHash('sha256')
       .update(`${path}\0${deleted ? 'deleted' : ''}\0${body}`)
       .digest('hex');
@@ -71,7 +74,8 @@ export function parseDiff(diff: string): ChangedFile[] {
  */
 export function anchored(file: ChangedFile, line: number, slack = 10): boolean {
   if (!Number.isInteger(line) || line < 1) return false;
-  if (file.deleted) return true;
+  // A deleted file, a pure rename and a binary file show no line on the new side, so the file itself is the anchor.
+  if (file.deleted || file.hunks.length === 0) return true;
   return file.hunks.some(
     (hunk) => line >= hunk.start - slack && line <= hunk.start + Math.max(hunk.lines, 1) - 1 + slack,
   );

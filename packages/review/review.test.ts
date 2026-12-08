@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { review } from './review.js';
-import type { Host, Lens, RunRequest } from './types.js';
+import type { Host, Lens, Result, RunRequest } from './types.js';
 
 const A = `diff --git a/src/a.ts b/src/a.ts
 index 1111111..2222222 100644
@@ -174,21 +174,13 @@ describe('review', () => {
     ]);
   });
 
-  it('counts a finding once when two units report it, or when it repeats one carried over', async () => {
+  it('counts a finding once when two units report it', async () => {
     const note = { ...p1('src/a.ts', 11, 'Unused constant'), priority: 'P2' };
     const twoUnits = fake({ general: { findings: [note] } });
-    const first = await review({ diff: A + B, head: 'one', unitChars: 10 }, twoUnits.host);
+    const result = await review({ diff: A + B, head: 'one', unitChars: 10 }, twoUnits.host);
     expect(twoUnits.calls).toHaveLength(2);
-    expect(first.findings).toHaveLength(1);
-    expect(first.score).toBe(5);
-
-    // src/a.ts is unchanged and carried over. The session for src/b.ts reports the same line in it again.
-    const second = await review(
-      { diff: A + B.replace('y = 2', 'y = 3'), head: 'two', prior: first, unitChars: 10 },
-      fake({ general: { findings: [note] } }).host,
-    );
-    expect(second.coverage).toMatchObject({ reviewed: 1, cached: 1 });
-    expect(second.findings).toHaveLength(1);
+    expect(result.findings).toHaveLength(1);
+    expect(result.score).toBe(5);
   });
 
   it('works with a host written as a class', async () => {
@@ -222,24 +214,68 @@ describe('review', () => {
   });
 
   it('reviews only what changed since the prior result and carries the rest over', async () => {
-    const first = await review(
-      { diff: A + B, head: 'one' },
-      fake({ general: { findings: [{ ...p1('src/b.ts', 2, 'Unused export'), priority: 'P2' }] } }).host,
-    );
-    expect(first.findings).toHaveLength(1);
+    const first = await review({ diff: A + B, head: 'one' }, fake({}).host);
 
-    const { host, calls } = fake({});
-    const second = await review({ diff: A.replace('const b = 2', 'const b = 3') + B, head: 'two', prior: first }, host);
+    const note = { ...p1('src/a.ts', 11, 'Unused constant'), priority: 'P2' };
+    const { host, calls } = fake({ general: { findings: [note] } });
+    const edited = A.replace('const b = 2', 'const b = 3') + B;
+    const second = await review({ diff: edited, head: 'two', prior: first }, host);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.prompt).toContain('const b = 3');
     expect(calls[0]?.prompt).not.toContain('export const y = 2');
     expect(second.coverage).toMatchObject({ files: 2, reviewed: 1, cached: 1 });
-    expect(second.findings).toMatchObject([{ path: 'src/b.ts', title: 'Unused export' }]);
+    expect(second.findings).toMatchObject([{ path: 'src/a.ts', title: 'Unused constant' }]);
     expect(second.files).toHaveLength(2);
 
-    const third = await review({ diff: A.replace('const b = 2', 'const b = 3') + B, head: 'two', prior: second }, host);
+    // Nothing moved, so nothing runs and the finding is carried over.
+    const third = await review({ diff: edited, head: 'two', prior: second }, host);
     expect(calls).toHaveLength(1);
     expect(third.coverage).toMatchObject({ reviewed: 0, cached: 2 });
+    expect(third.findings).toEqual(second.findings);
+  });
+
+  describe('a file with findings, once another file moves', () => {
+    const blocker = {
+      general: { findings: [p1('src/a.ts', 11)] },
+      verify: { verdicts: [{ n: 1, keep: true, why: 'lines 10-12 prove it' }] },
+    };
+    const before = (): Promise<Result> => review({ diff: A + B, head: 'one' }, fake(blocker).host);
+    const moved = A + B.replace('y = 2', 'y = 3');
+
+    it('is reviewed again, so a fix made in the other file clears its finding', async () => {
+      const first = await before();
+      expect(first.score).toBe(3);
+
+      const { host, calls } = fake({});
+      const second = await review({ diff: moved, head: 'two', prior: first }, host);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.prompt).toContain('const b = 2');
+      expect(calls[0]?.prompt).toContain('1. [P1] src/a.ts:11 Breaks the caller');
+      expect(second).toMatchObject({ score: 5, findings: [], coverage: { reviewed: 2, cached: 0 } });
+      expect(second.dropped).toMatchObject([
+        { finding: { path: 'src/a.ts', line: 11 }, reason: 'not reported again after the change moved' },
+      ]);
+    });
+
+    it('keeps the finding when the reviewer reports it again', async () => {
+      const second = await review({ diff: moved, head: 'two', prior: await before() }, fake(blocker).host);
+      expect(second).toMatchObject({
+        score: 3,
+        findings: [{ priority: 'P1', path: 'src/a.ts', line: 11 }],
+        dropped: [],
+      });
+    });
+
+    it('keeps the finding when the pass that would check it again fails', async () => {
+      const first = await before();
+      const second = await review(
+        { diff: moved, head: 'two', prior: first },
+        fake({ general: new Error('overloaded'), verify: blocker.verify }).host,
+      );
+      expect(second).toMatchObject({ score: 3, findings: [{ priority: 'P1', path: 'src/a.ts', line: 11 }], files: [] });
+      // The caller's prior result is not edited.
+      expect(first.findings[0]).toMatchObject({ priority: 'P1', check: 'lines 10-12 prove it' });
+    });
   });
 
   it('reviews a file again when its rules, the lenses or the tools changed, even if its hunks did not', async () => {

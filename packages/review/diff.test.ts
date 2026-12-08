@@ -91,6 +91,10 @@ describe('parseDiff', () => {
     const hash = (diff: string): string | undefined => parseDiff(diff)[0]?.hash;
     expect(hash(rebased)).toBe(hash(MODIFIED));
     expect(hash(edited)).not.toBe(hash(MODIFIED));
+    // A mode change has no hunk of its own, so the same hunks with a new mode are a different change.
+    const chmod = MODIFIED.replace('index 1111111', 'old mode 100755\nnew mode 100644\nindex 1111111');
+    expect(parseDiff(chmod)).toMatchObject([{ path: 'src/app.ts', hunks: [{ start: 10 }, { start: 41 }] }]);
+    expect(hash(chmod)).not.toBe(hash(MODIFIED));
     // A binary file has no hunks, so its blob ids are all that tell two versions apart.
     expect(hash(BINARY.replace('6666666', '7777777'))).not.toBe(hash(BINARY));
   });
@@ -117,5 +121,14 @@ describe('anchored', () => {
       expect(anchored(gone, line)).toBe(false);
     }
     expect(anchored(added, 1)).toBe(true);
+  });
+
+  it('accepts any line of a file the diff shows no lines of', () => {
+    // A rename with no edits can still break whatever opens the old path, and there is no hunk to point at.
+    for (const file of parseDiff(RENAMED + BINARY)) {
+      expect(file.hunks).toEqual([]);
+      expect(anchored(file, 7)).toBe(true);
+      expect(anchored(file, 0)).toBe(false);
+    }
   });
 });

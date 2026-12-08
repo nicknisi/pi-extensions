@@ -167,7 +167,7 @@ Two warnings for a runner on your own machine:
 
 1. **Prepare.** Split the diff into files, load the `.greptile/` config that applies to each file from the base commit, drop ignored files, and set aside files whose review would be unchanged since `prior`.
 2. **Review.** Pack the remaining files into units and run every lens on every unit through `host.run()`.
-3. **Check.** A finding must name a file in the change and a line within 10 lines of a changed hunk, or it moves to `dropped` with the reason. Two reports of the same line count once, and the one that loses also moves to `dropped`. A reply in which no finding names a file and a line counts as a failed session.
+3. **Check.** A finding must name a file in the change and a line within 10 lines of a changed hunk, or it moves to `dropped` with the reason. For a file the diff shows no lines of (deleted, renamed without edits, or binary), any line will do. Two reports of the same line count once, and the one that loses also moves to `dropped`. A reply in which no finding names a file and a line counts as a failed session.
 4. **Second look.** Every P0 and P1 goes to one more session that has to name the lines that prove it. A finding it does not keep is downgraded to P2, with `was` holding the old priority and `check` holding the reason.
 5. **Score.** A fixed table in code turns the findings into the score. No model picks the number.
 
@@ -187,7 +187,11 @@ These thresholds are a starting guess. They have not been tuned against real rev
 
 ### Re-review
 
-Pass the previous `Result` back as `prior`. A file is carried over, with its findings, only when its hunks, the rules that apply to it, the lenses and the host's tools are all the same as last time. Files in a unit where a session failed are not recorded, so they are reviewed again on the next run.
+Pass the previous `Result` back as `prior`. A file is carried over only when its hunks, its mode, the rules that apply to it, the lenses and the host's tools are all the same as last time, and either it had no findings or nothing in the change has moved.
+
+A finding can rest on another file, such as a caller that has been fixed since. So once anything in the change moves, files with findings are reviewed again. The reviewer is shown the earlier findings for the files it reads again and has to report one again for it to stand. One it does not report again moves to `dropped`, so the result says what went away. If that session fails, the earlier findings stand.
+
+Files in a unit where a session failed are not recorded, so they are reviewed again on the next run.
 
 The engine keeps no state. Where the result is stored is up to the host.
 
