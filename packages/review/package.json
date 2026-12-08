@@ -20,6 +20,7 @@
     "core.ts",
     "review.ts",
     "score.ts",
+    "format.ts",
     "greptile.ts",
     "diff.ts",
     "types.ts",

@@ -131,6 +131,19 @@ interface Result {
 
 `usage.tokens` and `usage.usd` are sums of what the host reported from `run()`, and stay 0 if it reports nothing.
 
+### Showing a result
+
+```ts
+import { toComment, toText } from '@nicknisi/pi-review/core';
+
+console.log(toText(result)); // for a terminal
+await postComment(toComment(result)); // Markdown for a pull request, posted by the host
+```
+
+`toComment` starts with `Confidence Score: N/5` and `Last reviewed commit: <head>`, the two lines tools that read Greptile's summary comment look for. Both come before any finding, so a finding's text can't pose as either. Pass the full commit hash as `head` if a tool should match the comment to a commit.
+
+Finding text is written by a model that read the code under review, so both functions treat it as untrusted. It is cut to one line with control characters removed. In the comment, Markdown and HTML characters are escaped, and `@` and `#` are followed by a zero-width space so they don't mention people or link issues. Bare URLs still become links.
+
 ## Other exports
 
 `loadRules`, `inScope`, `ignores`, `parseDiff`, `anchored` and `score` are exported from the core for hosts that want one piece, for example to show which rules apply to a path.
