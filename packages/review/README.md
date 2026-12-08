@@ -29,7 +29,9 @@ Both need the `pi` CLI on the machine, because review sessions run through it. T
 
 A first word that is not an option is the base. Everything else is passed on as [command line](#command-line) options. The command runs in the session's directory.
 
-While it runs, the status line says so. The result is added to the transcript as a message the model can see, so "fix the P1" works as your next prompt. It does not start a turn on its own. A failure shows as a notice.
+It reviews the branch as it is on disk, so edits you have not committed are included. A new file needs a `git add` first.
+
+While it runs, the status line says so. The result is added to the transcript as a message the model can see, so "fix the P1" works as your next prompt. It does not start a turn on its own, and if the agent is busy when the review ends, the message is added after that turn. A failure shows as a notice.
 
 The review sessions are separate `pi -p` processes that load none of your extensions. They use pi's default model unless you pass `--model`, not the session's current one. If you quit pi during a review, sessions that already started run to their end.
 
@@ -91,24 +93,23 @@ pi-review --base origin/main --comment    # print the pull request comment inste
 pi-review --base "$BASE_SHA" --state review.json --min-score 5
 ```
 
-`pi-review` reviews the commits between a base and a head in the current git repository. It takes the diff and the base's files from git, and runs each review session through the `pi` CLI, so it uses whatever models pi is signed in to on that machine.
+`pi-review` reviews the current branch as it is on disk against a base: its commits, plus uncommitted changes to files git tracks. It takes the diff and the base's files from git, and runs each review session through the `pi` CLI, so it uses whatever models pi is signed in to on that machine.
 
-| Option                               | Meaning                                                                                                                 |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| `--base <ref>`                       | What the change is compared against. Default `origin/HEAD`. The review starts from the merge base of this and the head. |
-| `--head <ref>`                       | The change to review. Default `HEAD`.                                                                                   |
-| `--model <id>`, `--thinking <level>` | Passed to pi for every session. Default: pi's own.                                                                      |
-| `--no-tools`                         | Review from the diff alone.                                                                                             |
-| `--state <file>`                     | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.         |
-| `--comment`                          | Print the pull request comment (Markdown) instead of terminal text.                                                     |
-| `--json`                             | Print the `Result` as JSON.                                                                                             |
-| `--min-score <n>`                    | Exit 1 when the score is below `n`.                                                                                     |
+| Option                               | Meaning                                                                                                               |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| `--base <ref>`                       | What the change is compared against. Default `origin/HEAD`. The review starts from the merge base of this and `HEAD`. |
+| `--model <id>`, `--thinking <level>` | Passed to pi for every session. Default: pi's own.                                                                    |
+| `--no-tools`                         | Review from the diff alone.                                                                                           |
+| `--state <file>`                     | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.       |
+| `--comment`                          | Print the pull request comment (Markdown) instead of terminal text.                                                   |
+| `--json`                             | Print the `Result` as JSON.                                                                                           |
+| `--min-score <n>`                    | Exit 1 when the score is below `n`.                                                                                   |
 
-Exit codes: 0 when the review ran, 1 when the score is under `--min-score`, 2 when the review could not run.
+Exit codes: 0 when the review ran, 1 when the score is under `--min-score`, 2 when the review could not run. That includes every session failing, for example when pi is not signed in, and nothing to review when `--json` or `--comment` was asked for.
 
 Things to know:
 
-- It reviews commits. Uncommitted changes are not in the diff.
+- It reviews what is on disk, because that is what the review sessions read. Uncommitted changes to tracked files are included, and the result's `head` then ends in `-dirty`. A new file git does not track yet is left out, and the terminal output says how many were. `git add` it to include it. To review another branch, check it out first, in a `git worktree` if you don't want to leave yours.
 - It needs the history back to the merge base, so a CI checkout must not be shallow (`fetch-depth: 0`).
 - Sessions get `read`, `grep` and `find`, and load none of the repository's or your own pi extensions, skills, prompt templates or context files. A change under review could otherwise bring its own and steer the reviewer.
 - pi's `read` is not limited to the repository. On a machine that reviews other people's changes, run it as a user that cannot read your own files.

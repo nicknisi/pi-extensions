@@ -31,6 +31,7 @@ interface Fake {
   files?: Record<string, string>;
   reply?: (session: Session) => string;
   showFails?: string;
+  status?: string;
 }
 
 function fake(over: Fake = {}) {
@@ -43,6 +44,7 @@ function fake(over: Fake = {}) {
       if (args[0] === 'rev-parse') return args[1] === '--show-toplevel' ? '/repo\n' : `${HEAD}\n`;
       if (args[0] === 'merge-base') return `${BASE}\n`;
       if (args.includes('diff')) return over.diff ?? DIFF;
+      if (args[0] === 'status') return over.status ?? '';
       if (args[0] === 'show') {
         if (over.showFails) throw new Error(`Command failed: git show\n${over.showFails}`);
         const path = (args[1] ?? '').slice(BASE.length + 1);
@@ -69,18 +71,12 @@ afterEach(async () => {
 });
 
 describe('main', () => {
-  it('reviews the change between the merge base and the head', async () => {
+  it('reviews what is on disk against the merge base', async () => {
     const { deps, sessions, out, git } = fake();
     expect(await main([], deps)).toBe(0);
     expect(git).toContainEqual(['merge-base', 'origin/HEAD', HEAD]);
-    expect(git).toContainEqual([
-      '-c',
-      'core.quotePath=false',
-      'diff',
-      '--no-color',
-      '--no-ext-diff',
-      `${BASE}..${HEAD}`,
-    ]);
+    // No head in the range: the sessions read files from disk, so the diff is of the working tree.
+    expect(git).toContainEqual(['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', BASE]);
     expect(sessions).toHaveLength(1);
     expect(sessions[0]).toMatchObject({ tools: ['read', 'grep', 'find'], cwd: '/repo', model: undefined });
     expect(sessions[0]?.prompt).toContain('queue.push(job);');
@@ -107,7 +103,43 @@ describe('main', () => {
     const { deps, sessions, out } = fake({ diff: '\n' });
     expect(await main(['--base', 'main'], deps)).toBe(0);
     expect(sessions).toHaveLength(0);
-    expect(out[0]).toBe('nothing to review: no changes between main and HEAD');
+    expect(out[0]).toBe('nothing to review: no changes against main');
+    // A plain line would be read as the result by whatever asked for JSON or a comment.
+    for (const format of ['--json', '--comment']) {
+      await expect(main([format], fake({ diff: '\n' }).deps)).rejects.toThrow('nothing to review');
+    }
+  });
+
+  it('marks the head when files have uncommitted changes, and says what git does not track', async () => {
+    const status = ' M src/queue.ts\n?? notes.md\n?? scratch/\n';
+    const dirty = fake({ status });
+    await main(['--json'], dirty.deps);
+    expect(JSON.parse(dirty.out[0] ?? '')).toMatchObject({ head: `${HEAD}-dirty` });
+    expect(dirty.out).toHaveLength(1);
+
+    const text = fake({ status });
+    await main([], text.deps);
+    expect(text.out[0]).toContain(`${HEAD.slice(0, 12)}-dirty  `);
+    expect(text.out[1]).toBe('not reviewed: 2 new paths git does not track yet (git add to include)');
+
+    const onlyNew = fake({ status: '?? notes.md\n' });
+    await main(['--json'], onlyNew.deps);
+    expect(JSON.parse(onlyNew.out[0] ?? '')).toMatchObject({ head: HEAD });
+  });
+
+  it('fails, and keeps the last result, when no session could run', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'pi-review-'));
+    const state = join(dir, 'state.json');
+    const down = fake({
+      reply: () => {
+        throw new Error('pi is not signed in');
+      },
+    });
+    await expect(main(['--state', state, '--min-score', '3'], down.deps)).rejects.toThrow(
+      'no review ran: pi is not signed in',
+    );
+    expect(down.out).toHaveLength(0);
+    await expect(readFile(state, 'utf8')).rejects.toThrow('ENOENT');
   });
 
   it('passes the model and thinking level on, and can run without tools', async () => {

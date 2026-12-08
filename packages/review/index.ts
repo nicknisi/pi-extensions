@@ -26,8 +26,9 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
       } finally {
         if (ctx.hasUI) ctx.ui.setStatus(STATUS, undefined);
       }
-      // In the transcript and in the model's context, so "fix these" works as the next prompt. It starts no turn itself.
-      pi.sendMessage({ customType: 'review', content: out.join('\n'), display: true });
+      // In the transcript and in the model's context, so "fix these" works as the next prompt.
+      // triggerTurn is spelled out: left unset, a review that ends while the agent is busy is steered into that run.
+      pi.sendMessage({ customType: 'review', content: out.join('\n'), display: true }, { triggerTurn: false });
     },
   });
 }

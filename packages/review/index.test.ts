@@ -18,13 +18,17 @@ const DIFF = [
 
 function setup(git: Deps['git']) {
   const sent: { customType: string; content: string; display: boolean }[] = [];
+  const options: unknown[] = [];
   const notices: string[] = [];
   const status: (string | undefined)[] = [];
   const seen: { cwd?: string; argv: string[][] } = { argv: [] };
   let handler: Handler | undefined;
   const pi = {
     registerCommand: (_name: string, options: { handler: Handler }) => (handler = options.handler),
-    sendMessage: (message: (typeof sent)[number]) => sent.push(message),
+    sendMessage: (message: (typeof sent)[number], how?: unknown) => {
+      sent.push(message);
+      options.push(how);
+    },
   };
   // SAFETY: register() touches only registerCommand and sendMessage, and the test supplies both.
   register(pi as unknown as ExtensionAPI, (cwd) => {
@@ -47,13 +51,14 @@ function setup(git: Deps['git']) {
     if (!handler) throw new Error('no command was registered');
     return handler(args, ctx(hasUI));
   };
-  return { run, sent, notices, status, seen };
+  return { run, sent, options, notices, status, seen };
 }
 
 const repo: Deps['git'] = async (args) => {
   if (args[0] === 'rev-parse') return args[1] === '--show-toplevel' ? '/work\n' : `${'a'.repeat(40)}\n`;
   if (args[0] === 'merge-base') return `${'b'.repeat(40)}\n`;
   if (args.includes('diff')) return DIFF;
+  if (args[0] === 'status') return '';
   throw new Error("Command failed: git show\nfatal: path 'x' does not exist in 'b'");
 };
 
@@ -67,13 +72,15 @@ describe('argvOf', () => {
 
 describe('/review', () => {
   it('reviews in the session directory and puts the result in the transcript', async () => {
-    const { run, sent, status, seen } = setup(repo);
+    const { run, sent, options, status, seen } = setup(repo);
     await run('main');
     expect(seen.cwd).toBe('/work');
     expect(seen.argv).toContainEqual(['merge-base', 'main', 'a'.repeat(40)]);
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ customType: 'review', display: true });
     expect(sent[0]?.content).toContain('Confidence  5/5  nothing blocking');
+    // Without this a review that ends while the agent is busy is steered into that run.
+    expect(options).toEqual([{ triggerTurn: false }]);
     expect(status).toEqual(['reviewing…', undefined]);
   });
 

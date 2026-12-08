@@ -5,11 +5,10 @@ import { review, toComment, toText, type Host, type Result, type Tool, type Usag
 
 const USAGE = `Usage: pi-review [options]
 
-Reviews the commits between a base and a head in the current git repository.
-The review sessions run through the pi CLI, with read-only tools.
+Reviews this branch as it is on disk against a base: its commits, plus uncommitted
+changes to files git tracks. The review sessions run through the pi CLI, with read-only tools.
 
   --base <ref>        What the change is compared against (default: origin/HEAD)
-  --head <ref>        The change to review (default: HEAD)
   --model <id>        Model for the sessions, as pi names it (default: pi's own)
   --thinking <level>  Thinking level for the sessions
   --no-tools          Review from the diff alone, without reading other files
@@ -186,7 +185,6 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     args: [...argv],
     options: {
       base: { type: 'string', default: 'origin/HEAD' },
-      head: { type: 'string', default: 'HEAD' },
       model: { type: 'string' },
       thinking: { type: 'string' },
       'no-tools': { type: 'boolean', default: false },
@@ -207,27 +205,25 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   }
 
   // A ref is handed to git as an argument, so one that looks like an option must not get that far.
-  for (const ref of [values.base, values.head]) {
-    if (ref.startsWith('-')) throw new Error(`"${ref}" is not a ref`);
-  }
+  if (values.base.startsWith('-')) throw new Error(`"${values.base}" is not a ref`);
 
   const one = async (args: readonly string[]): Promise<string> => (await deps.git(args)).trim();
   const cwd = await one(['rev-parse', '--show-toplevel']);
-  const head = await one(['rev-parse', '--verify', `${values.head}^{commit}`]);
+  const commit = await one(['rev-parse', '--verify', 'HEAD^{commit}']);
   // The merge base, so the review covers what this change adds and reads its rules from before the change.
-  const base = await one(['merge-base', values.base, head]);
-  const diff = await deps.git([
-    '-c',
-    'core.quotePath=false',
-    'diff',
-    '--no-color',
-    '--no-ext-diff',
-    `${base}..${head}`,
-  ]);
+  const base = await one(['merge-base', values.base, commit]);
+  // Against the working tree, not the head commit: the sessions read files from disk, so the diff has to be of what is on disk.
+  const diff = await deps.git(['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', base]);
   if (!diff.trim()) {
-    deps.write(`nothing to review: no changes between ${values.base} and ${values.head}`);
+    const nothing = `nothing to review: no changes against ${values.base}`;
+    // These formats have no way to say that, and a plain line would be taken for a result.
+    if (values.json || values.comment) throw new Error(nothing);
+    deps.write(nothing);
     return 0;
   }
+  const status = (await deps.git(['status', '--porcelain'])).split('\n').filter(Boolean);
+  const untracked = status.filter((line) => line.startsWith('??')).length;
+  const head = status.length > untracked ? `${commit}-dirty` : commit;
 
   const slot = limited(SESSIONS_AT_ONCE);
   const host: Host = {
@@ -254,8 +250,18 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   };
   const prior = values.state === undefined ? undefined : await priorFrom(values.state);
   const result = await review({ diff, head, ...(prior ? { prior } : {}) }, host);
+  // pi missing or signed out fails every session. That is a review that did not run, not a low score to print or keep.
+  if (result.usage.runs > 0 && result.coverage.failed.length >= result.usage.runs) {
+    throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
+  }
   if (values.state !== undefined) await writeFile(values.state, `${JSON.stringify(result, null, 2)}\n`);
 
   deps.write(values.json ? JSON.stringify(result, null, 2) : values.comment ? toComment(result) : toText(result));
+  // shortcut: files git does not track yet are left out, diff them with --no-index if people expect them reviewed.
+  if (untracked > 0 && !values.json && !values.comment) {
+    deps.write(
+      `not reviewed: ${untracked} new ${untracked === 1 ? 'path' : 'paths'} git does not track yet (git add to include)`,
+    );
+  }
   return min !== undefined && result.score < min ? 1 : 0;
 }

@@ -44,6 +44,9 @@ describe('toText', () => {
     const head = '9f3c2ab41d07e5b8a6c1f0e2d4b7a9c3e5f10826';
     expect(toText(result({ head }))).toContain('\n9f3c2ab41d07  2 of 2 files reviewed');
     expect(COMMIT.exec(toComment(result({ head })))?.[1]).toBe(head);
+    // What a host adds after the hash, such as a mark for uncommitted changes, stays in both.
+    expect(toText(result({ head: `${head}-dirty` }))).toContain('\n9f3c2ab41d07-dirty  2 of 2 files reviewed');
+    expect(toComment(result({ head: `${head}-dirty` }))).toContain(`${head}-dirty`);
   });
 
   it('lists blockers first, with what the second look said', () => {

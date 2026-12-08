@@ -8,7 +8,8 @@ const ordered = (findings: readonly Finding[]): Finding[] =>
 const plural = (count: number, one: string): string => `${count} ${one}${count === 1 ? '' : 's'}`;
 
 // A full commit hash is cut for the terminal. The comment keeps it whole, for tools that match on it.
-const short = (head: string): string => (/^[0-9a-f]{40}$/i.test(head) ? head.slice(0, 12) : head);
+/** A full commit id cut to 12 characters. What follows it, such as `-dirty`, stays. */
+const short = (head: string): string => head.replace(/^([0-9a-f]{12})[0-9a-f]{28}(?![0-9a-f])/i, '$1');
 
 // Finding text is written by a model that read the code under review, so it is untrusted: keep it to one line with no control characters.
 const oneLine = (text: string): string =>
