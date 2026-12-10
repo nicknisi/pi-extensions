@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CLASSIFIER_PRESETS } from '@nicknisi/pi-shared';
 import { DEFAULT_ANSWER_CONFIG, loadAnswerConfig, parseModelPreference } from './config.js';
 
 const tempDirs: string[] = [];
@@ -12,10 +13,10 @@ function tempDir(): string {
   return dir;
 }
 
-function writeConfig(agentDir: string, value: unknown): void {
+function writeConfig(agentDir: string, value: unknown, name = 'answer.json'): void {
   const dir = join(agentDir, 'configs');
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'answer.json'), JSON.stringify(value));
+  writeFileSync(join(dir, name), JSON.stringify(value));
 }
 
 afterEach(() => {
@@ -54,15 +55,45 @@ describe('loadAnswerConfig', () => {
     });
   });
 
-  it('loads hint classifiers on their own, and an empty list turns the hint off', () => {
+  it('loads hint classifiers on their own, accepts presets, and an empty list turns the hint off', () => {
     const agentDir = tempDir();
     writeConfig(agentDir, { hintModels: [] });
     expect(loadAnswerConfig(agentDir)).toEqual({ config: { ...DEFAULT_ANSWER_CONFIG, hintModels: [] }, warnings: [] });
+
+    writeConfig(agentDir, { hintModels: 'clef-flash' });
+    expect(loadAnswerConfig(agentDir)).toEqual({
+      config: { ...DEFAULT_ANSWER_CONFIG, hintModels: [...CLASSIFIER_PRESETS['clef-flash']] },
+      warnings: [],
+    });
+  });
+
+  it('inherits shared classifier.json when hintModels is omitted and lets answer.json override it', () => {
+    const agentDir = tempDir();
+    writeConfig(agentDir, { preset: 'clef' }, 'classifier.json');
+    expect(loadAnswerConfig(agentDir)).toEqual({
+      config: { ...DEFAULT_ANSWER_CONFIG, hintModels: [...CLASSIFIER_PRESETS.clef] },
+      warnings: [],
+    });
+
+    writeConfig(agentDir, { extractionModels: ['anthropic/claude-haiku-4-5'] });
+    expect(loadAnswerConfig(agentDir)).toEqual({
+      config: {
+        extractionModels: ['anthropic/claude-haiku-4-5'],
+        hintModels: [...CLASSIFIER_PRESETS.clef],
+      },
+      warnings: [],
+    });
+
+    writeConfig(agentDir, { hintModels: [] });
+    expect(loadAnswerConfig(agentDir)).toEqual({
+      config: { ...DEFAULT_ANSWER_CONFIG, hintModels: [] },
+      warnings: [],
+    });
   });
 
   it('warns and keeps the default hint classifiers for an invalid list', () => {
     const agentDir = tempDir();
-    writeConfig(agentDir, { hintModels: ['jev'] });
+    writeConfig(agentDir, { hintModels: ['not-a-model'] });
     const result = loadAnswerConfig(agentDir);
     expect(result.config).toEqual(DEFAULT_ANSWER_CONFIG);
     expect(result.warnings[0]).toContain('hintModels');

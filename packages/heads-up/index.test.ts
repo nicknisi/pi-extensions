@@ -472,6 +472,34 @@ describe('heads-up', () => {
     expect(readStore().events[0]).not.toHaveProperty('score');
   });
 
+  it('uses shared classifier.json for the gate unless gateModels overrides it', async () => {
+    mkdirSync(join(dir, 'configs'), { recursive: true });
+    writeFileSync(join(dir, 'configs', 'classifier.json'), JSON.stringify({ preset: 'clef' }));
+    const registry = {
+      getAvailableOfType: vi.fn(async () => [
+        { provider: 'typesafe', id: 'jev-latest' },
+        { provider: 'openrouter', id: 'cloudflare/clef' },
+      ]),
+      classify: vi.fn(async () => ({ stopReason: 'stop', answers: { q: { type: 'bool', probability: 0.8 } } })),
+    };
+    const h = harness(NOTE, registry);
+    await h.fire('session_start');
+    await h.commands.get('heads-up')!('', h.ctx);
+    expect(h.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining('Gate: openrouter/cloudflare/clef (shadow, scores only).'),
+      'info',
+    );
+
+    writeFileSync(join(dir, 'configs', 'heads-up.json'), JSON.stringify({ gateModels: 'jev' }));
+    const overridden = harness(NOTE, registry);
+    await overridden.fire('session_start');
+    await overridden.commands.get('heads-up')!('', overridden.ctx);
+    expect(overridden.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining('Gate: typesafe/jev-latest (shadow, scores only).'),
+      'info',
+    );
+  });
+
   it('/heads-up off stops checks', async () => {
     const h = harness();
     await h.fire('session_start');

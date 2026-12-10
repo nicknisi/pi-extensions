@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
-import { DEFAULT_CLASSIFIERS } from '@nicknisi/pi-shared';
+import { DEFAULT_CLASSIFIERS, loadClassifierConfig, resolveClassifierSpecs } from '@nicknisi/pi-shared';
 
 export interface HeadsUpConfig {
   /** A turn with at least this many tool calls counts as long. */
@@ -64,9 +64,13 @@ export function loadConfig(agentDir = getAgentDir()): { config: HeadsUpConfig; w
   try {
     raw = readJson(path);
   } catch (error) {
+    const shared = loadClassifierConfig(agentDir);
     return {
-      config: { ...DEFAULT_CONFIG },
-      warnings: [`heads-up: invalid config at ${path}: ${error instanceof Error ? error.message : String(error)}`],
+      config: { ...DEFAULT_CONFIG, gateModels: shared.models },
+      warnings: [
+        `heads-up: invalid config at ${path}: ${error instanceof Error ? error.message : String(error)}`,
+        ...shared.warnings,
+      ],
     };
   }
   const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
@@ -84,10 +88,18 @@ export function loadConfig(agentDir = getAgentDir()): { config: HeadsUpConfig; w
         : DEFAULT_CONFIG.gateThreshold,
     gateEnforce: o.gateEnforce === true,
   };
-  if (o.gateModels !== undefined) {
-    if (Array.isArray(o.gateModels) && o.gateModels.every((m) => typeof m === 'string' && parseModelSpec(m)))
-      config.gateModels = o.gateModels.map((m: string) => m.trim());
-    else warnings.push('heads-up: config gateModels must be an array of provider/model-id strings; using the default');
+  const resolvedGate = o.gateModels !== undefined ? resolveClassifierSpecs(o.gateModels) : undefined;
+  if (resolvedGate !== undefined) {
+    config.gateModels = resolvedGate;
+  } else {
+    if (o.gateModels !== undefined) {
+      warnings.push(
+        'heads-up: config gateModels must be a classifier preset or an array of presets or provider/model-id strings; using the default',
+      );
+    }
+    const shared = loadClassifierConfig(agentDir);
+    config.gateModels = shared.models;
+    warnings.push(...shared.warnings);
   }
   if (o.model !== undefined) {
     if (typeof o.model === 'string' && parseModelSpec(o.model)) config.model = o.model.trim();
