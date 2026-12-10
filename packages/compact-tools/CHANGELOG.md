@@ -1,5 +1,12 @@
 # @nicknisi/pi-compact-tools
 
+## 0.3.6
+
+### Patch Changes
+
+- Updated dependencies [c8f5bc1]
+  - @nicknisi/pi-shared@0.14.0
+
 ## 0.3.5
 
 ### Patch Changes

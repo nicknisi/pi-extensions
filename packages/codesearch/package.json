@@ -1,6 +1,6 @@
 {
   "name": "@nicknisi/pi-codesearch",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "description": "Public GitHub code search and focused file fetching for Pi",
   "keywords": [
     "pi",

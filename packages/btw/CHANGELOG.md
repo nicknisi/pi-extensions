@@ -1,5 +1,12 @@
 # @nicknisi/pi-btw
 
+## 0.3.9
+
+### Patch Changes
+
+- Updated dependencies [c8f5bc1]
+  - @nicknisi/pi-shared@0.14.0
+
 ## 0.3.8
 
 ### Patch Changes
