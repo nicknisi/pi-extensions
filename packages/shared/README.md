@@ -185,19 +185,39 @@ For tools registered with `exposure: 'deferred'`: when pi's built-in `tool_searc
 ### Classifiers (`classifier.ts`)
 
 ```ts
-import { classifyBool, DEFAULT_CLASSIFIERS, findClassifier } from '@nicknisi/pi-shared';
+import {
+  CLASSIFIER_PRESETS,
+  classifyBool,
+  DEFAULT_CLASSIFIERS,
+  findClassifier,
+  loadClassifierConfig,
+  resolveClassifierSpecs,
+} from '@nicknisi/pi-shared';
 
-const model = await findClassifier(ctx.modelRegistry, DEFAULT_CLASSIFIERS);
+const { models, warnings } = loadClassifierConfig();
+const model = await findClassifier(ctx.modelRegistry, models);
 const p = model
   ? await classifyBool(ctx.modelRegistry, model, { message }, { instructions, criteria: { true: '…', false: '…' } })
   : undefined;
 ```
 
-Optional classifier calls that degrade instead of failing. `findClassifier` returns the first `provider/model-id` in the list that is an available classifier with credentials, or `undefined`. That covers no match, no credentials, a failed lookup, and a pi without classifier support. `classifyBool` returns the probability for one yes/no question, or `undefined` on an error result or a throw. `DEFAULT_CLASSIFIERS` lists TypeSafe's Jev on every provider pi lists it under. Used by `heads-up` (check gate) and `answer` (footer hint).
+Optional classifier calls that degrade instead of failing. `findClassifier` returns the first `provider/model-id` in the list that is an available classifier with credentials, or `undefined`. That covers no match, no credentials, a failed lookup, and a pi without classifier support. `classifyBool` returns the probability for one yes/no question, or `undefined` on an error result or a throw.
+
+`CLASSIFIER_PRESETS` maps preset names (`jev`, `clef`, `clef-flash`, `clef-omni`) to ordered provider/model-id lists; `DEFAULT_CLASSIFIERS` aliases `CLASSIFIER_PRESETS.jev`. `resolveClassifierSpecs` expands a preset name or an array of presets and `provider/model-id` strings (deduplicated; `[]` disables classifiers; returns `undefined` on any invalid entry). `loadClassifierConfig(agentDir?)` reads `~/.pi/agent/configs/classifier.json` (`{ "preset": "clef" }` and/or `{ "models": [...] }`, where `models` takes precedence) and falls back to `DEFAULT_CLASSIFIERS` when missing or invalid. Used by `heads-up` (check gate), `answer` (footer hint), and `session-name` (auto-rename).
 
 ## Configuration
 
-No config files or options. Environment variables read at call time:
+Optional shared classifier config at `~/.pi/agent/configs/classifier.json` (read by `loadClassifierConfig()`):
+
+```json
+{
+  "preset": "clef"
+}
+```
+
+Accepts `"preset"` (`"jev"`, `"clef"`, `"clef-flash"`, `"clef-omni"`) or `"models"` (a preset name, or an array of preset names and `provider/model-id` strings; `[]` disables classifiers globally; `"models"` takes precedence over `"preset"`). Per-extension config fields (`hintModels`, `gateModels`, `renameModels`) override it when set.
+
+Environment variables read at call time:
 
 - `PI_SUBAGENTS_DIR` — when set, worktrees, child sessions and workflow run dirs (and, by convention, consuming extensions' run artifacts and patch state) live under it. See `subagentsDir()`.
 - `PI_CODING_AGENT_DIR` — the pi agent dir used for default worktree (`subagent-worktrees/`) and workflow run locations; defaults to `~/.pi/agent`.

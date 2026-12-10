@@ -54,7 +54,9 @@ import {
   classifyBool,
   DEFAULT_CLASSIFIERS,
   findClassifier,
+  loadClassifierConfig,
   recordUsage,
+  resolveClassifierSpecs,
   selectSideModel,
   withSessionFallback,
 } from '@nicknisi/pi-shared';
@@ -112,23 +114,26 @@ const DEFAULT_CONFIG: SessionNameConfig = {
 };
 
 function loadConfig(): SessionNameConfig {
+  const agentDir = getAgentDir();
+  const sharedModels = () => loadClassifierConfig(agentDir).models;
   try {
     // `getAgentDir()`, not a hardcoded ~/.pi/agent: the agent dir is
     // configurable, and reading the wrong one silently ignores the user's config.
-    const path = join(getAgentDir(), 'configs', 'session-name.json');
+    const path = join(agentDir, 'configs', 'session-name.json');
     const raw = readFileSync(path, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<SessionNameConfig>;
-    const merged = { ...DEFAULT_CONFIG, ...parsed };
+    const parsed = JSON.parse(raw) as unknown;
+    const o = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    const merged = { ...DEFAULT_CONFIG, ...(o as Partial<SessionNameConfig>) };
     if (!Number.isInteger(merged.renameEvery) || merged.renameEvery < 1)
       merged.renameEvery = DEFAULT_CONFIG.renameEvery;
     if (typeof merged.renameThreshold !== 'number' || !(merged.renameThreshold > 0 && merged.renameThreshold <= 1))
       merged.renameThreshold = DEFAULT_CONFIG.renameThreshold;
-    if (!Array.isArray(merged.renameModels) || !merged.renameModels.every((m) => typeof m === 'string'))
-      merged.renameModels = DEFAULT_CONFIG.renameModels;
+    const resolvedModels = o.renameModels !== undefined ? resolveClassifierSpecs(o.renameModels) : undefined;
+    merged.renameModels = resolvedModels ?? sharedModels();
     if (typeof merged.autoRename !== 'boolean') merged.autoRename = DEFAULT_CONFIG.autoRename;
     return merged;
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, renameModels: sharedModels() };
   }
 }
 

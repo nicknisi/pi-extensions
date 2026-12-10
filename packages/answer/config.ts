@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
-import { DEFAULT_CLASSIFIERS } from '@nicknisi/pi-shared';
+import { DEFAULT_CLASSIFIERS, loadClassifierConfig, resolveClassifierSpecs } from '@nicknisi/pi-shared';
 
 export interface AnswerConfig {
   /** Ordered provider/model-id candidates; the first available authenticated model wins. */
@@ -39,15 +39,25 @@ export function parseModelPreference(value: string): ModelPreference | undefined
 
 export function loadAnswerConfig(agentDir = getAgentDir()): LoadedAnswerConfig {
   const path = answerConfigPath(agentDir);
-  if (!existsSync(path)) return { config: { ...DEFAULT_ANSWER_CONFIG }, warnings: [] };
+  if (!existsSync(path)) {
+    const shared = loadClassifierConfig(agentDir);
+    return {
+      config: { ...DEFAULT_ANSWER_CONFIG, hintModels: shared.models },
+      warnings: shared.warnings,
+    };
+  }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, 'utf8'));
   } catch (error) {
+    const shared = loadClassifierConfig(agentDir);
     return {
-      config: { ...DEFAULT_ANSWER_CONFIG },
-      warnings: [`Invalid answer config at ${path}: ${error instanceof Error ? error.message : String(error)}`],
+      config: { ...DEFAULT_ANSWER_CONFIG, hintModels: shared.models },
+      warnings: [
+        `Invalid answer config at ${path}: ${error instanceof Error ? error.message : String(error)}`,
+        ...shared.warnings,
+      ],
     };
   }
 
@@ -66,9 +76,18 @@ export function loadAnswerConfig(agentDir = getAgentDir()): LoadedAnswerConfig {
         `Invalid answer config at ${path}: extractionModels must be a non-empty array of provider/model-id strings`,
       );
   }
-  if (o.hintModels !== undefined) {
-    if (specs(o.hintModels)) config.hintModels = dedupe(o.hintModels);
-    else warnings.push(`Invalid answer config at ${path}: hintModels must be an array of provider/model-id strings`);
+  const resolvedHints = o.hintModels !== undefined ? resolveClassifierSpecs(o.hintModels) : undefined;
+  if (resolvedHints !== undefined) {
+    config.hintModels = resolvedHints;
+  } else {
+    if (o.hintModels !== undefined) {
+      warnings.push(
+        `Invalid answer config at ${path}: hintModels must be a classifier preset or an array of presets or provider/model-id strings`,
+      );
+    }
+    const shared = loadClassifierConfig(agentDir);
+    config.hintModels = shared.models;
+    warnings.push(...shared.warnings);
   }
 
   return { config, warnings };

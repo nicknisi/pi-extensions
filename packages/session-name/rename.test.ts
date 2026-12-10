@@ -27,7 +27,9 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 const user = (text: string) => ({ type: 'message', message: { role: 'user', content: text } }) as SessionEntry;
 
-async function harness(opts: { probability?: number; classifier?: boolean } = {}) {
+async function harness(
+  opts: { probability?: number; classifier?: boolean; available?: Array<{ provider: string; id: string }> } = {},
+) {
   const { default: extension } = await import('./index.js');
   const handlers = new Map<string, Handler>();
   const entries: SessionEntry[] = [];
@@ -49,7 +51,8 @@ async function harness(opts: { probability?: number; classifier?: boolean } = {}
     ui: { notify, setTitle() {} },
     sessionManager: { getBranch: () => entries, getEntries: () => entries },
     modelRegistry: {
-      getAvailableOfType: async () => (opts.classifier === false ? [] : [{ provider: 'typesafe', id: 'jev-latest' }]),
+      getAvailableOfType: async () =>
+        opts.available ?? (opts.classifier === false ? [] : [{ provider: 'typesafe', id: 'jev-latest' }]),
       classify,
     },
   } as unknown as ExtensionContext;
@@ -127,4 +130,36 @@ it('does nothing without a classifier', async () => {
   await h.prompt('Make the dark mode toggle persist');
   expect(h.classify).not.toHaveBeenCalled();
   expect(h.current()).toBe('Fix the flaky login test');
+});
+
+it('uses shared classifier.json unless renameModels overrides it', async () => {
+  const available = [
+    { provider: 'typesafe', id: 'jev-latest' },
+    { provider: 'openrouter', id: 'cloudflare/clef' },
+  ];
+  writeFileSync(join(dir, 'configs/classifier.json'), JSON.stringify({ preset: 'clef' }));
+  const h = await harness({ available });
+  await h.prompt('Fix the flaky login test');
+  await h.prompt('Now add dark mode to settings');
+  await h.prompt('Make the dark mode toggle persist');
+  expect(h.classify).toHaveBeenCalledWith(
+    { provider: 'openrouter', id: 'cloudflare/clef' },
+    expect.anything(),
+    expect.anything(),
+  );
+
+  vi.resetModules();
+  writeFileSync(
+    join(dir, 'configs/session-name.json'),
+    JSON.stringify({ setTitle: false, renameEvery: 2, renameModels: 'jev' }),
+  );
+  const overridden = await harness({ available });
+  await overridden.prompt('Fix the flaky login test');
+  await overridden.prompt('Now add dark mode to settings');
+  await overridden.prompt('Make the dark mode toggle persist');
+  expect(overridden.classify).toHaveBeenCalledWith(
+    { provider: 'typesafe', id: 'jev-latest' },
+    expect.anything(),
+    expect.anything(),
+  );
 });
