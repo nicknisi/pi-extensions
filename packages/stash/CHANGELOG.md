@@ -1,5 +1,11 @@
 # @nicknisi/pi-stash
 
+## 0.2.3
+
+### Patch Changes
+
+- 2754035: Allow overriding the stash shortcut with `stash.toggle` in Pi's `keybindings.json`. The widget uses the configured shortcut, and `ctrl+s` remains the default.
+
 ## 0.2.2
 
 ### Patch Changes
