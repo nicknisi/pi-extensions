@@ -206,6 +206,12 @@ importers:
 
   packages/turn-timer: {}
 
+  packages/video:
+    dependencies:
+      '@nicknisi/pi-shared':
+        specifier: workspace:*
+        version: link:../shared
+
   packages/workflows:
     dependencies:
       '@nicknisi/pi-shared':
