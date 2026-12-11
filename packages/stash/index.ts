@@ -1,13 +1,9 @@
 /**
  * Message Stash Extension
  *
- * Replicates Claude Code's message stash: press ctrl+s to stash
- * whatever you've typed in the input box, do something else, then press
- * ctrl+s again (with an empty input) to restore it.
- *
- * - ctrl+s with text in the editor → pushes it onto a stack and clears
- * - ctrl+s with an empty editor   → pops the most recent stash back
- * - sending another message        → auto-restores this session's most recent stash
+ * Replicates Claude Code's message stash: press the stash shortcut (ctrl+s
+ * by default) to park a draft, then press it again with an empty editor
+ * to restore it. Sending another prompt also restores this session's newest draft.
  *
  * Stashes are saved per working directory under the agent dir, so they
  * survive /reload, restarts and new sessions. A widget above the editor shows
@@ -31,6 +27,20 @@ import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 
 const WIDGET_KEY = 'message-stash';
+const DEFAULT_SHORTCUT = 'ctrl+s';
+type ShortcutKey = Parameters<ExtensionAPI['registerShortcut']>[0];
+
+/** Like model-switch, read our own entry rather than registering a Pi keybinding action. */
+function loadShortcut(): ShortcutKey {
+  try {
+    const key: unknown = JSON.parse(readFileSync(join(getAgentDir(), 'keybindings.json'), 'utf8'))?.['stash.toggle'];
+    if (typeof key === 'string' && key.trim()) return key.trim() as ShortcutKey;
+  } catch {
+    // Missing or unreadable config: keep the default.
+  }
+  return DEFAULT_SHORTCUT;
+}
+
 /** Oldest drafts beyond this are dropped. */
 export const MAX_DRAFTS = 10;
 
@@ -154,6 +164,7 @@ export function preview(text: string, max = 60): string {
 }
 
 export default function stash(pi: ExtensionAPI) {
+  const shortcut = loadShortcut();
   const updateWidget = (ctx: ExtensionContext) => {
     const drafts = list(ctx.cwd);
     if (drafts.length === 0) {
@@ -163,7 +174,7 @@ export default function stash(pi: ExtensionAPI) {
     const theme = ctx.ui.theme;
     const count = drafts.length > 1 ? theme.fg('dim', ` (+${drafts.length - 1} more)`) : '';
     ctx.ui.setWidget(WIDGET_KEY, [
-      `${theme.fg('accent', '⧉ stashed:')} ${theme.fg('muted', preview(drafts.at(-1)!.text))}${count} ${theme.fg('dim', '· ctrl+s to restore')}`,
+      `${theme.fg('accent', '⧉ stashed:')} ${theme.fg('muted', preview(drafts.at(-1)!.text))}${count} ${theme.fg('dim', `· ${shortcut} to restore`)}`,
     ]);
   };
 
@@ -192,7 +203,7 @@ export default function stash(pi: ExtensionAPI) {
     if (tui(ctx)) run(ctx, () => updateWidget(ctx));
   });
 
-  pi.registerShortcut('ctrl+s', {
+  pi.registerShortcut(shortcut, {
     description: 'Stash / restore the typed message',
     handler: async (ctx) => {
       if (!tui(ctx)) return;
@@ -228,7 +239,7 @@ export default function stash(pi: ExtensionAPI) {
 
   // After the user submits a message, auto-restore this session's most recent
   // stash into the now-empty editor (mirrors Claude Code's behavior). Drafts
-  // stashed by other windows stay put until restored with ctrl+s.
+  // stashed by other windows stay put until restored with the shortcut.
   pi.on('before_agent_start', async (event, ctx) => {
     const typed = event.messageType === 'user' && lastInputSource === 'interactive';
     lastInputSource = undefined;

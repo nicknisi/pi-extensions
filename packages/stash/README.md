@@ -1,11 +1,11 @@
 # @nicknisi/pi-stash
 
-Replicates Claude Code's message stash using `ctrl+s`. Rebind Pi's built-in `ctrl+s` actions as shown below to avoid shortcut conflicts. Press `ctrl+s` to stash whatever you've typed in the input editor, go do something else, then press `ctrl+s` again with an empty editor to pop the most recent stash back. Stashes live on a stack, so multiple drafts can be parked and restored LIFO.
+Replicates Claude Code's message stash using `ctrl+s` by default. Press the stash shortcut to park whatever you've typed in the input editor, then press it again with an empty editor to pop the most recent stash back. Stashes live on a stack, so multiple drafts can be parked and restored LIFO. See [Configuration](#configuration) to choose a different shortcut or avoid conflicts with Pi's built-in actions.
 
 ## What it adds
 
-- **Keybinding:** `ctrl+s` toggles stash/restore. See the behavior table below.
-- **Widget:** a single-line widget above the editor, visible whenever the stash stack is non-empty, showing a 60-char preview of the most recent stash, the count of additional stashes (`(+N more)`), and a `ctrl+s to restore` hint
+- **Keybinding:** `ctrl+s` by default toggles stash/restore. See the behavior table below.
+- **Widget:** a single-line widget above the editor, visible whenever the stash stack is non-empty, showing a 60-char preview of the most recent stash, the count of additional stashes (`(+N more)`), and a hint that shows the configured shortcut.
 - **Events hooked:**
   - `before_agent_start`: after you submit a message from the editor and the agent starts, this session's most recent stash is auto-restored into the now-empty editor (mirrors Claude Code). Runs started by other extensions (`pi.sendUserMessage()`, `pi.sendMessage(..., { triggerTurn: true })`) don't restore anything.
   - `input`: records where the last prompt came from, so only prompts typed in the editor trigger the auto-restore.
@@ -44,7 +44,17 @@ A draft file that can't be read is skipped and left alone. If a draft can't be s
 
 ## Configuration
 
-The stash shortcut is fixed at `ctrl+s`. Move Pi's built-in actions off that key in `~/.pi/agent/keybindings.json`:
+To change the stash shortcut, add `stash.toggle` to your Pi `keybindings.json` (normally `~/.pi/agent/keybindings.json`):
+
+```json
+{
+  "stash.toggle": "alt+s"
+}
+```
+
+Use one key string in Pi's shortcut format, then run `/reload`. The widget shows the same shortcut. If the entry is absent or is not a non-empty string, stash uses `ctrl+s`.
+
+If you prefer to keep `ctrl+s` for stash, move Pi's built-in actions off that key in the same file:
 
 ```json
 {
