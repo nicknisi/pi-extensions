@@ -1,0 +1,52 @@
+{
+  "name": "@nicknisi/pi-video",
+  "version": "0.1.0",
+  "description": "ElevenLabs speech and sound effects, ffmpeg waveform and contact-sheet inspection, and a product-video skill",
+  "keywords": [
+    "pi",
+    "pi-coding-agent",
+    "pi-package"
+  ],
+  "homepage": "https://github.com/nicknisi/pi-extensions/tree/main/packages/video#readme",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nicknisi/pi-extensions.git",
+    "directory": "packages/video"
+  },
+  "files": [
+    "dist",
+    "index.ts",
+    "captions.ts",
+    "cache.ts",
+    "command.ts",
+    "config.ts",
+    "doctor.ts",
+    "elevenlabs.ts",
+    "inspect.ts",
+    "skills",
+    "CHANGELOG.md"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@nicknisi/pi-shared": "workspace:*"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  }
+}

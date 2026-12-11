@@ -23,6 +23,12 @@ Local paths are added to pi's settings without copying — edits in the repo are
 | [ast-grep](packages/ast-grep/)     | Structural code search and preview-first rewrites using the installed ast-grep CLI      | `ast_search`, `ast_rewrite` |
 | [codesearch](packages/codesearch/) | Search public GitHub code through grep.app and fetch source files by ref and line range | `codesearch`, `codefetch`   |
 
+### Media
+
+| Package                  | What it does                                                                                                                                                                                        | Adds                                                                                                    |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| [video](packages/video/) | ElevenLabs speech and sound effects, ffmpeg waveform and contact-sheet inspection, and a user-invoked skill for product, launch, and explainer films (fframes by default, Hyperframes as an option) | `elevenlabs_tts`, `elevenlabs_sfx`, `audio_waveform`, `contact_sheet`, `/video-doctor`, `product-video` |
+
 ### Productivity
 
 | Package                                          | What it does                                                                                                                                                                                                                                                                  | Adds                                          |
