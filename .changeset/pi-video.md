@@ -1,7 +1,0 @@
----
-'@nicknisi/pi-video': minor
----
-
-Add `@nicknisi/pi-video`: ElevenLabs speech with word timestamps and VTT captions, ElevenLabs sound effects, ffmpeg waveform and contact-sheet inspection, a `/video-doctor` command, and the user-invoked `product-video` skill.
-
-Speech and sound effects are cached by a hash of the request under `~/.cache/pi-video` (or `cacheDir` in `~/.pi/agent/configs/video.json`). The ElevenLabs key is read from `ELEVENLABS_API_KEY` unless `apiKey` is set in that file, and it is never printed. The skill defaults to the fframes renderer, with Hyperframes as an option, and includes a `clean` / `bold` / `unhinged` tone dial.

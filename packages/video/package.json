@@ -1,6 +1,6 @@
 {
   "name": "@nicknisi/pi-video",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "ElevenLabs speech and sound effects, ffmpeg waveform and contact-sheet inspection, and a product-video skill",
   "keywords": [
     "pi",
