@@ -15,7 +15,7 @@ Answer each line from the contact sheet, the waveform, and the frames, not from 
 
 - Type sits inside the safe area. Nothing important touches the edge.
 - Line length can be read at the delivery size. Phone frames get fewer words, not smaller type.
-- Captions match the VTT, which matches the timestamp JSON.
+- If there is narration, captions match the VTT, which matches the timestamp JSON. A silent film has no caption file to check.
 - Contrast holds on the real background, including on a bright product shot.
 
 ## Sound
@@ -34,5 +34,5 @@ Answer each line from the contact sheet, the waveform, and the frames, not from 
 ## Render
 
 - fframes: `inspect` is clean, and `inspect --pops` has been run. Pops are fixed or consciously kept and named.
-- Hyperframes or any other mp4: the contact sheet shows no accidental one-frame pop.
+- Hyperframes or any other mp4: a contact sheet is not enough to clear one-frame pops, because it samples at most 64 frames. Step the changed range, or use a frame-by-frame pass, and name any pop you keep.
 - The file you hand over is the final render, at the brief's aspect and duration, not a draft.

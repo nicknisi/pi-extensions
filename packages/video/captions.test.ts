@@ -73,5 +73,7 @@ describe('cues and VTT', () => {
     expect(vtt).toContain('00:00:00.000 --> 00:00:00.900');
     expect(vtt).toContain('Hello there.');
     expect(vtt).toContain('Next line');
+    expect(renderVtt([{ start: 0, end: 1, text: 'Use <Button> & save' }])).toContain('Use &lt;Button&gt; &amp; save');
+    expect(renderVtt([{ start: 0, end: 1, text: 'Hello there.' }])).toContain('Hello there.');
   });
 });

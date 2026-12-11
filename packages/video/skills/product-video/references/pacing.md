@@ -24,7 +24,7 @@ Captions follow the same clock. A cue that is on screen for less than the time i
 
 The impact sound starts **0 to 50 ms after** the visual event. Before the frame, the hit feels early and cheap. Later than 50 ms, it feels like a mistake. A riser may lead the hit. The impact itself still sits in that 0 to 50 ms window after the picture.
 
-Pin the visual frame to a word `start` from the timestamp JSON, then place the effect a hair after that time. `audio_waveform` with a cue on the word and a cue on the effect shows you the gap.
+Pin the visual frame to a word `start` from the timestamp JSON, then place the effect a hair after that time. Subtract the two timestamps. A full-length `audio_waveform` is too coarse for a 20 ms gap: on a 45 second picture, two cues that close can land on the same column. Use the JSON for the gap. Use the waveform to see the phrase, the pause, and whether the hit is in the right neighborhood.
 
 ## Fixing sluggish timing
 

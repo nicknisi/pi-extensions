@@ -1,9 +1,35 @@
 import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join, parse, resolve } from 'node:path';
+import { isAbsolute, dirname, join, parse, relative, resolve } from 'node:path';
 import { isWordFile, type WordStamp } from './captions.js';
 
 const inflight = new Map<string, Promise<unknown>>();
+const outputTails = new Map<string, Promise<void>>();
+
+/** Run publications to the same output path one at a time. Different paths stay concurrent. */
+export function withOutputLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = outputTails.get(key) ?? Promise.resolve();
+  const run = previous.then(fn, fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  outputTails.set(key, tail);
+  void tail.finally(() => {
+    if (outputTails.get(key) === tail) outputTails.delete(key);
+  });
+  return run;
+}
+
+/** A publication may replace its own cache file, and must not replace a different one. */
+export function assertOutputOutsideForeignCache(output: string, ownCacheAudio: string, cacheDir: string): void {
+  if (resolve(output) === resolve(ownCacheAudio)) return;
+  const rel = relative(resolve(cacheDir), resolve(output));
+  const inside = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  if (inside) {
+    throw new Error('output must not overwrite another file in the pi-video cache. Pick a path outside the cache.');
+  }
+}
 
 /** Share one in-flight generation for the same cache file. A failure clears the slot. */
 export function dedupe<T>(key: string, factory: () => Promise<T>): Promise<T> {

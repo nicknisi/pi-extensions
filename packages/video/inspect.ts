@@ -83,16 +83,16 @@ export function findDrawtextFont(exists: (path: string) => boolean = existsSync)
 }
 
 /** Keep drawtext labels free of filter-graph metacharacters. */
-export function safeDrawtext(text: string): string {
+export function safeDrawtext(text: string, max = 32): string {
   return text
     .replace(/[^A-Za-z0-9 ._+-]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 32);
+    .slice(0, max);
 }
 
-export function escapeFilterPath(path: string): string {
-  return path
+function escapeFilterToken(value: string): string {
+  return value
     .replace(/\\/g, '\\\\')
     .replace(/:/g, '\\:')
     .replace(/'/g, "\\'")
@@ -100,6 +100,15 @@ export function escapeFilterPath(path: string): string {
     .replace(/;/g, '\\;')
     .replace(/\[/g, '\\[')
     .replace(/\]/g, '\\]');
+}
+
+/**
+ * Escape a font path for drawtext inside a filtergraph.
+ * FFmpeg parses the graph, then the filter options, so `:` and `\` are escaped twice.
+ * Unix paths with none of those characters are unchanged.
+ */
+export function escapeFilterPath(path: string): string {
+  return escapeFilterToken(escapeFilterToken(path));
 }
 
 export function gridStep(duration: number): number {
@@ -186,8 +195,15 @@ function barColor(db: number): string {
   return '0x3DDC97';
 }
 
-function drawtext(font: string | undefined, text: string, x: number, y: number, size: number): string | undefined {
-  const safe = safeDrawtext(text);
+function drawtext(
+  font: string | undefined,
+  text: string,
+  x: number,
+  y: number,
+  size: number,
+  max = 32,
+): string | undefined {
+  const safe = safeDrawtext(text, max);
   if (!font || !safe) return undefined;
   const left = Math.max(4, Math.min(x, WAVE_WIDTH - 8 - safe.length * (size * 0.55)));
   return `drawtext=fontfile=${escapeFilterPath(font)}:text='${safe}':fontsize=${size}:fontcolor=white:x=${Math.round(left)}:y=${y}`;
@@ -232,9 +248,11 @@ export function waveformFilter(spec: WaveformFilterInput): string {
     const label = cue.label ? drawtext(spec.fontFile, cue.label, x + 4, 8, 15) : undefined;
     if (label) filters.push(label);
   }
-  const summary = drawtext(spec.fontFile, loudnessLine(spec.loudness), 8, barTop + BAR_HEIGHT + 4, 15);
+  const summary = drawtext(spec.fontFile, loudnessLine(spec.loudness), 8, barTop + BAR_HEIGHT + 4, 15, 80);
   if (summary) filters.push(summary);
-  return `[0:a]aformat=channel_layouts=mono,showwavespic=s=${WAVE_WIDTH}x${WAVE_HEIGHT}:colors=0x8EF0C4:scale=sqrt[wave];[wave]${filters.join(',')}[out]`;
+  // Pad to the container duration so cue positions share the media timeline with the wave.
+  const whole = spec.duration.toFixed(3);
+  return `[0:a]aformat=channel_layouts=mono,apad=whole_dur=${whole},showwavespic=s=${WAVE_WIDTH}x${WAVE_HEIGHT}:colors=0x8EF0C4:scale=sqrt[wave];[wave]${filters.join(',')}[out]`;
 }
 
 export interface ContactPlan {
@@ -267,8 +285,40 @@ export function planContact(duration: number, params: ContactInput): ContactPlan
   };
 }
 
-export function contactFilter(plan: ContactPlan, fontFile: string | undefined): string {
-  const select = `select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,${plan.interval.toFixed(4)})`;
+/** Evenly spaced source-frame indexes, never more than the file has. */
+export function sampleFrameIndexes(totalFrames: number, count: number): number[] {
+  const frames = Math.max(1, Math.floor(totalFrames));
+  const n = Math.min(Math.max(1, count), frames);
+  if (n === 1) return [0];
+  const indexes: number[] = [];
+  for (let i = 0; i < n; i++) indexes.push(Math.round((i * (frames - 1)) / (n - 1)));
+  return indexes;
+}
+
+export function frameCountFromProbe(
+  duration: number,
+  raw: { nbFrames?: string | undefined; rate?: string | undefined; streamDuration?: string | undefined },
+): number {
+  const nb = Number(raw.nbFrames);
+  if (Number.isFinite(nb) && nb >= 1) return Math.floor(nb);
+  const rate = parseRate(raw.rate ?? '');
+  const span = Number(raw.streamDuration);
+  const seconds = Number.isFinite(span) && span > 0 ? span : duration;
+  if (Number.isFinite(rate) && rate > 0) return Math.max(1, Math.round(seconds * rate));
+  return Math.max(1, Math.round(seconds * 30));
+}
+
+function parseRate(rate: string): number {
+  const parts = rate.split('/');
+  const num = Number(parts[0]);
+  const den = Number(parts[1]);
+  if (!Number.isFinite(num) || num <= 0) return Number.NaN;
+  if (!Number.isFinite(den) || den === 0) return num;
+  return num / den;
+}
+
+export function contactFilter(plan: ContactPlan, fontFile: string | undefined, indexes: readonly number[]): string {
+  const select = `select=${indexes.map((frame) => `eq(n\\,${frame})`).join('+')}`;
   const scale = `scale=${plan.cellWidth}:-2`;
   const label = fontFile
     ? `drawtext=fontfile=${escapeFilterPath(fontFile)}:text='%{pts\\:hms}':fontsize=${Math.max(14, Math.round(plan.cellWidth / 18))}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=4:x=8:y=8`
@@ -318,6 +368,47 @@ async function probeDuration(pi: Runner, input: string, cwd: string, signal?: Ab
     throw new Error('Could not read a positive duration. The file may have no timing metadata.');
   }
   return duration;
+}
+
+async function probeVideoFrames(
+  pi: Runner,
+  input: string,
+  cwd: string,
+  duration: number,
+  signal?: AbortSignal,
+): Promise<number> {
+  const result = await runChecked(
+    pi,
+    'ffprobe',
+    [
+      '-hide_banner',
+      '-v',
+      'error',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'stream=nb_frames,r_frame_rate,duration',
+      '-of',
+      'json',
+      input,
+    ],
+    { cwd, timeout: PROBE_TIMEOUT_MS, ...(signal ? { signal } : {}) },
+  );
+  let nbFrames: string | undefined;
+  let rate: string | undefined;
+  let streamDuration: string | undefined;
+  try {
+    const parsed = JSON.parse(result.stdout) as {
+      streams?: { nb_frames?: string; r_frame_rate?: string; duration?: string }[];
+    };
+    const stream = parsed.streams?.[0];
+    nbFrames = stream?.nb_frames;
+    rate = stream?.r_frame_rate;
+    streamDuration = stream?.duration;
+  } catch {
+    // Fall through to a duration-based estimate.
+  }
+  return frameCountFromProbe(duration, { nbFrames, rate, streamDuration });
 }
 
 function defaultPng(input: string, suffix: 'waveform' | 'contact'): string {
@@ -372,7 +463,7 @@ export async function executeWaveform(
     runChecked(
       pi,
       'ffmpeg',
-      ['-hide_banner', '-i', input, '-af', 'ebur128=peak=true:framelog=-1', '-f', 'null', '-'],
+      ['-hide_banner', '-i', input, '-map', '0:a:0', '-af', 'ebur128=peak=true:framelog=-1', '-f', 'null', '-'],
       run,
     ),
     runChecked(
@@ -382,6 +473,8 @@ export async function executeWaveform(
         '-hide_banner',
         '-i',
         input,
+        '-map',
+        '0:a:0',
         '-af',
         'aresample=8000,asetnsamples=n=2000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level',
         '-f',
@@ -447,9 +540,17 @@ export async function executeContactSheet(
     throw new Error('contact_sheet needs a video stream. This file has none.');
   }
   const duration = await probeDuration(pi, input, cwd, signal);
-  const plan = planContact(duration, params);
+  const totalFrames = await probeVideoFrames(pi, input, cwd, duration, signal);
+  const requested = planContact(duration, params);
+  const indexes = sampleFrameIndexes(totalFrames, requested.frames);
+  const plan = {
+    ...requested,
+    frames: indexes.length,
+    rows: Math.max(1, Math.ceil(indexes.length / requested.columns)),
+    interval: duration / indexes.length,
+  };
   const fontFile = findDrawtextFont();
-  const filter = contactFilter(plan, fontFile);
+  const filter = contactFilter(plan, fontFile, indexes);
   await mkdir(dirname(output), { recursive: true });
   await runChecked(
     pi,

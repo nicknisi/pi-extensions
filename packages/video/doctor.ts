@@ -1,5 +1,7 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { loadVideoConfig, redactSecrets, type VideoConfig } from './config.js';
+import { loadVideoConfig, peekConfigApiKey, redactSecrets, type VideoConfig } from './config.js';
 import type { Runner } from './command.js';
 
 const PROBE_TIMEOUT_MS = 8_000;
@@ -29,7 +31,13 @@ function firstLine(text: string): string {
     .map((entry) => entry.trim())
     .find((entry) => entry.length > 0);
   if (!line) return '';
-  return line.length > 160 ? `${line.slice(0, 160)}…` : line;
+  // Keep enough of the line that a secret past the display limit is still whole for redaction.
+  return line.length > 4000 ? line.slice(0, 4000) : line;
+}
+
+function presentDetail(text: string, secrets: readonly string[]): string {
+  const redacted = redactSecrets(text, secrets);
+  return redacted.length > 160 ? `${redacted.slice(0, 160)}…` : redacted;
 }
 
 async function probe(pi: Runner, command: string, args: string[], cwd: string): Promise<Probe> {
@@ -45,6 +53,15 @@ async function probe(pi: Runner, command: string, args: string[], cwd: string): 
     }
     return { ok: false, detail: firstLine(message) || `${command} failed` };
   }
+}
+
+async function probeHyperframes(pi: Runner, cwd: string): Promise<Probe> {
+  const global = await probe(pi, 'hyperframes', ['--version'], cwd);
+  if (global.ok) return global;
+  const local = join(cwd, 'node_modules', '.bin', 'hyperframes');
+  if (!existsSync(local)) return global;
+  const installed = await probe(pi, local, ['--version'], cwd);
+  return installed.ok ? installed : global;
 }
 
 function row(check: DoctorCheck): string {
@@ -102,10 +119,10 @@ export async function collectDoctor(pi: Runner, cwd: string): Promise<DoctorRepo
     else if (/no such command/i.test(version.detail)) fframes = { ok: false, detail: 'cargo fframes is not installed' };
     else {
       const help = await probe(pi, 'cargo', ['fframes', '--help'], cwd);
-      fframes = help.ok ? { ok: true, detail: firstLine(help.detail) || 'installed' } : version;
+      fframes = help.ok ? { ok: true, detail: help.detail || 'installed' } : version;
     }
   }
-  const hyperframes = await probe(pi, 'hyperframes', ['--version'], cwd);
+  const hyperframes = await probeHyperframes(pi, cwd);
 
   let config: VideoConfig | undefined;
   let configError: string | undefined;
@@ -114,12 +131,13 @@ export async function collectDoctor(pi: Runner, cwd: string): Promise<DoctorRepo
   } catch (error) {
     configError = error instanceof Error ? error.message : String(error);
   }
-  const secrets = [config?.apiKey, process.env.ELEVENLABS_API_KEY].flatMap((value) => {
+  const fileKey = config?.apiKey ?? (await peekConfigApiKey());
+  const secrets = [fileKey, process.env.ELEVENLABS_API_KEY].flatMap((value) => {
     if (typeof value !== 'string') return [];
     const trimmed = value.trim();
     return trimmed.length >= 8 ? [trimmed] : [];
   });
-  const scrub = (text: string) => redactSecrets(text, secrets);
+  const scrub = (text: string) => presentDetail(text, secrets);
 
   const checks: DoctorCheck[] = [
     {

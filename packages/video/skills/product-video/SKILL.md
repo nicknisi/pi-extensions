@@ -30,11 +30,11 @@ Missing `--format`, `--duration`, or a real asset list are questions in the brie
 
 ## Steps
 
-1. **Brief.** Read `references/step-1-brief.md`. Run `/video-doctor` before any generation. If ffmpeg or the ElevenLabs key is missing, stop and give the install hint. The chosen renderer must be present too.
-   **Gate:** audience, aspect, duration, one takeaway, tone, and a sourced asset list are written down.
+1. **Brief.** Read `references/step-1-brief.md`. Ask the user to run `/video-doctor` and paste the report before any generation. That command only notifies the user, so you cannot see it unless they paste it. Stop until the report shows ffmpeg, the chosen renderer, and the ElevenLabs key are ready. Do not ask them to paste the key.
+   **Gate:** audience, aspect, duration, one takeaway, tone, a sourced asset list, and a pasted doctor report that clears those checks.
 
 2. **Sound first.** Read `references/step-2-sound-first.md`.
-   **Gate:** a beat and phrase map exists, timestamped voiceover and a VTT file exist, and sound effects are pinned to word times. No picture work before this gate.
+   **Gate:** a beat and phrase map exists. Narration also needs timestamped voiceover, a VTT, and a voice waveform, with effects pinned to word times. A silent film uses the beat and effect map plus a waveform of the mix. No picture work before this gate.
 
 3. **Storyboard.** Read `references/step-3-storyboard.md`. When `--tone` is `bold` or `unhinged`, also read `references/tone-unhinged.md` before you commit.
    **Gate:** at least three distinct concepts were written, one is chosen, and each scene has a single focal motion.

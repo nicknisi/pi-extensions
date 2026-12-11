@@ -106,6 +106,59 @@ describe('collectDoctor', () => {
     expect(report.text).toContain('not checked');
   });
 
+  it('redacts a key that starts inside the displayed prefix', async () => {
+    await agent();
+    const prefix = 'x'.repeat(140);
+    const report = await collectDoctor(
+      {
+        exec: async (command: string) =>
+          command === 'ffmpeg' ? { ...ok, stdout: `${prefix}${SECRET} trailing\n` } : probe(command, ['--version']),
+      },
+      dir,
+    );
+    expect(report.text).toContain('[redacted]');
+    expect(report.text).not.toContain(SECRET);
+    expect(report.text).not.toContain('doctor-secret-key-val');
+  });
+
+  it('redacts a file key when another config field is invalid', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'pi-video-doc-'));
+    process.env.PI_CODING_AGENT_DIR = dir;
+    delete process.env.ELEVENLABS_API_KEY;
+    await mkdir(join(dir, 'configs'), { recursive: true });
+    await writeFile(join(dir, 'configs', 'video.json'), JSON.stringify({ apiKey: SECRET, stability: 2 }));
+    const report = await collectDoctor(
+      {
+        exec: async (command: string) =>
+          command === 'ffmpeg' ? { ...ok, stdout: `ffmpeg ${SECRET}\n` } : { ...ok, stdout: 'ok\n' },
+      },
+      dir,
+    );
+    expect(report.text).toContain('stability');
+    expect(report.text).not.toContain(SECRET);
+    expect(report.text).toContain('[redacted]');
+  });
+
+  it('accepts a project-local hyperframes binary', async () => {
+    await agent();
+    await mkdir(join(dir, 'node_modules', '.bin'), { recursive: true });
+    await writeFile(join(dir, 'node_modules', '.bin', 'hyperframes'), '');
+    const report = await collectDoctor(
+      {
+        exec: async (command: string, args: string[]) => {
+          if (command === 'hyperframes') return { ...ok, code: 1, stderr: 'hyperframes is not on PATH\n' };
+          if (command.endsWith(`${join('node_modules', '.bin', 'hyperframes')}`)) {
+            return { ...ok, stdout: 'hyperframes 0.4.0\n' };
+          }
+          return probe(command, args);
+        },
+      },
+      dir,
+    );
+    expect(report.text).toContain('hyperframes      ok');
+    expect(report.text).toContain('hyperframes 0.4.0');
+  });
+
   it('notifies the full report from /video-doctor', async () => {
     await agent();
     const notes: string[] = [];

@@ -38,7 +38,6 @@ Read the waveform before you call the sound finished. `audio_waveform` takes the
 
 Do not start the storyboard until:
 
-- The beat and phrase map is filled with real word times from the JSON.
-- The VTT matches those words.
-- Effects are listed with the word or bar they hit.
-- You have looked at a waveform of the voice, not just the filenames.
+- The beat and phrase map exists.
+- If the film has narration: the map is filled with real word times from the JSON, the VTT matches those words, effects are pinned to those words, and you have looked at a waveform of the voice.
+- If the brief is silent: the map is bars and effects, and you have looked at a waveform of the mix. There is no voice file and no VTT to wait on.

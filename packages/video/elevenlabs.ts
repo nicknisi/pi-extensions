@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { dirname, extname, resolve } from 'node:path';
 import type { AgentToolResult } from '@earendil-works/pi-coding-agent';
 import {
+  assertOutputOutsideForeignCache,
   cacheAudioPath,
   captionsPathFor,
   contentHash,
@@ -10,6 +11,7 @@ import {
   readCachedAudio,
   readCachedSpeech,
   timestampsPathFor,
+  withOutputLock,
   writeAtomic,
   type CachedSpeech,
 } from './cache.js';
@@ -270,15 +272,22 @@ async function storeSpeech(audioPath: string, audio: Buffer, words: WordStamp[])
   return { audioPath, timestampsPath, captionsPath, words };
 }
 
-async function publishSpeech(cached: CachedSpeech, output: string | undefined): Promise<CachedSpeech> {
+async function publishSpeech(
+  cached: CachedSpeech,
+  output: string | undefined,
+  cacheDir: string,
+): Promise<CachedSpeech> {
   if (!output) return cached;
+  assertOutputOutsideForeignCache(output, cached.audioPath, cacheDir);
   const timestampsPath = timestampsPathFor(output);
   const captionsPath = captionsPathFor(output);
-  await mkdir(dirname(output), { recursive: true });
-  await copyIfDifferent(cached.audioPath, output);
-  await copyIfDifferent(cached.timestampsPath, timestampsPath);
-  await copyIfDifferent(cached.captionsPath, captionsPath);
-  return { audioPath: output, timestampsPath, captionsPath, words: cached.words };
+  return withOutputLock(output, async () => {
+    await mkdir(dirname(output), { recursive: true });
+    await copyIfDifferent(cached.audioPath, output);
+    await copyIfDifferent(cached.timestampsPath, timestampsPath);
+    await copyIfDifferent(cached.captionsPath, captionsPath);
+    return { audioPath: output, timestampsPath, captionsPath, words: cached.words };
+  });
 }
 
 function speechResult(published: CachedSpeech, cached: boolean): AgentToolResult<SpeechDetails> {
@@ -355,7 +364,8 @@ export async function executeSpeech(
     const decoded = await speechFromResponse(response);
     return { speech: await storeSpeech(audioPath, decoded.audio, decoded.words), hit: false };
   });
-  return speechResult(await publishSpeech(generated.speech, output), generated.hit);
+  signal?.throwIfAborted();
+  return speechResult(await publishSpeech(generated.speech, output, config.cacheDir), generated.hit);
 }
 
 export async function executeSfx(
@@ -399,10 +409,14 @@ export async function executeSfx(
     await writeAtomic(audioPath, await sfxFromResponse(response));
     return { audioPath, hit: false };
   });
+  signal?.throwIfAborted();
   const audioOut = output ?? generated.audioPath;
   if (output) {
-    await mkdir(dirname(output), { recursive: true });
-    await copyIfDifferent(generated.audioPath, output);
+    assertOutputOutsideForeignCache(output, generated.audioPath, config.cacheDir);
+    await withOutputLock(output, async () => {
+      await mkdir(dirname(output), { recursive: true });
+      await copyIfDifferent(generated.audioPath, output);
+    });
   }
   return {
     content: [

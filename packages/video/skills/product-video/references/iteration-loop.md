@@ -8,7 +8,8 @@ Plan, build, look, fix, then look again. A render you have not seen is a rumor.
 2. **Build** the smallest range that includes the change. A full render on every tweak hides the thing you meant to see.
 3. **Inspect.**
    - In an fframes project: `inspect`, `strip` or a single `frame`, and `audio analyze --waveform`. The command list is in `renderer-fframes.md`.
-   - On a Hyperframes mp4, or on any other video or audio file: `contact_sheet` and `audio_waveform` from this package. Pass `cues` at the word times you care about.
+   - On a Hyperframes mp4, or on any other video file: `contact_sheet` and `audio_waveform`. Pass `cues` at the word times you care about.
+   - On an audio-only file (voice, mix, or effects): `audio_waveform` only. `contact_sheet` needs a video stream and will fail on an mp3.
    - fframes also has `strip` for the picture and `audio analyze --waveform` for the mix. Use those inside an fframes project. Use this package's tools when what you have is a file.
 4. **Critique what you see.** Open the PNG the tool returned. Say what is wrong in the picture: a late hook, two motions, type in the margin, a hit that misses the word. "Looks good" is not a critique.
 5. **Fix timing and craft** using `pacing.md`, `spellbook.md`, and `audio-mix.md`. Do not add a new idea in the same pass as a timing repair.

@@ -135,6 +135,29 @@ export function resolveVideoConfig(
   };
 }
 
+/**
+ * The file's `apiKey`, when it is a long enough string, even if another field is invalid.
+ * Doctor uses this so a rejected config cannot leave the key visible in probe output.
+ */
+export async function peekConfigApiKey(): Promise<string | undefined> {
+  let text: string;
+  try {
+    text = await readFile(videoConfigPath(), 'utf8');
+  } catch {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const value = (parsed as { apiKey?: unknown }).apiKey;
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    return trimmed.length >= 8 ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function loadVideoConfig(env: NodeJS.ProcessEnv = process.env): Promise<VideoConfig> {
   const path = videoConfigPath();
   let text: string;

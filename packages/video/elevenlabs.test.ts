@@ -2,6 +2,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { timestampsPathFor } from './cache.js';
 import { executeSfx, executeSpeech } from './elevenlabs.js';
 
 const SECRET = 'speech-secret-key-value';
@@ -154,6 +155,50 @@ describe('elevenlabs_tts', () => {
     vi.stubGlobal('fetch', fetchMock);
     await expect(executeSpeech({ text: 'Hi yo' }, undefined, dir)).rejects.toThrow(/ELEVENLABS_API_KEY/);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses to publish into another cache entry', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse(speechBody())),
+    );
+    const first = await executeSpeech({ text: 'Hi yo' }, undefined, dir);
+    const cachePath = first.details.audioPath;
+    await expect(executeSpeech({ text: 'A different line', output: cachePath }, undefined, dir)).rejects.toThrow(
+      /cache/,
+    );
+    const words = JSON.parse(await readFile(timestampsPathFor(cachePath), 'utf8')) as { words: { word: string }[] };
+    expect(words.words.map((word) => word.word)).toEqual(['Hi', 'yo']);
+  });
+
+  it('keeps one output path consistent when two requests publish there', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: string | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { text: string };
+        const characters = [...body.text];
+        return jsonResponse({
+          audio_base64: Buffer.alloc(180, body.text.charCodeAt(0) || 1).toString('base64'),
+          alignment: {
+            characters,
+            character_start_times_seconds: characters.map((_, index) => index * 0.1),
+            character_end_times_seconds: characters.map((_, index) => index * 0.1 + 0.1),
+          },
+        });
+      }),
+    );
+    const output = join(dir, 'shared.mp3');
+    await Promise.all([
+      executeSpeech({ text: 'Hello', output }, undefined, dir),
+      executeSpeech({ text: 'Goodbye', output }, undefined, dir),
+    ]);
+    const parsed = JSON.parse(await readFile(join(dir, 'shared.timestamps.json'), 'utf8')) as {
+      words: { word: string }[];
+    };
+    const vtt = await readFile(join(dir, 'shared.vtt'), 'utf8');
+    const spoken = parsed.words.map((word) => word.word).join('');
+    expect(['Hello', 'Goodbye']).toContain(spoken);
+    expect(vtt).toContain(spoken);
   });
 
   it('stops before fetch when the caller already aborted', async () => {

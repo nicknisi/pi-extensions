@@ -120,7 +120,13 @@ export function renderVtt(cues: readonly CaptionCue[]): string {
   cues.forEach((cue, index) => {
     const start = Math.max(0, cue.start);
     const end = Math.max(start + 0.001, cue.end);
-    const text = cue.text.replaceAll('-->', '→').replaceAll('\n', ' ').trim();
+    const text = cue.text
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('-->', '→')
+      .replaceAll('\n', ' ')
+      .trim();
     if (!text) return;
     lines.push(String(index + 1), `${vttTimestamp(start)} --> ${vttTimestamp(end)}`, text, '');
   });

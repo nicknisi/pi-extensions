@@ -9,6 +9,7 @@ import {
   INLINE_PNG_LIMIT,
   contactFilter,
   escapeFilterPath,
+  sampleFrameIndexes,
   executeContactSheet,
   executeWaveform,
   loudnessLine,
@@ -47,9 +48,15 @@ describe('waveform and contact sheet plans', () => {
     expect(filter).toContain('0xFF6B4A');
     expect(filter).toContain('Hit');
     expect(filter).toContain('I -14.0 LUFS');
+    expect(filter).toContain('Peak -1.2 dBFS');
+    expect(filter).toContain('apad=whole_dur=4.000');
     expect(filter).toContain('[out]');
     expect(safeDrawtext('Hit!')).toBe('Hit');
-    expect(escapeFilterPath('C:\\Windows\\Fonts\\arial.ttf')).toContain('\\:');
+    // Drive colon and backslashes are escaped for both the filtergraph and the option parser.
+    expect(escapeFilterPath('C:\\Windows\\Fonts\\arial.ttf')).toBe(
+      'C\\\\\\:\\\\\\\\Windows\\\\\\\\Fonts\\\\\\\\arial.ttf',
+    );
+    expect(escapeFilterPath('/usr/share/fonts/DejaVuSans.ttf')).toBe('/usr/share/fonts/DejaVuSans.ttf');
   });
 
   it('omits drawtext without a font and plans the contact sheet', () => {
@@ -63,10 +70,15 @@ describe('waveform and contact sheet plans', () => {
     const plan = planContact(8, { path: 'clip.mp4', count: 8, columns: 4, size: 321 });
     expect(plan).toMatchObject({ frames: 8, columns: 4, rows: 2, cellWidth: 320 });
     expect(plan.interval).toBe(1);
-    const sheet = contactFilter(plan, '/tmp/font.ttf');
+    const indexes = sampleFrameIndexes(120, plan.frames);
+    expect(indexes).toHaveLength(8);
+    expect(new Set(indexes).size).toBe(8);
+    const sheet = contactFilter(plan, '/tmp/font.ttf', indexes);
     expect(sheet).toContain('tile=4x2');
-    expect(sheet).toContain('gte(t-prev_selected_t\\,1.0000)');
+    expect(sheet).toContain('eq(n\\,0)');
+    expect(sheet).not.toContain('prev_selected_t');
     expect(sheet).toContain('%{pts\\:hms}');
+    expect(sampleFrameIndexes(120, 13)).toHaveLength(13);
     expect(planContact(10, { path: 'clip.mp4', fps: 1 }).frames).toBe(10);
     expect(planContact(30, { path: 'clip.mp4' }).frames).toBe(12);
   });
@@ -81,6 +93,12 @@ describe('ffmpeg tools', () => {
   function harness(hasAudio: boolean, hasVideo: boolean) {
     const execMock = vi.fn(async (command: string, args: string[]): Promise<ExecResult> => {
       const line = args.join(' ');
+      if (command === 'ffprobe' && line.includes('nb_frames')) {
+        return {
+          ...ok,
+          stdout: JSON.stringify({ streams: [{ nb_frames: '120', r_frame_rate: '30/1', duration: '4' }] }),
+        };
+      }
       if (command === 'ffprobe' && line.includes('codec_type')) {
         const video = line.includes('v:0');
         const present = video ? hasVideo : hasAudio;
@@ -132,6 +150,8 @@ describe('ffmpeg tools', () => {
     const render = execMock.mock.calls.find((call) => call[1].includes('-filter_complex'));
     expect(render?.[1].join(' ')).toContain('showwavespic');
     expect(render?.[1]).toContain('-map');
+    const analyze = execMock.mock.calls.find((call) => call[1].join(' ').includes('ebur128'));
+    expect(analyze?.[1]).toContain('0:a:0');
   });
 
   it('does not inline a PNG over the size limit', async () => {
