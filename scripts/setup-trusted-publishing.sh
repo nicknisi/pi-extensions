@@ -59,6 +59,7 @@ publish_pkg() {
 # shared first — six packages depend on it
 publish_pkg shared
 for dir in "$ROOT"/packages/*/; do
+  [ -f "$dir/package.json" ] || continue
   dir="$(basename "$dir")"
   [ "$dir" = "shared" ] && continue
   publish_pkg "$dir"
@@ -66,6 +67,7 @@ done
 
 # Phase 2: attach the trusted publisher to each package.
 for dir in "$ROOT"/packages/*/; do
+  [ -f "$dir/package.json" ] || continue
   dir="$(basename "$dir")"
   name="$(node -p "require('$ROOT/packages/$dir/package.json').name")"
   if npm trust list "$name" --registry="$REGISTRY" 2>/dev/null | grep -q "$WORKFLOW"; then
