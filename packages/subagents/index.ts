@@ -97,6 +97,13 @@ export interface SubagentsOptions {
    * default personas.
    */
   profileDirs?: string[];
+  /**
+   * Host-configured extension files loaded into every child spawned or resumed
+   * by this extension (dispatch, `&`, `/again`, and `session_start` resume).
+   * A function is called fresh for each child; if it throws, that child does
+   * not start.
+   */
+  extensionPaths?: string[] | (() => string[]);
 }
 
 // Resolved at use: PI_SUBAGENTS_DIR (see @nicknisi/pi-shared) relocates every runtime write.
@@ -1425,6 +1432,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     artifactsDir: artifactsRoot(),
     parent: () => parentCtx,
     appendUsage: (record) => pi.appendUsage?.(record),
+    ...(options.extensionPaths !== undefined ? { extensionPaths: options.extensionPaths } : {}),
   });
   const extraProfileDirs = options.profileDirs ?? [];
 
@@ -1477,7 +1485,13 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     if (interrupted.length === 0) return;
     widgetUi = ctx.ui;
     for (const run of interrupted) {
-      const done = startCancellable((signal) => runtime.resumeDetached(run, { signal }));
+      // Drop any legacy per-run extensionPaths from disk so host extensions always resolve fresh.
+      let resumable = run;
+      if (run.resume?.extensionPaths !== undefined) {
+        const { extensionPaths: _, ...resume } = run.resume;
+        resumable = { ...run, resume };
+      }
+      const done = startCancellable((signal) => runtime.resumeDetached(resumable, { signal }));
       watchBackground(pi, run.runId, run.agent ?? short(run.promptPreview, 40), done, true);
     }
     ctx.ui.notify(

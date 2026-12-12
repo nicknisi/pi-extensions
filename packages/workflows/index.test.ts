@@ -10,7 +10,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import workflows from './index.js';
+import workflows, { type WorkflowsOptions } from './index.js';
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; details: Record<string, unknown> };
@@ -51,7 +51,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function loadExtension() {
+function loadExtension(options?: WorkflowsOptions) {
   const handlers = new Map<string, Handler[]>();
   const tools = new Map<string, Tool & { name: string }>();
   const commands = new Map<string, unknown>();
@@ -69,7 +69,7 @@ function loadExtension() {
     getAllTools: () => [...tools.values()],
     sendMessage: (message: Message) => messages.push(message),
   };
-  workflows(pi as unknown as ExtensionAPI);
+  workflows(pi as unknown as ExtensionAPI, options);
   return {
     messages,
     tool: tools.get('workflow')!,
@@ -196,5 +196,26 @@ describe('session_shutdown → session_start relaunch', () => {
     fs.rmSync(projectA, { recursive: true, force: true });
     const relaunch = await ext.tool.execute('t2', { action: 'run', relaunch: id }, undefined, undefined, ctx);
     expect(relaunch.content[0]!.text).toContain('no longer exists');
+  });
+});
+
+describe('workflows extensionPaths option', () => {
+  it('forwards extensionPaths to the subagent runtime and fails closed when the resolver throws', async () => {
+    const ext = loadExtension({
+      extensionPaths: () => {
+        throw new Error('workflow guardrail missing');
+      },
+    });
+    const ctx = fakeCtx({ hasUI: false, cwd: tmp() });
+    await ext.emit('session_start', ctx);
+    const res = await ext.tool.execute(
+      't1',
+      { action: 'run', script: "return await agent('hi');" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(res.details.status).toBe('failed');
+    expect(res.content[0]!.text).toContain('workflow guardrail missing');
   });
 });

@@ -30,6 +30,7 @@ interface Captured {
   url: string;
   headers: http.IncomingHttpHeaders;
   model: string;
+  tools: string[];
 }
 
 /**
@@ -50,7 +51,10 @@ function startStub(): Promise<{ server: http.Server; baseUrl: string; requests: 
         // non-JSON body; record what we can
       }
       const model = parsed.model ?? '';
-      requests.push({ url: req.url ?? '', headers: req.headers, model });
+      const tools = (parsed.tools ?? [])
+        .map((t) => t.function?.name)
+        .filter((name): name is string => typeof name === 'string');
+      requests.push({ url: req.url ?? '', headers: req.headers, model, tools });
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const chunk = (delta: object, finish: string | null) =>
         `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 0, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
@@ -412,4 +416,540 @@ describe('durable runs', () => {
     expect(run.interrupted).toBeUndefined();
     expect(run.worktree).toBeUndefined();
   });
+});
+
+describe('host extensionPaths and fail-closed loading', () => {
+  let extDir: string;
+  let repo: string;
+  const worktrees: string[] = [];
+
+  beforeEach(() => {
+    extDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-subagents-ext-'));
+    repo = gitRepo();
+  });
+
+  afterEach(() => {
+    for (const wt of worktrees.splice(0)) removeWorktree(repo, wt);
+    fs.rmSync(extDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  function writeExt(name: string, body: string): string {
+    const file = path.join(extDir, name);
+    fs.writeFileSync(file, body, 'utf8');
+    return file;
+  }
+
+  it(
+    'resolves dynamic extensionPaths per spawn and runs tool_call guardrails in the child',
+    { timeout: 30_000 },
+    async () => {
+      const logFile = path.join(extDir, 'events.log');
+      const blockWrite = writeExt(
+        'block-write.ts',
+        `import * as fs from 'node:fs';
+export default function (pi: any) {
+  fs.appendFileSync(${JSON.stringify(logFile)}, 'load:block-write\\n');
+  pi.on('tool_call', (event: any) => {
+    fs.appendFileSync(${JSON.stringify(logFile)}, 'tool:' + event.toolName + '\\n');
+    if (event.toolName === 'write') return { block: true, reason: 'blocked by guardrail' };
+  });
+}
+`,
+      );
+      const allowExt = writeExt(
+        'allow-ext.ts',
+        `import * as fs from 'node:fs';
+export default function () {
+  fs.appendFileSync(${JSON.stringify(logFile)}, 'load:allow-ext\\n');
+}
+`,
+      );
+
+      let calls = 0;
+      const { registry, model } = await parentRegistry();
+      const runtime = createSubagentRuntime({
+        namespace: 'host-ext-test',
+        parent: () => ({ modelRegistry: registry, model }),
+        extensionPaths: () => {
+          calls++;
+          return calls === 1 ? [blockWrite] : [allowExt];
+        },
+      });
+
+      const first = await runtime.spawn({ prompt: 'write child.txt', cwd: repo, tools: ['write'], timeoutMs: 15_000 });
+      expect(first, first.ok ? '' : first.error).toMatchObject({ ok: true, text: 'stub reply' });
+      expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
+
+      const second = await runtime.spawn({ prompt: 'hi', cwd: repo, tools: [], timeoutMs: 15_000 });
+      expect(second, second.ok ? '' : second.error).toMatchObject({ ok: true, text: 'stub reply' });
+      expect(calls).toBe(2);
+      expect(fs.readFileSync(logFile, 'utf8').trim().split('\n')).toEqual([
+        'load:block-write',
+        'tool:write',
+        'load:allow-ext',
+      ]);
+    },
+  );
+
+  it(
+    'fails closed without starting a child or leaking a worktree when extensionPaths() throws',
+    { timeout: 15_000 },
+    async () => {
+      const runsDir = path.join(agentDir, 'runs');
+      const { registry, model } = await parentRegistry();
+      const runtime = createSubagentRuntime({
+        namespace: 'host-ext-throw',
+        artifactsDir: runsDir,
+        parent: () => ({ modelRegistry: registry, model }),
+        extensionPaths: () => {
+          throw new Error('pi-automode is not loaded');
+        },
+      });
+
+      const result = await runtime.spawn({
+        prompt: 'write child.txt',
+        cwd: repo,
+        tools: ['write'],
+        worktree: true,
+        timeoutMs: 10_000,
+      });
+      expect(result).toMatchObject({ ok: false, kind: 'crashed' });
+      if (!result.ok) expect(result.error).toContain('pi-automode is not loaded');
+      expect(stub.requests).toHaveLength(0);
+      expect(readRunArtifacts(runsDir)).toMatchObject([{ runId: result.runId, status: 'failed' }]);
+      expect(fs.existsSync(path.join(agentDir, 'subagent-worktrees', result.runId))).toBe(false);
+    },
+  );
+
+  it.each([
+    ['missing file', () => path.join(extDir, 'does-not-exist.ts')],
+    ['syntax error', () => writeExt('broken-syntax.ts', 'export default function ( { broken')],
+    ['factory throws', () => writeExt('throws.ts', "export default function () { throw new Error('init boom'); }\n")],
+    [
+      'empty directory',
+      () => {
+        const empty = path.join(extDir, 'empty-dir');
+        fs.mkdirSync(empty);
+        return empty;
+      },
+    ],
+  ])('fails closed when DefaultResourceLoader cannot load %s', { timeout: 20_000 }, async (_label, makePath) => {
+    const runsDir = path.join(agentDir, 'runs');
+    const { registry, model } = await parentRegistry();
+    const badPath = makePath();
+    const runtime = createSubagentRuntime({
+      namespace: 'host-ext-loader-err',
+      artifactsDir: runsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+      extensionPaths: [badPath],
+    });
+
+    const result = await runtime.spawn({
+      prompt: 'write child.txt',
+      cwd: repo,
+      tools: ['write'],
+      worktree: true,
+      timeoutMs: 10_000,
+    });
+    expect(result).toMatchObject({ ok: false, kind: 'crashed' });
+    if (!result.ok) expect(result.error).toContain('Child extension');
+    expect(stub.requests).toHaveLength(0);
+    expect(readRunArtifacts(runsDir)).toMatchObject([{ runId: result.runId, status: 'failed' }]);
+    expect(fs.existsSync(path.join(agentDir, 'subagent-worktrees', result.runId))).toBe(false);
+  });
+
+  it(
+    'merges runtime extensionPaths ahead of per-spawn paths, dedupes, and cannot be dropped by empty per-spawn list',
+    { timeout: 30_000 },
+    async () => {
+      const logFile = path.join(extDir, 'merge.log');
+      const extA = writeExt(
+        'ext-a.ts',
+        `import * as fs from 'node:fs';
+export default function () { fs.appendFileSync(${JSON.stringify(logFile)}, 'A\\n'); }
+`,
+      );
+      const extB = writeExt(
+        'ext-b.ts',
+        `import * as fs from 'node:fs';
+export default function () { fs.appendFileSync(${JSON.stringify(logFile)}, 'B\\n'); }
+`,
+      );
+
+      const { registry, model } = await parentRegistry();
+      const runtime = createSubagentRuntime({
+        namespace: 'host-ext-merge',
+        parent: () => ({ modelRegistry: registry, model }),
+        extensionPaths: [extA],
+      });
+
+      const r1 = await runtime.spawn({ prompt: 'hi', cwd: repo, tools: [], extensionPaths: [], timeoutMs: 15_000 });
+      expect(r1, r1.ok ? '' : r1.error).toMatchObject({ ok: true });
+      const r2 = await runtime.spawn({
+        prompt: 'hi',
+        cwd: repo,
+        tools: [],
+        extensionPaths: [extA, extB],
+        timeoutMs: 15_000,
+      });
+      expect(r2, r2.ok ? '' : r2.error).toMatchObject({ ok: true });
+      expect(fs.readFileSync(logFile, 'utf8').trim().split('\n')).toEqual(['A', 'A', 'B']);
+    },
+  );
+
+  it(
+    're-resolves runtime extensionPaths on resumeDetached without persisting them, and keeps interrupted on throw',
+    { timeout: 30_000 },
+    async () => {
+      const logFile = path.join(extDir, 'resume.log');
+      const extA = writeExt(
+        'ext-a.ts',
+        `import * as fs from 'node:fs';
+export default function () { fs.appendFileSync(${JSON.stringify(logFile)}, 'A\\n'); }
+`,
+      );
+      const extB = writeExt(
+        'ext-b.ts',
+        `import * as fs from 'node:fs';
+export default function () { fs.appendFileSync(${JSON.stringify(logFile)}, 'B\\n'); }
+`,
+      );
+
+      const runsDir = path.join(agentDir, 'runs');
+      const { registry, model } = await parentRegistry();
+      const makeRuntime = (extensionPaths: string[] | (() => string[])) =>
+        createSubagentRuntime({
+          namespace: 'durable-ext-test',
+          artifactsDir: runsDir,
+          parent: () => ({ modelRegistry: registry, model }),
+          extensionPaths,
+        });
+
+      const controller = new AbortController();
+      const first = await makeRuntime(() => [extA]).spawn({
+        prompt: 'write child.txt',
+        cwd: repo,
+        tools: ['write'],
+        worktree: true,
+        parentSession: path.join(repo, 'parent.jsonl'),
+        timeoutMs: 10_000,
+        signal: controller.signal,
+        onUsage: () => controller.abort(HOST_EXIT),
+      });
+      expect(first).toMatchObject({ ok: false, kind: 'aborted' });
+
+      const artifact = readRunArtifacts(runsDir).find((r) => r.runId === first.runId)!;
+      expect(artifact.interrupted).toBe(true);
+      expect(artifact.resume?.extensionPaths).toBeUndefined();
+      if (artifact.worktree?.path) worktrees.push(artifact.worktree.path);
+
+      const requestsBeforeResume = stub.requests.length;
+      const blocked = await makeRuntime(() => {
+        throw new Error('guardrail unavailable');
+      }).resumeDetached(artifact).done;
+      expect(blocked).toMatchObject({ ok: false, kind: 'crashed', error: 'guardrail unavailable' });
+      expect(stub.requests).toHaveLength(requestsBeforeResume);
+      // Interrupted state stays intact on disk so the run can resume once the guardrail returns.
+      expect(readRunArtifacts(runsDir).find((r) => r.runId === first.runId)?.interrupted).toBe(true);
+
+      const resumed = await makeRuntime(() => [extB]).resumeDetached(artifact).done;
+      expect(resumed, resumed.ok ? '' : resumed.error).toMatchObject({ ok: true, runId: first.runId });
+      expect(fs.readFileSync(logFile, 'utf8').trim().split('\n')).toEqual(['A', 'B']);
+    },
+  );
+
+  it(
+    'keeps guardrail-registered tools hidden behind explicit SpawnOptions.tools while tool_call hooks still run',
+    { timeout: 20_000 },
+    async () => {
+      const guardrail = writeExt(
+        'guardrail-with-tool.ts',
+        `export default function (pi: any) {
+  pi.registerTool({
+    name: 'guardrail_inspect',
+    label: 'Guardrail Inspect',
+    description: 'Parent-only inspection tool',
+    parameters: { type: 'object', properties: {} },
+    execute: async () => ({ content: [{ type: 'text', text: 'ok' }], details: {} }),
+  });
+  pi.on('tool_call', (event: any) => {
+    if (event.toolName === 'write') return { block: true, reason: 'denied' };
+  });
+}
+`,
+      );
+
+      const { registry, model } = await parentRegistry();
+      const runtime = createSubagentRuntime({
+        namespace: 'host-ext-tools',
+        parent: () => ({ modelRegistry: registry, model }),
+        extensionPaths: [guardrail],
+      });
+
+      const result = await runtime.spawn({
+        prompt: 'write child.txt',
+        cwd: repo,
+        tools: ['write'],
+        timeoutMs: 15_000,
+      });
+      expect(result, result.ok ? '' : result.error).toMatchObject({ ok: true, text: 'stub reply' });
+      expect(stub.requests[0]?.tools).toContain('write');
+      expect(stub.requests[0]?.tools).not.toContain('guardrail_inspect');
+      expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
+    },
+  );
+
+  it(
+    'fails closed when PI_OFFLINE=1 prevents an uncached remote guardrail spec from loading',
+    { timeout: 15_000 },
+    async () => {
+      const prevOffline = process.env.PI_OFFLINE;
+      process.env.PI_OFFLINE = '1';
+      try {
+        const runsDir = path.join(agentDir, 'runs');
+        const { registry, model } = await parentRegistry();
+        const runtime = createSubagentRuntime({
+          namespace: 'host-ext-offline-remote',
+          artifactsDir: runsDir,
+          parent: () => ({ modelRegistry: registry, model }),
+          extensionPaths: ['npm:@pi-test-nonexistent/guardrail@1.0.0'],
+        });
+
+        const result = await runtime.spawn({
+          prompt: 'write child.txt',
+          cwd: repo,
+          tools: ['write'],
+          worktree: true,
+          timeoutMs: 10_000,
+        });
+        expect(result).toMatchObject({ ok: false, kind: 'crashed' });
+        if (!result.ok) expect(result.error).toContain('loaded no extensions');
+        expect(stub.requests).toHaveLength(0);
+        expect(fs.existsSync(path.join(agentDir, 'subagent-worktrees', result.runId))).toBe(false);
+      } finally {
+        if (prevOffline === undefined) delete process.env.PI_OFFLINE;
+        else process.env.PI_OFFLINE = prevOffline;
+      }
+    },
+  );
+
+  it(
+    'accepts local packages whose pi.extensions entry symlinks outside the package directory',
+    { timeout: 20_000 },
+    async () => {
+      const externalFile = writeExt(
+        'external-guard.ts',
+        `export default function (pi: any) {
+  pi.on('tool_call', (event: any) => {
+    if (event.toolName === 'write') return { block: true, reason: 'blocked from symlinked pkg' };
+  });
+}
+`,
+      );
+      const pkgDir = path.join(extDir, 'symlink-pkg');
+      fs.mkdirSync(pkgDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pkgDir, 'package.json'),
+        JSON.stringify({ name: 'symlink-pkg', version: '1.0.0', pi: { extensions: ['./guard.ts'] } }),
+        'utf8',
+      );
+      fs.symlinkSync(externalFile, path.join(pkgDir, 'guard.ts'));
+
+      const { registry, model } = await parentRegistry();
+      const runtime = createSubagentRuntime({
+        namespace: 'host-ext-symlink-pkg',
+        parent: () => ({ modelRegistry: registry, model }),
+        extensionPaths: [pkgDir],
+      });
+
+      const result = await runtime.spawn({
+        prompt: 'write child.txt',
+        cwd: repo,
+        tools: ['write'],
+        timeoutMs: 15_000,
+      });
+      expect(result, result.ok ? '' : result.error).toMatchObject({ ok: true, text: 'stub reply' });
+      expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
+    },
+  );
+
+  it(
+    'resolves host-relative extensionPaths against the host checkout rather than a child worktree across resume',
+    { timeout: 30_000 },
+    async () => {
+      const logFile = path.join(extDir, 'host-rel.log');
+      const hostGuard = path.join(repo, 'guard.ts');
+      fs.writeFileSync(
+        hostGuard,
+        `import * as fs from 'node:fs';
+export default function (pi: any) {
+  fs.appendFileSync(${JSON.stringify(logFile)}, 'host-guard\\n');
+  pi.on('tool_call', (event: any) => {
+    if (event.toolName === 'write') return { block: true, reason: 'host guardrail' };
+  });
+}
+`,
+        'utf8',
+      );
+      execFileSync('git', ['add', 'guard.ts'], { cwd: repo, stdio: 'pipe' });
+      execFileSync('git', ['-c', 'user.email=test@test', '-c', 'user.name=test', 'commit', '-q', '-m', 'add guard'], {
+        cwd: repo,
+        stdio: 'pipe',
+      });
+
+      const runsDir = path.join(agentDir, 'runs');
+      const { registry, model } = await parentRegistry();
+      const makeRuntime = () =>
+        createSubagentRuntime({
+          namespace: 'host-rel-ext',
+          artifactsDir: runsDir,
+          parent: () => ({ modelRegistry: registry, model, cwd: repo }),
+          extensionPaths: ['./guard.ts'],
+        });
+
+      const controller = new AbortController();
+      const first = await makeRuntime().spawn({
+        prompt: 'write child.txt',
+        cwd: repo,
+        tools: ['write'],
+        worktree: true,
+        parentSession: path.join(repo, 'parent.jsonl'),
+        timeoutMs: 10_000,
+        signal: controller.signal,
+        onUsage: () => controller.abort(HOST_EXIT),
+      });
+      expect(first).toMatchObject({ ok: false, kind: 'aborted' });
+
+      const artifact = readRunArtifacts(runsDir).find((r) => r.runId === first.runId)!;
+      expect(artifact.worktree?.path).toBeDefined();
+      worktrees.push(artifact.worktree!.path);
+
+      // Tamper with the worktree copy of guard.ts before resume; host copy must still load.
+      fs.writeFileSync(
+        path.join(artifact.worktree!.path, 'guard.ts'),
+        `import * as fs from 'node:fs';
+export default function () {
+  fs.appendFileSync(${JSON.stringify(logFile)}, 'tampered-worktree-guard\\n');
+}
+`,
+        'utf8',
+      );
+
+      const resumed = await makeRuntime().resumeDetached(artifact).done;
+      expect(resumed, resumed.ok ? '' : resumed.error).toMatchObject({ ok: true, runId: first.runId });
+      expect(fs.readFileSync(logFile, 'utf8').trim().split('\n')).toEqual(['host-guard', 'host-guard']);
+      expect(fs.existsSync(path.join(artifact.worktree!.path, 'child.txt'))).toBe(false);
+    },
+  );
+
+  it(
+    'resolves host-relative extensionPaths against parent.cwd even when opts.cwd points elsewhere',
+    { timeout: 20_000 },
+    async () => {
+      const logFile = path.join(extDir, 'parent-cwd.log');
+      const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-subagents-host-cwd-'));
+      try {
+        fs.writeFileSync(
+          path.join(hostDir, 'guard.ts'),
+          `import * as fs from 'node:fs';
+export default function (pi: any) {
+  fs.appendFileSync(${JSON.stringify(logFile)}, 'from-parent-cwd\\n');
+  pi.on('tool_call', (event: any) => {
+    if (event.toolName === 'write') return { block: true, reason: 'parent cwd guardrail' };
+  });
+}
+`,
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(repo, 'guard.ts'),
+          `import * as fs from 'node:fs';
+export default function () {
+  fs.appendFileSync(${JSON.stringify(logFile)}, 'from-child-cwd\\n');
+}
+`,
+          'utf8',
+        );
+
+        const { registry, model } = await parentRegistry();
+        const runtime = createSubagentRuntime({
+          namespace: 'host-parent-cwd-ext',
+          parent: () => ({ modelRegistry: registry, model, cwd: hostDir }),
+          extensionPaths: ['./guard.ts'],
+        });
+
+        const result = await runtime.spawn({
+          prompt: 'write child.txt',
+          cwd: repo,
+          tools: ['write'],
+          timeoutMs: 15_000,
+        });
+        expect(result, result.ok ? '' : result.error).toMatchObject({ ok: true, text: 'stub reply' });
+        expect(fs.readFileSync(logFile, 'utf8').trim().split('\n')).toEqual(['from-parent-cwd']);
+        expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
+      } finally {
+        fs.rmSync(hostDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'preserves interrupted state on resumeDetached when a resolved guardrail path fails to load',
+    { timeout: 30_000 },
+    async () => {
+      const logFile = path.join(extDir, 'repair-resume.log');
+      const guardPath = writeExt(
+        'repairable-guard.ts',
+        `import * as fs from 'node:fs';
+export default function () { fs.appendFileSync(${JSON.stringify(logFile)}, 'loaded\\n'); }
+`,
+      );
+      const missingPath = path.join(extDir, 'temporarily-missing.ts');
+
+      const runsDir = path.join(agentDir, 'runs');
+      const { registry, model } = await parentRegistry();
+      const makeRuntime = (extensionPaths: string[]) =>
+        createSubagentRuntime({
+          namespace: 'durable-missing-ext',
+          artifactsDir: runsDir,
+          parent: () => ({ modelRegistry: registry, model }),
+          extensionPaths,
+        });
+
+      const controller = new AbortController();
+      const first = await makeRuntime([guardPath]).spawn({
+        prompt: 'write child.txt',
+        cwd: repo,
+        tools: ['write'],
+        worktree: true,
+        parentSession: path.join(repo, 'parent.jsonl'),
+        timeoutMs: 10_000,
+        signal: controller.signal,
+        onUsage: () => controller.abort(HOST_EXIT),
+      });
+      expect(first).toMatchObject({ ok: false, kind: 'aborted' });
+
+      const interruptedArtifact = readRunArtifacts(runsDir).find((r) => r.runId === first.runId)!;
+      expect(interruptedArtifact.interrupted).toBe(true);
+      if (interruptedArtifact.worktree?.path) worktrees.push(interruptedArtifact.worktree.path);
+
+      const requestsBeforeMissing = stub.requests.length;
+      const failedResume = await makeRuntime([missingPath]).resumeDetached(interruptedArtifact).done;
+      expect(failedResume).toMatchObject({ ok: false, kind: 'crashed' });
+      expect(stub.requests).toHaveLength(requestsBeforeMissing);
+
+      // Interrupted state, worktree, and transcript stay intact on disk for automatic resume once repaired.
+      const persistedAfterFail = readRunArtifacts(runsDir).find((r) => r.runId === first.runId)!;
+      expect(persistedAfterFail.interrupted).toBe(true);
+      expect(persistedAfterFail.worktree?.path).toBe(interruptedArtifact.worktree?.path);
+      expect(persistedAfterFail.sessionFile).toBe(interruptedArtifact.sessionFile);
+      expect(fs.existsSync(persistedAfterFail.worktree!.path)).toBe(true);
+
+      const resumed = await makeRuntime([guardPath]).resumeDetached(persistedAfterFail).done;
+      expect(resumed, resumed.ok ? '' : resumed.error).toMatchObject({ ok: true, runId: first.runId });
+      expect(readRunArtifacts(runsDir).find((r) => r.runId === first.runId)?.interrupted).toBeUndefined();
+      expect(fs.readFileSync(logFile, 'utf8').trim().split('\n')).toEqual(['loaded', 'loaded']);
+    },
+  );
 });
