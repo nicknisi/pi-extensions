@@ -1,5 +1,12 @@
 # @nicknisi/pi-video
 
+## 0.2.1
+
+### Patch Changes
+
+- Updated dependencies [ad1670e]
+  - @nicknisi/pi-shared@0.15.0
+
 ## 0.2.0
 
 ### Minor Changes

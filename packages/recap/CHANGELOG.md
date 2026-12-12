@@ -1,5 +1,12 @@
 # @nicknisi/pi-recap
 
+## 0.1.17
+
+### Patch Changes
+
+- Updated dependencies [ad1670e]
+  - @nicknisi/pi-shared@0.15.0
+
 ## 0.1.16
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @nicknisi/pi-codesearch
 
+## 0.3.13
+
+### Patch Changes
+
+- Updated dependencies [ad1670e]
+  - @nicknisi/pi-shared@0.15.0
+
 ## 0.3.12
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @nicknisi/pi-heads-up
 
+## 0.4.1
+
+### Patch Changes
+
+- Updated dependencies [ad1670e]
+  - @nicknisi/pi-shared@0.15.0
+
 ## 0.4.0
 
 ### Minor Changes
