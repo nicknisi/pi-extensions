@@ -58,7 +58,8 @@ export type PiSdk = Pick<
   | 'resolveCliModel'
   | 'SessionManager'
   | 'SettingsManager'
->;
+> &
+  Partial<Pick<typeof PiSdkModule, 'DefaultPackageManager'>>;
 
 let boundSdk: PiSdk | undefined;
 
@@ -702,8 +703,8 @@ export function sweepRunArtifactsOnce(rootDir: string): void {
 
 // ── Parent model runtime ───────────────────────────────────────────────────
 
-/** The parent session's model state. An ExtensionContext satisfies it. */
-export type SubagentParent = Pick<ExtensionContext, 'modelRegistry' | 'model'>;
+/** The parent session's model state (and optional host cwd). An ExtensionContext satisfies it. */
+export type SubagentParent = Pick<ExtensionContext, 'modelRegistry' | 'model'> & { cwd?: string };
 
 let warnedReplay = false;
 
@@ -764,22 +765,65 @@ function resolveLocalExtensionPath(spec: string, cwd: string): string {
   return path.resolve(cwd, trimmed);
 }
 
-function canonicalPath(filePath: string): string {
-  try {
-    return fs.realpathSync(filePath);
-  } catch {
-    return path.resolve(filePath);
-  }
-}
-
 function isLocalExtensionSpec(spec: string): boolean {
   return !/^(?:npm|git|github|https?|ssh|builtin):/i.test(spec.trim());
 }
 
 /**
+ * Resolve every requested extension spec through pi's DefaultPackageManager so
+ * missing local paths, uncached remote specs under PI_OFFLINE=1, and packages
+ * without extensions fail closed before createAgentSession() — while symlinked
+ * package entries resolve cleanly to their declared entry paths.
+ */
+async function resolveExtensionSpecs(
+  sdk: PiSdk,
+  specs: readonly string[],
+  cwd: string,
+  agentDir: string,
+  settingsManager: ReturnType<PiSdk['SettingsManager']['inMemory']>,
+): Promise<{ paths: string[]; error?: string }> {
+  if (specs.length === 0) return { paths: [] };
+  for (const spec of specs) {
+    if (typeof spec !== 'string' || spec.trim().length === 0) {
+      return { paths: [], error: 'extensionPaths entries must be non-empty strings' };
+    }
+  }
+  if (typeof sdk.DefaultPackageManager !== 'function') {
+    return {
+      paths: specs.map((spec) => (isLocalExtensionSpec(spec) ? resolveLocalExtensionPath(spec, cwd) : spec.trim())),
+    };
+  }
+  const packageManager = new sdk.DefaultPackageManager({ cwd, agentDir, settingsManager });
+  const resolvedPaths: string[] = [];
+  const seen = new Set<string>();
+  for (const rawSpec of specs) {
+    const spec = rawSpec.trim();
+    const result = await packageManager.resolveExtensionSources([spec], { temporary: true });
+    if (result.installFailures && result.installFailures.length > 0) {
+      const summary = result.installFailures.map((f) => `${f.source}: ${f.message}`).join('; ');
+      return { paths: [], error: `Child extension failed to load: ${summary}` };
+    }
+    const enabled = result.extensions.filter((entry) => entry.enabled).map((entry) => entry.path);
+    if (enabled.length === 0) {
+      return { paths: [], error: `Child extension path loaded no extensions: ${spec}` };
+    }
+    for (const entryPath of enabled) {
+      if (seen.has(entryPath)) continue;
+      seen.add(entryPath);
+      resolvedPaths.push(entryPath);
+    }
+  }
+  return { paths: resolvedPaths };
+}
+
+function normalizeLoadedExtensionPath(entryPath: string): string {
+  return entryPath.startsWith('builtin:') ? entryPath : path.resolve(entryPath);
+}
+
+/**
  * DefaultResourceLoader.reload() collects extension errors instead of throwing.
- * Check them (and confirm every requested path actually loaded) so a missing or
- * broken guardrail never runs a child unguarded.
+ * Check them (and confirm every resolved extension path actually loaded) so a
+ * missing or broken guardrail never runs a child unguarded.
  */
 function extensionLoadError(
   loaded:
@@ -789,27 +833,29 @@ function extensionLoadError(
         warnings?: ReadonlyArray<{ path: string; warning: string }>;
       }
     | undefined,
-  requestedPaths: readonly string[],
-  cwd: string,
+  expectedPaths: readonly string[],
 ): string | undefined {
   if (!loaded) return undefined;
   if (loaded.errors.length > 0) {
     const summary = loaded.errors.map((e) => `${e.path}: ${e.error}`).join('; ');
     return `Child extension failed to load: ${summary}`;
   }
-  if (requestedPaths.length === 0) return undefined;
-  const requestedSet = new Set(requestedPaths);
+  if (expectedPaths.length === 0) return undefined;
+  const expectedSet = new Set(expectedPaths);
   const installFailure = loaded.warnings?.find(
-    (w) => requestedSet.has(w.path) && w.warning.startsWith('failed to install'),
+    (w) => expectedSet.has(w.path) && w.warning.startsWith('failed to install'),
   );
   if (installFailure) return `Child extension failed to load: ${installFailure.path}: ${installFailure.warning}`;
-  const loadedCanonical = loaded.extensions.map((ext) => canonicalPath(ext.resolvedPath));
-  for (const spec of requestedPaths) {
-    if (!isLocalExtensionSpec(spec)) continue;
-    const target = canonicalPath(resolveLocalExtensionPath(spec, cwd));
-    const dirPrefix = target.endsWith(path.sep) ? target : `${target}${path.sep}`;
-    if (!loadedCanonical.some((extPath) => extPath === target || extPath.startsWith(dirPrefix))) {
-      return `Child extension path loaded no extensions: ${spec}`;
+  const loadedPaths = new Set<string>();
+  for (const ext of loaded.extensions) {
+    loadedPaths.add(ext.path);
+    loadedPaths.add(ext.resolvedPath);
+    loadedPaths.add(normalizeLoadedExtensionPath(ext.path));
+    loadedPaths.add(normalizeLoadedExtensionPath(ext.resolvedPath));
+  }
+  for (const expected of expectedPaths) {
+    if (!loadedPaths.has(expected) && !loadedPaths.has(normalizeLoadedExtensionPath(expected))) {
+      return `Child extension path loaded no extensions: ${expected}`;
     }
   }
   return undefined;
@@ -1073,6 +1119,9 @@ export function createSubagentRuntime(options: {
         fail(runId, 'crashed', `${parentError}; refusing to fall back to the default provider`, startedAt),
       );
     }
+    // Capture before any worktree override so host-relative extensionPaths load
+    // from the host checkout rather than a child-writable worktree.
+    const hostCwd = parent?.cwd ?? cwd;
 
     // Worktree isolation: the child writes into a detached worktree, never
     // the caller's tree. Handoff (full patch incl. untracked files) is
@@ -1101,12 +1150,19 @@ export function createSubagentRuntime(options: {
     // Any setup failure from here on must not leak the worktree or leave the
     // record 'running' under this pid (the sweep only reaps dead hosts). A
     // resumed run's worktree holds earlier work, so it is never removed here.
-    const cleanupFailedSetup = (error: string): void => {
+    const cleanupFailedSetup = (error: string, { preserveInterrupted = false } = {}): void => {
       if (record.worktree && createdWorktree) {
         removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
         record.worktree = undefined;
       }
-      markFailed(record, fail(runId, 'crashed', error, startedAt));
+      if (preserveInterrupted && resumed) {
+        record.status = 'aborted';
+        record.endedAt = Date.now();
+        record.error = error;
+        record.interrupted = true;
+      } else {
+        markFailed(record, fail(runId, 'crashed', error, startedAt));
+      }
       persist(record);
     };
     if (resumed && !fs.existsSync(cwd)) {
@@ -1155,6 +1211,7 @@ export function createSubagentRuntime(options: {
       resumed && record.sessionFile && fs.existsSync(record.sessionFile) ? record.sessionFile : undefined;
     let sessionManager: SessionManager;
     let session: Awaited<ReturnType<PiSdk['createAgentSession']>>['session'];
+    let inExtensionSetup = false;
     try {
       sessionManager = resumeFile
         ? sdk.SessionManager.open(resumeFile)
@@ -1180,11 +1237,24 @@ export function createSubagentRuntime(options: {
         if (record.resume) record.resume.model = `${model.provider}/${model.id}`;
       }
 
-      const extensionPaths = mergeExtensionPaths(hostExtensionPaths, opts.extensionPaths);
+      const agentDir = sdk.getAgentDir();
+      const settingsManager = sdk.SettingsManager.inMemory();
+      inExtensionSetup = true;
+      const hostResolved = await resolveExtensionSpecs(sdk, hostExtensionPaths, hostCwd, agentDir, settingsManager);
+      if (hostResolved.error) {
+        cleanupFailedSetup(hostResolved.error, { preserveInterrupted: true });
+        return fail(runId, 'crashed', hostResolved.error, startedAt);
+      }
+      const spawnResolved = await resolveExtensionSpecs(sdk, opts.extensionPaths ?? [], cwd, agentDir, settingsManager);
+      if (spawnResolved.error) {
+        cleanupFailedSetup(spawnResolved.error, { preserveInterrupted: true });
+        return fail(runId, 'crashed', spawnResolved.error, startedAt);
+      }
+      const extensionPaths = mergeExtensionPaths(hostResolved.paths, spawnResolved.paths);
       const loader = new sdk.DefaultResourceLoader({
         cwd,
-        agentDir: sdk.getAgentDir(),
-        settingsManager: sdk.SettingsManager.inMemory(),
+        agentDir,
+        settingsManager,
         noExtensions: true,
         noSkills: true,
         noPromptTemplates: true,
@@ -1203,16 +1273,16 @@ export function createSubagentRuntime(options: {
       const loadError = extensionLoadError(
         typeof loader.getExtensions === 'function' ? loader.getExtensions() : undefined,
         extensionPaths,
-        cwd,
       );
       if (loadError) {
-        cleanupFailedSetup(loadError);
+        cleanupFailedSetup(loadError, { preserveInterrupted: true });
         return fail(runId, 'crashed', loadError, startedAt);
       }
+      inExtensionSetup = false;
 
       ({ session } = await sdk.createAgentSession({
         cwd,
-        agentDir: sdk.getAgentDir(),
+        agentDir,
         modelRuntime: runtime,
         ...(model !== undefined ? { model } : {}),
         ...(thinkingLevel !== undefined ? { thinkingLevel: thinkingLevel as never } : {}),
@@ -1220,12 +1290,12 @@ export function createSubagentRuntime(options: {
         customTools,
         resourceLoader: loader,
         sessionManager,
-        settingsManager: sdk.SettingsManager.inMemory(),
+        settingsManager,
       }));
     } catch (err) {
       // spawn() never rejects: a setup throw settles as a typed crash.
       const error = err instanceof Error ? err.message : String(err);
-      cleanupFailedSetup(error);
+      cleanupFailedSetup(error, { preserveInterrupted: inExtensionSetup });
       return fail(runId, 'crashed', error, startedAt);
     }
 
