@@ -420,7 +420,16 @@ function resolveRunRequest(
   return { error: 'run requires `script` (inline JS), `name` (saved workflow), or `relaunch` (a workflow run id).' };
 }
 
-export default function workflows(pi: ExtensionAPI): void {
+export interface WorkflowsOptions {
+  /**
+   * Host-configured extension files loaded into every child agent spawned by
+   * workflows. A function is called fresh for each child; if it throws, that
+   * child does not start.
+   */
+  extensionPaths?: string[] | (() => string[]);
+}
+
+export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = {}): void {
   // shared loads natively and can't see pi's module aliases; hand it this pi.
   bindPiSdk(piSdk);
   const cancellables: Cancellables = new Map();
@@ -433,6 +442,7 @@ export default function workflows(pi: ExtensionAPI): void {
     artifactsDir: artifactsRoot(),
     parent: () => parentCtx,
     appendUsage: (record) => pi.appendUsage?.(record),
+    ...(options.extensionPaths !== undefined ? { extensionPaths: options.extensionPaths } : {}),
   });
   sweepRunArtifactsOnce(artifactsRoot());
   let swept = false;

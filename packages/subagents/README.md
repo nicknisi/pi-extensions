@@ -221,10 +221,15 @@ None required. Embedders can pass options through the factory:
 ```ts
 import subagents from '@nicknisi/pi-subagents';
 
-export default (pi: ExtensionAPI) => subagents(pi, { profileDirs: ['/path/to/bundled/profiles'] });
+export default (pi: ExtensionAPI) =>
+  subagents(pi, {
+    profileDirs: ['/path/to/bundled/profiles'],
+    extensionPaths: () => ['/path/to/guardrail.ts'],
+  });
 ```
 
-`profileDirs` appends lowest-precedence profile directories — the hook for a distribution (e.g. arc) to ship default personas that user and project files can shadow.
+- `profileDirs` appends lowest-precedence profile directories — the hook for a distribution (e.g. arc) to ship default personas that user and project files can shadow.
+- `extensionPaths` (`string[] | (() => string[])`) sets host-controlled extension files loaded into every child (foreground/background `dispatch`, `&`, `/again`, and `session_start` resume). A function runs fresh on every spawn and resume; if it throws, or if any extension fails to load in the child, that child fails closed instead of running unguarded. Extensions loaded into children should not call `pi.registerVirtualModel()` / `pi.registerProvider()` (children share the parent's `ModelRuntime`, so child registrations replace the parent's and outlive `session.dispose()` with a stale context) and cannot rely on `session_start` / `session_shutdown` (children do not emit them).
 
 ## Tool exposure
 
