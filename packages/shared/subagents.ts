@@ -26,7 +26,9 @@
 
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { subagentsDir } from './subagents-dir.js';
 import { addWorktree, captureHandoff, findRepoRoot, removeWorktree } from './worktree.js';
 import type * as PiSdkModule from '@earendil-works/pi-coding-agent';
@@ -739,6 +741,80 @@ export async function parentModelRuntime(registry: ModelRegistry): Promise<Model
   return child;
 }
 
+function mergeExtensionPaths(hostPaths: readonly string[], spawnPaths?: readonly string[]): string[] {
+  if (!spawnPaths?.length) return [...hostPaths];
+  if (hostPaths.length === 0) return [...spawnPaths];
+  const seen = new Set(hostPaths);
+  const merged = [...hostPaths];
+  for (const p of spawnPaths) {
+    if (seen.has(p)) continue;
+    seen.add(p);
+    merged.push(p);
+  }
+  return merged;
+}
+
+function resolveLocalExtensionPath(spec: string, cwd: string): string {
+  const trimmed = spec.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || (process.platform === 'win32' && trimmed.startsWith('~\\'))) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  if (/^file:\/\//i.test(trimmed)) return fileURLToPath(trimmed);
+  return path.resolve(cwd, trimmed);
+}
+
+function canonicalPath(filePath: string): string {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+function isLocalExtensionSpec(spec: string): boolean {
+  return !/^(?:npm|git|github|https?|ssh|builtin):/i.test(spec.trim());
+}
+
+/**
+ * DefaultResourceLoader.reload() collects extension errors instead of throwing.
+ * Check them (and confirm every requested path actually loaded) so a missing or
+ * broken guardrail never runs a child unguarded.
+ */
+function extensionLoadError(
+  loaded:
+    | {
+        extensions: ReadonlyArray<{ path: string; resolvedPath: string }>;
+        errors: ReadonlyArray<{ path: string; error: string }>;
+        warnings?: ReadonlyArray<{ path: string; warning: string }>;
+      }
+    | undefined,
+  requestedPaths: readonly string[],
+  cwd: string,
+): string | undefined {
+  if (!loaded) return undefined;
+  if (loaded.errors.length > 0) {
+    const summary = loaded.errors.map((e) => `${e.path}: ${e.error}`).join('; ');
+    return `Child extension failed to load: ${summary}`;
+  }
+  if (requestedPaths.length === 0) return undefined;
+  const requestedSet = new Set(requestedPaths);
+  const installFailure = loaded.warnings?.find(
+    (w) => requestedSet.has(w.path) && w.warning.startsWith('failed to install'),
+  );
+  if (installFailure) return `Child extension failed to load: ${installFailure.path}: ${installFailure.warning}`;
+  const loadedCanonical = loaded.extensions.map((ext) => canonicalPath(ext.resolvedPath));
+  for (const spec of requestedPaths) {
+    if (!isLocalExtensionSpec(spec)) continue;
+    const target = canonicalPath(resolveLocalExtensionPath(spec, cwd));
+    const dirPrefix = target.endsWith(path.sep) ? target : `${target}${path.sep}`;
+    if (!loadedCanonical.some((extPath) => extPath === target || extPath.startsWith(dirPrefix))) {
+      return `Child extension path loaded no extensions: ${spec}`;
+    }
+  }
+  return undefined;
+}
+
 // ── Runtime ────────────────────────────────────────────────────────────────
 
 export function createSubagentRuntime(options: {
@@ -758,6 +834,13 @@ export function createSubagentRuntime(options: {
    * Pass `(record) => pi.appendUsage?.(record)` so the parent session's cost counts it (pi >= 1.8).
    */
   appendUsage?: (record: UsageRecord) => void;
+  /**
+   * Host-configured extension files loaded into every child spawned or resumed
+   * through this runtime. A function is called fresh for each child; if it
+   * throws, that child does not start (and a resumed run keeps its `interrupted`
+   * state on disk). Never persisted into `RunRecord.resume`.
+   */
+  extensionPaths?: string[] | (() => string[]);
 }): SubagentRuntime {
   const namespace = options.namespace;
   const maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
@@ -795,6 +878,19 @@ export function createSubagentRuntime(options: {
       return { parent: { modelRegistry: parent.modelRegistry, model: parent.model } };
     } catch (err) {
       return { error: `parent session context is stale: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  function resolveHostExtensionPaths(): { paths: string[]; error?: string } {
+    if (options.extensionPaths === undefined) return { paths: [] };
+    try {
+      const raw = typeof options.extensionPaths === 'function' ? options.extensionPaths() : options.extensionPaths;
+      if (!Array.isArray(raw) || raw.some((p) => typeof p !== 'string' || p.trim().length === 0)) {
+        return { paths: [], error: 'extensionPaths must resolve to an array of non-empty strings' };
+      }
+      return { paths: [...raw] };
+    } catch (err) {
+      return { paths: [], error: err instanceof Error ? err.message : String(err) };
     }
   }
 
@@ -865,6 +961,12 @@ export function createSubagentRuntime(options: {
 
   async function spawnChild(runId: string, opts: SpawnOptions, resumed?: RunRecord): Promise<SpawnResult> {
     const startedAt = Date.now();
+    const { paths: hostExtensionPaths, error: hostExtensionError } = resolveHostExtensionPaths();
+    // On resume, fail before clearing `interrupted` on disk so reopening once
+    // the guardrail is available can still resume the run.
+    if (hostExtensionError !== undefined && resumed) {
+      return fail(runId, 'crashed', hostExtensionError, startedAt);
+    }
     let record: RunRecord;
     if (resumed) {
       // Same runId, fresh lifecycle; clearing `interrupted` on disk now stops a second resume.
@@ -899,6 +1001,10 @@ export function createSubagentRuntime(options: {
     record.hostPid = process.pid;
     recordRun(record);
 
+    if (hostExtensionError !== undefined) {
+      return failRun(record, fail(runId, 'crashed', hostExtensionError, startedAt));
+    }
+
     // Ecosystem recursion guard — honored, not namespaced. See header.
     if (process.env.PI_SUBAGENT_DEPTH || process.env.PI_SUBAGENT_CHILD) {
       return failRun(
@@ -932,7 +1038,7 @@ export function createSubagentRuntime(options: {
     record.status = 'running';
     persist(record);
     try {
-      return await runChild(runId, opts, startedAt, record, resumed !== undefined);
+      return await runChild(runId, opts, startedAt, record, resumed !== undefined, hostExtensionPaths);
     } finally {
       release();
       globalSlots.release();
@@ -945,6 +1051,7 @@ export function createSubagentRuntime(options: {
     startedAt: number,
     record: RunRecord,
     resumed: boolean,
+    hostExtensionPaths: readonly string[],
   ): Promise<SpawnResult> {
     // Before any worktree exists, so a failed import leaves nothing to clean up.
     let sdk: PiSdk;
@@ -1073,6 +1180,7 @@ export function createSubagentRuntime(options: {
         if (record.resume) record.resume.model = `${model.provider}/${model.id}`;
       }
 
+      const extensionPaths = mergeExtensionPaths(hostExtensionPaths, opts.extensionPaths);
       const loader = new sdk.DefaultResourceLoader({
         cwd,
         agentDir: sdk.getAgentDir(),
@@ -1082,7 +1190,7 @@ export function createSubagentRuntime(options: {
         noPromptTemplates: true,
         noThemes: true,
         noContextFiles: !opts.includeContextFiles,
-        additionalExtensionPaths: opts.extensionPaths ?? [],
+        additionalExtensionPaths: extensionPaths,
         extensionFactories: [...childExtensions()].map(([name, factory]) => ({ name, factory, hidden: true })),
         additionalSkillPaths: opts.skillPaths ?? [],
         ...(opts.systemPrompt !== undefined && opts.replaceSystemPrompt ? { systemPrompt: opts.systemPrompt } : {}),
@@ -1092,6 +1200,15 @@ export function createSubagentRuntime(options: {
         ],
       });
       await loader.reload();
+      const loadError = extensionLoadError(
+        typeof loader.getExtensions === 'function' ? loader.getExtensions() : undefined,
+        extensionPaths,
+        cwd,
+      );
+      if (loadError) {
+        cleanupFailedSetup(loadError);
+        return fail(runId, 'crashed', loadError, startedAt);
+      }
 
       ({ session } = await sdk.createAgentSession({
         cwd,

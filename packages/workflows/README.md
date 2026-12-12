@@ -159,6 +159,18 @@ The `examples/` directory ships standalone, copy-and-adapt workflow scripts — 
 - **`sanity-check.js`** — read-only contribution review: evidence collection, four parallel area reviewers (necessity, duplication, contracts, scope/tests), then a verifier that tries to REFUTE every finding before the keep/simplify/refactor/drop/needs-evidence verdict. Ported from osolmaz/pi-workflows. Pass `{ baseRef }` in `args`.
 - **`autoimplement.js`** — implement a supplied plan (never devises one) behind an `ask` plan gate, then a bounded build → verify → review/fix loop where P0/P1 block and the round cap prevents an unbounded fix spiral. Ported from osolmaz/pi-workflows. Pass `{ task, plan, verify }` in `args`.
 
+## Configuration
+
+Embedders can pass options through the factory:
+
+```ts
+import workflows from '@nicknisi/pi-workflows';
+
+export default (pi: ExtensionAPI) => workflows(pi, { extensionPaths: () => ['/path/to/guardrail.ts'] });
+```
+
+`extensionPaths` (`string[] | (() => string[])`) loads host-controlled extension files into every child `agent()` spawns (same fail-closed guarantees and `ModelRuntime`/`session_start` caveats as `@nicknisi/pi-subagents`). Note that workflow scripts themselves still execute in host-process `node:vm` outside `tool_call` hooks.
+
 ## Dependencies
 
 - `@nicknisi/pi-shared` (`workspace:*`) — the subagent runtime and `runWorkflow` engine.
