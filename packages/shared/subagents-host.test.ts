@@ -792,8 +792,11 @@ export default function (pi: any) {
 `,
         'utf8',
       );
-      execFileSync('git', ['add', 'guard.ts'], { cwd: repo });
-      execFileSync('git', ['commit', '-m', 'add guard'], { cwd: repo });
+      execFileSync('git', ['add', 'guard.ts'], { cwd: repo, stdio: 'pipe' });
+      execFileSync('git', ['-c', 'user.email=test@test', '-c', 'user.name=test', 'commit', '-q', '-m', 'add guard'], {
+        cwd: repo,
+        stdio: 'pipe',
+      });
 
       const runsDir = path.join(agentDir, 'runs');
       const { registry, model } = await parentRegistry();
@@ -837,6 +840,57 @@ export default function () {
       expect(resumed, resumed.ok ? '' : resumed.error).toMatchObject({ ok: true, runId: first.runId });
       expect(fs.readFileSync(logFile, 'utf8').trim().split('\n')).toEqual(['host-guard', 'host-guard']);
       expect(fs.existsSync(path.join(artifact.worktree!.path, 'child.txt'))).toBe(false);
+    },
+  );
+
+  it(
+    'resolves host-relative extensionPaths against parent.cwd even when opts.cwd points elsewhere',
+    { timeout: 20_000 },
+    async () => {
+      const logFile = path.join(extDir, 'parent-cwd.log');
+      const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-subagents-host-cwd-'));
+      try {
+        fs.writeFileSync(
+          path.join(hostDir, 'guard.ts'),
+          `import * as fs from 'node:fs';
+export default function (pi: any) {
+  fs.appendFileSync(${JSON.stringify(logFile)}, 'from-parent-cwd\\n');
+  pi.on('tool_call', (event: any) => {
+    if (event.toolName === 'write') return { block: true, reason: 'parent cwd guardrail' };
+  });
+}
+`,
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(repo, 'guard.ts'),
+          `import * as fs from 'node:fs';
+export default function () {
+  fs.appendFileSync(${JSON.stringify(logFile)}, 'from-child-cwd\\n');
+}
+`,
+          'utf8',
+        );
+
+        const { registry, model } = await parentRegistry();
+        const runtime = createSubagentRuntime({
+          namespace: 'host-parent-cwd-ext',
+          parent: () => ({ modelRegistry: registry, model, cwd: hostDir }),
+          extensionPaths: ['./guard.ts'],
+        });
+
+        const result = await runtime.spawn({
+          prompt: 'write child.txt',
+          cwd: repo,
+          tools: ['write'],
+          timeoutMs: 15_000,
+        });
+        expect(result, result.ok ? '' : result.error).toMatchObject({ ok: true, text: 'stub reply' });
+        expect(fs.readFileSync(logFile, 'utf8').trim().split('\n')).toEqual(['from-parent-cwd']);
+        expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
+      } finally {
+        fs.rmSync(hostDir, { recursive: true, force: true });
+      }
     },
   );
 

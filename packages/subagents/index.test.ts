@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { ModelRegistry, ModelRuntime, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readRunArtifacts } from '@nicknisi/pi-shared';
 import subagents, { type SubagentsOptions } from './index.js';
@@ -76,7 +76,7 @@ function loadExtension(options?: SubagentsOptions) {
   };
 }
 
-function fakeCtx(opts: { hasUI: boolean; cwd: string; sessionFile?: string }) {
+function fakeCtx(opts: { hasUI: boolean; cwd: string; sessionFile?: string; modelRegistry?: ModelRegistry }) {
   const widgets = new Map<string, unknown>();
   const widgetCalls: Array<{ key: string; value: unknown }> = [];
   const notes: string[] = [];
@@ -86,6 +86,7 @@ function fakeCtx(opts: { hasUI: boolean; cwd: string; sessionFile?: string }) {
     notes,
     hasUI: opts.hasUI,
     cwd: opts.cwd,
+    ...(opts.modelRegistry ? { modelRegistry: opts.modelRegistry } : {}),
     sessionManager: { getSessionFile: () => opts.sessionFile, getBranch: () => [] },
     ui: {
       theme: undefined,
@@ -189,7 +190,7 @@ describe('subagents extensionPaths option', () => {
     }
   });
 
-  it('strips legacy resume.extensionPaths and keeps interrupted intact when extensionPaths throws on session_start', async () => {
+  it('keeps interrupted intact when extensionPaths throws on session_start', async () => {
     const sessionFile = path.join(tmp(), 'session.jsonl');
     const runsDir = path.join(subagentsRoot, 'runs', 'subagents');
     fs.mkdirSync(runsDir, { recursive: true });
@@ -225,9 +226,66 @@ describe('subagents extensionPaths option', () => {
       await ext.emit('session_start', { type: 'session_start' }, ctx);
       const msg = await waitFor(() => ext.messages.find((m) => m.customType === 'subagents:background'));
       expect(msg.content).toContain('guardrail not loaded');
-      expect(msg.content).not.toContain('/stale/old-guardrail.ts');
       const persisted = readRunArtifacts(path.join(subagentsRoot, 'runs')).find((r) => r.runId === runId);
       expect(persisted?.interrupted).toBe(true);
+    } finally {
+      await ext.emit('session_shutdown', { type: 'session_shutdown' }, ctx);
+    }
+  });
+
+  it('strips legacy resume.extensionPaths on session_start so stale on-disk paths are not loaded', async () => {
+    const sessionFile = path.join(tmp(), 'session.jsonl');
+    const runsDir = path.join(subagentsRoot, 'runs', 'subagents');
+    fs.mkdirSync(runsDir, { recursive: true });
+    const runId = '22222222-2222-2222-2222-222222222222';
+    fs.writeFileSync(
+      path.join(runsDir, `${runId}.json`),
+      JSON.stringify({
+        runId,
+        namespace: 'subagents',
+        agent: 'builder',
+        status: 'aborted',
+        interrupted: true,
+        promptPreview: 'finish work',
+        startedAt: Date.now() - 1000,
+        endedAt: Date.now(),
+        ownerSession: sessionFile,
+        resume: {
+          prompt: 'finish work',
+          cwd: tmp(),
+          parentSession: sessionFile,
+          extensionPaths: ['/stale/missing-guardrail.ts'],
+        },
+      }),
+    );
+
+    // Loads only after spawn extensionPaths resolution succeeds, proving the stale
+    // on-disk resume.extensionPaths was stripped without making any model call.
+    const sentinelDir = tmp();
+    const markerFile = path.join(sentinelDir, 'reached.txt');
+    const sentinelExt = path.join(sentinelDir, 'sentinel.ts');
+    fs.writeFileSync(
+      sentinelExt,
+      `import * as fs from 'node:fs';
+export default function () {
+  fs.writeFileSync(${JSON.stringify(markerFile)}, 'reached', 'utf8');
+  throw new Error('sentinel-reached');
+}
+`,
+      'utf8',
+    );
+
+    const modelRegistry = new ModelRegistry(await ModelRuntime.create());
+    const ext = loadExtension({ extensionPaths: [sentinelExt] });
+    const ctx = fakeCtx({ hasUI: true, cwd: tmp(), sessionFile, modelRegistry });
+    try {
+      await ext.emit('session_start', { type: 'session_start' }, ctx);
+      const msg = await waitFor(() => ext.messages.find((m) => m.customType === 'subagents:background'));
+      expect(msg.content).toContain('sentinel-reached');
+      expect(msg.content).not.toContain('/stale/missing-guardrail.ts');
+      expect(fs.existsSync(markerFile)).toBe(true);
+      const persisted = readRunArtifacts(path.join(subagentsRoot, 'runs')).find((r) => r.runId === runId);
+      expect(persisted?.resume?.extensionPaths).toBeUndefined();
     } finally {
       await ext.emit('session_shutdown', { type: 'session_shutdown' }, ctx);
     }

@@ -921,7 +921,13 @@ export function createSubagentRuntime(options: {
     try {
       const parent = options.parent();
       if (!parent) return { error: 'parent session context is unavailable' };
-      return { parent: { modelRegistry: parent.modelRegistry, model: parent.model } };
+      return {
+        parent: {
+          modelRegistry: parent.modelRegistry,
+          model: parent.model,
+          ...(parent.cwd ? { cwd: parent.cwd } : {}),
+        },
+      };
     } catch (err) {
       return { error: `parent session context is stale: ${err instanceof Error ? err.message : String(err)}` };
     }
@@ -1121,7 +1127,7 @@ export function createSubagentRuntime(options: {
     }
     // Capture before any worktree override so host-relative extensionPaths load
     // from the host checkout rather than a child-writable worktree.
-    const hostCwd = parent?.cwd ?? cwd;
+    const hostCwd = parent?.cwd || cwd;
 
     // Worktree isolation: the child writes into a detached worktree, never
     // the caller's tree. Handoff (full patch incl. untracked files) is
