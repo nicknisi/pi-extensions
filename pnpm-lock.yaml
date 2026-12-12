@@ -88,6 +88,12 @@ importers:
         specifier: ^0.8.7
         version: 0.8.7
 
+  packages/be-delusional:
+    dependencies:
+      '@nicknisi/pi-shared':
+        specifier: workspace:*
+        version: link:../shared
+
   packages/btw:
     dependencies:
       '@nicknisi/pi-shared':
