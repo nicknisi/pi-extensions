@@ -1,5 +1,12 @@
 # @nicknisi/pi-btw
 
+## 0.3.10
+
+### Patch Changes
+
+- Updated dependencies [ad1670e]
+  - @nicknisi/pi-shared@0.15.0
+
 ## 0.3.9
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @nicknisi/pi-llm-council
 
+## 0.6.2
+
+### Patch Changes
+
+- Updated dependencies [ad1670e]
+  - @nicknisi/pi-shared@0.15.0
+
 ## 0.6.1
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @nicknisi/pi-fast
 
+## 0.5.3
+
+### Patch Changes
+
+- Updated dependencies [ad1670e]
+  - @nicknisi/pi-shared@0.15.0
+
 ## 0.5.2
 
 ### Patch Changes
