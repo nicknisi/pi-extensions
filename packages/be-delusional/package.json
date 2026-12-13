@@ -1,6 +1,6 @@
 {
   "name": "@nicknisi/pi-be-delusional",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Rewrite a task as a measurable stretch goal and put it in the Pi editor for review",
   "keywords": [
     "pi",
@@ -32,6 +32,7 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.8.0",
+    "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
   "pi": {

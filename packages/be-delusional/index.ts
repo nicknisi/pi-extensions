@@ -1,11 +1,64 @@
 import { readFileSync } from 'node:fs';
 import * as sdk from '@earendil-works/pi-coding-agent';
-import { bindPiSdk, createSubagentRuntime } from '@nicknisi/pi-shared';
+import { Loader, truncateToWidth, type TUI, visibleWidth } from '@earendil-works/pi-tui';
+import { bindPiSdk, createSubagentRuntime, type SubagentRuntime } from '@nicknisi/pi-shared';
 import { Type, type Static } from 'typebox';
 
 const command = 'be-delusional';
 const part = Type.String({ pattern: '\\S' });
 const rewrite = Type.Object({ target: part, invariant: part, proof: part, honestFloor: part });
+
+class RewriteProgress extends Loader {
+  private readonly startTime = Date.now();
+
+  constructor(
+    tui: TUI,
+    private readonly theme: sdk.Theme,
+    private readonly helper: SubagentRuntime,
+  ) {
+    super(
+      tui,
+      (s) => s,
+      (s) => s,
+      '',
+      {
+        frames: ['▁▂▃▄▅', '▂▃▄▅▆', '▃▄▅▆▇', '▄▅▆▇█', '▃▄▅▆▇', '▂▃▄▅▆'],
+        intervalMs: 200,
+      },
+    );
+  }
+
+  override render(width: number): string[] {
+    const { theme } = this;
+    const [run] = this.helper.listRuns();
+    const label = run?.status === 'queued' ? 'Waiting for helper' : 'Raising the bar';
+    const seconds = Math.max(0, Math.floor((Date.now() - this.startTime) / 1000));
+    const time = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    const title = theme.fg('accent', ` ${this.getRenderedIndicator()}  ${label}`);
+    const clock = theme.fg('muted', `  ${time} `);
+    const cancel = theme.fg('dim', ` /${command} --cancel `);
+    const right = visibleWidth(title + clock + cancel) <= width ? clock + cancel : clock;
+
+    const room = width - visibleWidth(right);
+    if (room < 7) return [truncateToWidth(title, width, '')];
+    const recent = (run?.transcript ?? []).filter((event) => event.kind === 'tool').slice(-3);
+    let left = title;
+    while (recent.length) {
+      const trail = recent.map((event) => event.label).join(' → ');
+      const candidate = title + theme.fg('muted', `  ·  ${trail}`);
+      if (visibleWidth(candidate) <= room) {
+        left = candidate;
+        break;
+      }
+      recent.shift();
+    }
+    return [truncateToWidth(left, room, '…', true) + right];
+  }
+
+  dispose() {
+    this.stop();
+  }
+}
 
 function promptFor(
   args: string,
@@ -74,6 +127,7 @@ export default function beDelusional(pi: sdk.ExtensionAPI) {
         parent: () => ctx,
         appendUsage: (record) => pi.appendUsage(record),
       });
+      ctx.ui.setWidget(command, (tui, theme) => new RewriteProgress(tui, theme, helper));
       // Pi loads index.ts directly; package imports load dist/index.js.
       const file = new URL(import.meta.url.endsWith('.js') ? '../rewrite.md' : './rewrite.md', import.meta.url);
       const result = await helper.spawn({
@@ -145,7 +199,6 @@ export default function beDelusional(pi: sdk.ExtensionAPI) {
         return;
       }
 
-      ctx.ui.setWidget(command, ['Rewriting your task…  /be-delusional --cancel to stop']);
       active = new AbortController();
       void runRewrite(ctx, prompt, active);
     },

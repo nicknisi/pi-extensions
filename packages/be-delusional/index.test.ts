@@ -10,6 +10,7 @@ import {
   SessionManager,
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
+import { visibleWidth } from '@earendil-works/pi-tui';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import beDelusional from './index.js';
 
@@ -55,6 +56,10 @@ async function fixture() {
     rmSync(cwd, { recursive: true, force: true });
   });
 
+  type WidgetFactory = NonNullable<Parameters<ExtensionUIContext['setWidget']>[1]>;
+  let widget: ReturnType<WidgetFactory> | undefined;
+  const requestRender = vi.fn();
+  const theme = { fg: (_color: string, text: string) => text };
   const ui = {
     draft: '',
     getEditorText: () => ui.draft,
@@ -62,7 +67,12 @@ async function fixture() {
       ui.draft = text;
     },
     notify: vi.fn(),
-    setWidget: vi.fn(),
+    requestRender,
+    lines: (width = 80) => widget?.render(width) ?? [],
+    setWidget: vi.fn((_key: string, factory?: WidgetFactory) => {
+      widget?.dispose?.();
+      widget = factory?.({ requestRender } as never, theme as never);
+    }),
   };
   await session.bindExtensions({ mode: 'tui', uiContext: ui as unknown as ExtensionUIContext });
   const run = (args = '') => session.prompt(`/be-delusional ${args}`.trim());
@@ -100,6 +110,7 @@ it('reads project evidence in a separate session and returns an unsent draft', a
     `Target: ${answer.target}\n\nInvariant: ${answer.invariant}\n\nProof: ${answer.proof}\n\nHonest floor: ${answer.honestFloor}`,
   );
   expect(session.messages).toEqual([]);
+  expect(ui.lines()).toEqual([]);
 });
 
 it('uses the latest request with conversation context, without clobbering new input or rerunning', async () => {
@@ -135,6 +146,50 @@ it('asks for a missing task and avoids spawning outside the TUI', async () => {
   expect(faux.state.callCount).toBe(0);
 });
 
+it('animates a single line, shows recent activity and stops repainting on cancellation', async () => {
+  const { cwd, faux, ui, run } = await fixture();
+  writeFileSync(join(cwd, 'timings.txt'), '500 ms cold');
+  let release!: () => void;
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall('ls', { path: '.' })),
+    fauxAssistantMessage(fauxToolCall('read', { path: 'timings.txt' })),
+    async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return reply;
+    },
+  ]);
+  vi.useFakeTimers({ now: Date.now(), toFake: ['Date', 'setInterval', 'clearInterval'] });
+  const startedAt = Date.now();
+  try {
+    await run('speed up startup');
+    await vi.waitFor(() => expect(faux.state.callCount).toBe(3), { timeout: 3000 });
+    const [first] = ui.lines();
+    expect(first).toContain('Raising the bar');
+    expect(first).toContain('ls → read');
+    expect(first).toContain('/be-delusional --cancel');
+    vi.advanceTimersByTime(200);
+    expect(ui.lines()[0]?.slice(0, 6)).not.toBe(first?.slice(0, 6));
+    vi.setSystemTime(startedAt + 61_000);
+    expect(ui.lines(32)[0]).toContain('1:01');
+    for (const width of [1, 8, 14, 24, 32, 56, 64, 80, 120]) {
+      const lines = ui.lines(width);
+      expect(lines).toHaveLength(1);
+      expect(visibleWidth(lines[0]!)).toBeLessThanOrEqual(width);
+      expect(lines[0]).not.toMatch(/\/(?!be-delusional --cancel)/);
+    }
+    await run('--cancel');
+    expect(ui.lines()).toEqual([]);
+    ui.requestRender.mockClear();
+    vi.advanceTimersByTime(1_000);
+    expect(ui.requestRender).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    release?.();
+  }
+});
+
 it('refuses a second run and cancels the active one without inserting a result', async () => {
   const { faux, ui, run } = await fixture();
   let signal: AbortSignal | undefined;
@@ -166,5 +221,6 @@ it('does not put an incomplete rewrite in the editor', async () => {
   await run('speed up startup');
   await done();
   expect(ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('Rewrite failed'), 'error');
+  expect(ui.lines()).toEqual([]);
   expect(ui.draft).toBe('');
 });
