@@ -1,5 +1,12 @@
 # @nicknisi/pi-header
 
+## 0.1.23
+
+### Patch Changes
+
+- Updated dependencies [8cf06f5]
+  - @nicknisi/pi-shared@0.16.0
+
 ## 0.1.22
 
 ### Patch Changes

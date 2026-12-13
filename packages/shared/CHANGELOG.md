@@ -1,5 +1,11 @@
 # @nicknisi/pi-shared
 
+## 0.16.0
+
+### Minor Changes
+
+- 8cf06f5: Add optional conversation forking (`fork: true`) to `createSubagentRuntime().spawn()` and the `dispatch` tool so a child can start from a copy of the parent session's active branch while keeping its own hermetic tool allowlist, worktree isolation, durable resume, and isolated answer/usage accounting.
+
 ## 0.15.0
 
 ### Minor Changes

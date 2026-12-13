@@ -1,5 +1,12 @@
 # @nicknisi/pi-video
 
+## 0.2.2
+
+### Patch Changes
+
+- Updated dependencies [8cf06f5]
+  - @nicknisi/pi-shared@0.16.0
+
 ## 0.2.1
 
 ### Patch Changes
