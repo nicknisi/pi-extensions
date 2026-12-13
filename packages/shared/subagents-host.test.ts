@@ -1203,7 +1203,7 @@ describe('conversation forking (fork: true)', () => {
   });
 
   it(
-    'keeps the spawn-time branch when the parent file disappears and parent navigates while queued',
+    'keeps the spawn-time branch and durable resume transcript when the parent file disappears while queued',
     { timeout: 30_000 },
     async () => {
       const { registry, model } = await parentRegistry();
@@ -1218,8 +1218,10 @@ describe('conversation forking (fork: true)', () => {
       parentSm.branch(leafA);
       const parentFile = parentSm.getSessionFile()!;
 
+      const runsDir = subagentsDir('runs')!;
       const runtime = createSubagentRuntime({
         namespace: 'fork-queued-missing',
+        artifactsDir: runsDir,
         maxConcurrent: 1,
         parent: () => ({ modelRegistry: registry, model, cwd: repo, sessionManager: parentSm }),
       });
@@ -1229,18 +1231,22 @@ describe('conversation forking (fork: true)', () => {
         release = resolve;
       });
       stub.hold = () => gate;
+      const controller = new AbortController();
       try {
         const blocker = runtime.spawn({ prompt: 'hold slot', cwd: repo, tools: [], timeoutMs: 10_000 });
         await vi.waitFor(() => expect(stub.requests).toHaveLength(1));
 
-        // Enqueue forked child while parent is on branch A and parentFile exists.
+        // Enqueue durable forked child while parent is on branch A and parentFile exists.
         const queued = runtime.spawn({
-          prompt: 'read codename',
+          prompt: 'write child.txt with codename',
           cwd: repo,
-          tools: [],
+          tools: ['write'],
+          worktree: true,
           parentSession: parentFile,
           fork: true,
           timeoutMs: 10_000,
+          signal: controller.signal,
+          onUsage: () => controller.abort(HOST_EXIT),
         });
 
         // While queued, remove the parent file and move the parent to branch B.
@@ -1252,10 +1258,30 @@ describe('conversation forking (fork: true)', () => {
 
         const [first, second] = await Promise.all([blocker, queued]);
         expect(first, first.ok ? '' : first.error).toMatchObject({ ok: true });
-        expect(second, second.ok ? '' : second.error).toMatchObject({ ok: true });
+        expect(second).toMatchObject({ ok: false, kind: 'aborted' });
+
+        const artifact = readRunArtifacts(runsDir).find((r) => r.runId === second.runId)!;
+        expect(artifact).toMatchObject({ status: 'aborted', interrupted: true });
+        if (artifact.worktree?.path) worktrees.push(artifact.worktree.path);
+        expect(artifact.sessionFile && fs.existsSync(artifact.sessionFile)).toBe(true);
+
         const forkedSent = JSON.stringify(stub.requests[1]!.messages);
         expect(forkedSent).toContain('codename-alpha');
         expect(forkedSent).not.toContain('codename-beta');
+
+        // Resume continues the saved child transcript instead of resending the original prompt.
+        const resumed = await runtime.resumeDetached(artifact).done;
+        expect(resumed, resumed.ok ? '' : resumed.error).toMatchObject({
+          ok: true,
+          runId: second.runId,
+          text: 'stub reply',
+        });
+        const resumedMessages = stub.requests.at(-1)!.messages;
+        const resumedSent = JSON.stringify(resumedMessages);
+        expect(resumedSent).toContain('codename-alpha');
+        expect(resumedSent).not.toContain('codename-beta');
+        expect(resumedMessages.some((m) => m.role === 'tool')).toBe(true);
+        expect(JSON.stringify(resumedMessages.at(-1))).not.toContain('write child.txt with codename');
       } finally {
         stub.hold = undefined;
         release();

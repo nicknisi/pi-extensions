@@ -1353,14 +1353,37 @@ export function createSubagentRuntime(options: {
           }
         } else if (forkSnapshot !== undefined || parent?.sessionManager) {
           const branch = forkSnapshot ? forkSnapshot.entries : parent!.sessionManager!.getBranch();
-          sessionManager =
-            branch.length === 0 && opts.parentSession !== undefined
-              ? sdk.SessionManager.create(cwd, subagentsDir('sessions'), { parentSession: opts.parentSession })
-              : sdk.SessionManager.inMemory(
-                  cwd,
-                  opts.parentSession !== undefined ? { parentSession: opts.parentSession } : undefined,
-                  [...branch],
-                );
+          if (opts.parentSession !== undefined) {
+            const sessionsDir = subagentsDir('sessions');
+            const seed = sdk.SessionManager.create(cwd, sessionsDir, {
+              parentSession: path.resolve(opts.parentSession),
+            });
+            if (branch.length === 0) {
+              sessionManager = seed;
+            } else {
+              const dest = seed.getSessionFile();
+              const header = seed.getHeader();
+              if (!dest || !header) throw new Error('SessionManager.create did not initialize a persisted session');
+              const tmp = `${dest}.${randomUUID()}.tmp`;
+              const lines = `${[header, ...branch].map((e) => JSON.stringify(e)).join('\n')}\n`;
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              try {
+                fs.writeFileSync(tmp, lines, { flag: 'wx' });
+                fs.renameSync(tmp, dest);
+              } catch (err) {
+                try {
+                  fs.rmSync(tmp, { force: true });
+                } catch {
+                  // best-effort
+                }
+                throw err;
+              }
+              createdForkFile = dest;
+              sessionManager = sdk.SessionManager.open(dest, sessionsDir);
+            }
+          } else {
+            sessionManager = sdk.SessionManager.inMemory(cwd, undefined, [...branch]);
+          }
         } else {
           const error = 'fork requested but no parent session is available';
           cleanupFailedSetup(error);
