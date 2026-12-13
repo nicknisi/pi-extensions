@@ -11,19 +11,21 @@ type Turn = (
   reply: (text: string) => void,
   aborted: Promise<void>,
   push: (message: any) => void,
+  messages: any[],
 ) => Promise<void>;
 
 const harness = vi.hoisted(() => ({
   turns: [] as Turn[],
   prompts: [] as string[],
   loaderOptions: [] as any[],
+  initialMessages: [] as any[],
   reloadError: undefined as Error | undefined,
 }));
 
 vi.mock('@earendil-works/pi-coding-agent', () => ({
   createAgentSession: vi.fn(async () => {
     const listeners: Array<(event: any) => void> = [];
-    const messages: any[] = [];
+    const messages: any[] = [...harness.initialMessages];
     let abort!: () => void;
     const aborted = new Promise<void>((resolve) => (abort = resolve));
     const emit = (event: any) => {
@@ -54,7 +56,7 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
             messages.push(message);
             emit({ type: 'message_end', message });
           };
-          if (turn) await turn(emit, reply, aborted, push);
+          if (turn) await turn(emit, reply, aborted, push, messages);
         },
         abort: vi.fn(async () => abort()),
         dispose: vi.fn(),
@@ -95,6 +97,7 @@ describe('subagent runtime robustness', () => {
     harness.turns = [];
     harness.prompts = [];
     harness.loaderOptions = [];
+    harness.initialMessages = [];
   });
 
   afterEach(() => {
@@ -168,6 +171,38 @@ describe('subagent runtime robustness', () => {
     });
     expect(result).toMatchObject({ ok: false, kind: 'schema_invalid' });
     expect(harness.prompts).toHaveLength(5);
+  });
+
+  it('keeps a forked child reply and schema validation working after auto-compaction shrinks session.messages', async () => {
+    // Seed 6 parent messages, then simulate auto-compaction collapsing session.messages to 2 entries mid-run.
+    harness.initialMessages = Array.from({ length: 6 }, (_, i) => ({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: [{ type: 'text', text: `parent ${i}` }],
+      usage: { input: 1000, output: 1000, totalTokens: 2000, cost: { total: 0.1 } },
+      stopReason: 'stop',
+    }));
+    harness.turns.push(async (_emit, reply, _aborted, _push, messages) => {
+      messages.splice(0, messages.length, { role: 'compactionSummary', summary: 'compacted' });
+      reply('not json yet');
+    });
+    harness.turns.push(async (_emit, reply) => reply('{"ok": true}'));
+
+    const runtime = createSubagentRuntime({
+      namespace: 'fork-compaction-test',
+      parent: () => ({
+        modelRegistry: { runtime: { streamSimple: () => {}, getModel: () => {} } } as never,
+        model: undefined,
+        sessionManager: { getBranch: () => [], getLeafId: () => null },
+      }),
+    });
+    const result = await runtime.spawn({
+      prompt: 'return ok',
+      fork: true,
+      timeoutMs: 0,
+      outputSchema: Type.Object({ ok: Type.Boolean() }),
+    });
+    expect(result).toMatchObject({ ok: true, data: { ok: true }, usage: { totalTokens: 4 } });
+    expect(harness.prompts).toHaveLength(2);
   });
 
   it("doesn't prompt a child that was aborted before it started", async () => {

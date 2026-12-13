@@ -1377,10 +1377,6 @@ export function createSubagentRuntime(options: {
       return fail(runId, 'crashed', error, startedAt);
     }
 
-    // For forked runs, messages already loaded belong to the parent conversation
-    // (or earlier attempt on resume) and must not count toward this child's answer or usage.
-    const ownMessageStart = opts.fork ? (session.messages as readonly any[]).length : 0;
-
     let abortReason: string | undefined;
     const abortOnce = (reason: string) => {
       if (abortReason !== undefined) return;
@@ -1430,6 +1426,9 @@ export function createSubagentRuntime(options: {
     let responseStarted = false;
     const executedTools = new Set<string>();
     const transcript: TranscriptEntry[] = [];
+    // Collected from message_end (not sliced from session.messages) so auto-compaction
+    // shrinking session.messages mid-run never drops a forked child's own replies.
+    const ownMessages: any[] = [];
     const liveUsage: SpawnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
     // From message_end, not session.messages, so a resumed run doesn't count its first attempt again.
     const modelUsage = new Map<string, UsageRecord>();
@@ -1476,6 +1475,7 @@ export function createSubagentRuntime(options: {
           break;
         }
         case 'message_end': {
+          ownMessages.push(event.message);
           addMessageUsage(liveUsage, event.message);
           addModelUsage(modelUsage, 'subagent', usageNote, event.message);
           if (event.message.role === 'assistant') {
@@ -1499,19 +1499,23 @@ export function createSubagentRuntime(options: {
     });
 
     let promptError: unknown;
+    let prompted = false;
     try {
       // session.abort() is a no-op on an idle session, so a child aborted
       // before it started (stopped while queued) must not prompt at all.
-      if (abortReason === undefined) await session.prompt(resumeFile ? RESUME_PROMPT : opts.prompt);
+      if (abortReason === undefined) {
+        prompted = true;
+        await session.prompt(resumeFile ? RESUME_PROMPT : opts.prompt);
+      }
       // A non-empty answer that fails the schema gets corrected in-session
       // (the context is already cached) instead of failing the run outright.
       for (let attempt = 1; opts.outputSchema && attempt < SCHEMA_ATTEMPTS && abortReason === undefined; attempt++) {
-        const own = (session.messages as readonly any[]).slice(ownMessageStart);
-        const last = own.at(-1);
+        const candidateMessages = opts.fork ? ownMessages : (session.messages as readonly any[]);
+        const last = candidateMessages.at(-1);
         // A provider error or abort isn't a schema problem; don't re-prompt into it.
         if (childSessionError(session)) break;
         if (last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted')) break;
-        const text = lastAssistantText(own);
+        const text = lastAssistantText(candidateMessages);
         const problem = text ? schemaProblem(opts.outputSchema, text) : undefined;
         if (!problem) break;
         await session.prompt(
@@ -1528,16 +1532,15 @@ export function createSubagentRuntime(options: {
     }
 
     const messages = session.messages as readonly any[];
-    const ownMessages = ownMessageStart > 0 ? messages.slice(ownMessageStart) : messages;
-    const text = lastAssistantText(ownMessages);
-    const usage = ownMessageStart > 0 ? { ...liveUsage } : sumUsage(messages);
+    const text = lastAssistantText(opts.fork ? ownMessages : messages);
+    const usage = opts.fork ? { ...liveUsage } : sumUsage(messages);
     const stateError = childSessionError(session);
     unsubscribe();
     session.dispose();
-    // If a forked child never appended a single turn (e.g. aborted before prompt()),
-    // drop the untouched fork file so neither cancels nor pre-prompt interrupts leave
-    // an unused copy of the parent (an interrupted run restarts from opts.prompt instead).
-    if (createdForkFile && messages.length === ownMessageStart) {
+    // If a forked child never prompted (e.g. aborted before prompt()), drop the
+    // untouched fork file so neither cancels nor pre-prompt interrupts leave an
+    // unused copy of the parent (an interrupted run restarts from opts.prompt instead).
+    if (createdForkFile && !prompted) {
       try {
         fs.rmSync(createdForkFile, { force: true });
       } catch {
