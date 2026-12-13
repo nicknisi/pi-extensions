@@ -76,7 +76,13 @@ function loadExtension(options?: SubagentsOptions) {
   };
 }
 
-function fakeCtx(opts: { hasUI: boolean; cwd: string; sessionFile?: string; modelRegistry?: ModelRegistry }) {
+function fakeCtx(opts: {
+  hasUI: boolean;
+  cwd: string;
+  sessionFile?: string;
+  modelRegistry?: ModelRegistry;
+  noSessionManager?: boolean;
+}) {
   const widgets = new Map<string, unknown>();
   const widgetCalls: Array<{ key: string; value: unknown }> = [];
   const notes: string[] = [];
@@ -87,7 +93,9 @@ function fakeCtx(opts: { hasUI: boolean; cwd: string; sessionFile?: string; mode
     hasUI: opts.hasUI,
     cwd: opts.cwd,
     ...(opts.modelRegistry ? { modelRegistry: opts.modelRegistry } : {}),
-    sessionManager: { getSessionFile: () => opts.sessionFile, getBranch: () => [] },
+    ...(opts.noSessionManager
+      ? {}
+      : { sessionManager: { getSessionFile: () => opts.sessionFile, getBranch: () => [], getLeafId: () => null } }),
     ui: {
       theme: undefined,
       notify: (text: string) => notes.push(text),
@@ -289,5 +297,21 @@ export default function () {
     } finally {
       await ext.emit('session_shutdown', { type: 'session_shutdown' }, ctx);
     }
+  });
+
+  it('forwards fork: true on dispatch tasks and fails closed without a parent session', async () => {
+    const modelRegistry = new ModelRegistry(await ModelRuntime.create());
+    const ext = loadExtension();
+    const ctx = fakeCtx({ hasUI: false, cwd: tmp(), modelRegistry, noSessionManager: true });
+    await ext.emit('session_start', { type: 'session_start' }, ctx);
+
+    const res = await ext.dispatch.execute(
+      't-fork',
+      { tasks: [{ task: 'hi', fork: true }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(res.content[0]!.text).toContain('no parent session');
   });
 });

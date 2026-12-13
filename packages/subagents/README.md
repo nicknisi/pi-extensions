@@ -64,6 +64,10 @@ A run that was resumed after the session reopened (see **Durable runs**) posts t
 
 `thinking` sets one child's thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) without changing the parent's. It works with or without `model`, so `{ "task": "…", "thinking": "low" }` runs a quick scout on the parent's model. A `model` written as `provider/id:level` sets it too, and `thinking` wins when both are given. Omit it for the model's default. Pi lowers the level if the model doesn't support it, and a resumed run keeps it.
 
+### Conversation forking
+
+Pass `fork: true` on a `dispatch` task when the child genuinely needs the current conversation history instead of starting fresh. The child forks the parent's active `/tree` branch (persisted via `SessionManager.forkFrom` when the session is saved, or in-memory in `--no-session` hosts), keeps its own hermetic tool allowlist and `worktree` isolation, and reports only its own answer and token/cost usage. Leave it off for self-contained tasks to avoid paying for parent context tokens.
+
 ### Worktree isolation
 
 Builder tasks should prefer `worktree: true` over `allowTreeMutation: true`:

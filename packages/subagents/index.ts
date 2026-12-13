@@ -141,6 +141,7 @@ interface TaskSpec {
   background?: boolean | undefined;
   allowTreeMutation?: boolean | undefined;
   worktree?: boolean | undefined;
+  fork?: boolean | undefined;
   /** Resolved by profile merging — not part of the tool schema. */
   skillPaths?: string[] | undefined;
   replaceSystemPrompt?: boolean | undefined;
@@ -178,6 +179,7 @@ function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | und
   if (spec.replaceSystemPrompt) opts.replaceSystemPrompt = true;
   if (spec.skillPaths && spec.skillPaths.length > 0) opts.skillPaths = spec.skillPaths;
   if (spec.worktree) opts.worktree = true;
+  if (spec.fork) opts.fork = true;
   if (parentSession) opts.parentSession = parentSession;
   return opts;
 }
@@ -1605,6 +1607,12 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
               Type.Boolean({
                 description:
                   'Run in an isolated git worktree; writes never touch your tree. The full change set (incl. new files) lands as a .patch next to the run artifact — integrate centrally. Mutating tools stay parallel and need no allowTreeMutation.',
+              }),
+            ),
+            fork: Type.Optional(
+              Type.Boolean({
+                description:
+                  'Start from a copy of this conversation instead of a fresh context. Omit unless the task genuinely needs prior chat history (costs more tokens).',
               }),
             ),
           }),

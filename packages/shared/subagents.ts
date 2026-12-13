@@ -39,6 +39,7 @@ import type {
   ExtensionFactory,
   ModelRegistry,
   ModelRuntime,
+  SessionEntry,
   SessionManager,
   UsageRecord,
 } from '@earendil-works/pi-coding-agent';
@@ -205,6 +206,15 @@ export interface SpawnOptions {
    * owning session are unaffected).
    */
   parentSession?: string;
+  /**
+   * Start the child from a fork of the parent session's active conversation
+   * branch instead of a fresh transcript. Uses `SessionManager.forkFrom` (at
+   * the parent's current `/tree` leaf) when `parentSession` is persisted on
+   * disk, or `SessionManager.inMemory` with the parent's branch entries in
+   * memory-only sessions. Fails closed (`kind: 'crashed'`) if no parent
+   * session is available.
+   */
+  fork?: boolean;
 }
 
 /**
@@ -703,8 +713,11 @@ export function sweepRunArtifactsOnce(rootDir: string): void {
 
 // ── Parent model runtime ───────────────────────────────────────────────────
 
-/** The parent session's model state (and optional host cwd). An ExtensionContext satisfies it. */
-export type SubagentParent = Pick<ExtensionContext, 'modelRegistry' | 'model'> & { cwd?: string };
+/** The parent session's model state (and optional host cwd / session manager). An ExtensionContext satisfies it. */
+export type SubagentParent = Pick<ExtensionContext, 'modelRegistry' | 'model'> & {
+  cwd?: string;
+  sessionManager?: Pick<ExtensionContext['sessionManager'], 'getBranch' | 'getLeafId'>;
+};
 
 let warnedReplay = false;
 
@@ -926,6 +939,7 @@ export function createSubagentRuntime(options: {
           modelRegistry: parent.modelRegistry,
           model: parent.model,
           ...(parent.cwd ? { cwd: parent.cwd } : {}),
+          ...(parent.sessionManager ? { sessionManager: parent.sessionManager } : {}),
         },
       };
     } catch (err) {
@@ -1085,12 +1099,26 @@ export function createSubagentRuntime(options: {
       );
     }
 
+    // Snapshot the parent's active /tree leaf and branch entries before queueing, so a
+    // child waiting for a slot forks from spawn time even if the parent file disappears.
+    let forkSnapshot: { leafId: string | null; entries: SessionEntry[] } | undefined;
+    if (opts.fork && !resumed && options.parent) {
+      try {
+        const sm = options.parent()?.sessionManager;
+        if (sm) {
+          forkSnapshot = { leafId: sm.getLeafId(), entries: sm.getBranch() };
+        }
+      } catch {
+        // Stale parent context is reported uniformly by parentState() in runChild().
+      }
+    }
+
     await acquire();
     await globalSlots.acquire(globalLimit);
     record.status = 'running';
     persist(record);
     try {
-      return await runChild(runId, opts, startedAt, record, resumed !== undefined, hostExtensionPaths);
+      return await runChild(runId, opts, startedAt, record, resumed !== undefined, hostExtensionPaths, forkSnapshot);
     } finally {
       release();
       globalSlots.release();
@@ -1104,6 +1132,7 @@ export function createSubagentRuntime(options: {
     record: RunRecord,
     resumed: boolean,
     hostExtensionPaths: readonly string[],
+    forkSnapshot?: { leafId: string | null; entries: SessionEntry[] },
   ): Promise<SpawnResult> {
     // Before any worktree exists, so a failed import leaves nothing to clean up.
     let sdk: PiSdk;
@@ -1153,10 +1182,20 @@ export function createSubagentRuntime(options: {
       cwd = added.path;
     }
 
-    // Any setup failure from here on must not leak the worktree or leave the
-    // record 'running' under this pid (the sweep only reaps dead hosts). A
-    // resumed run's worktree holds earlier work, so it is never removed here.
+    // Any setup failure from here on must not leak the worktree, a newly forked
+    // session file, or leave the record 'running' under this pid (the sweep only
+    // reaps dead hosts). A resumed run's worktree holds earlier work, so it is
+    // never removed here.
+    let createdForkFile: string | undefined;
     const cleanupFailedSetup = (error: string, { preserveInterrupted = false } = {}): void => {
+      if (createdForkFile) {
+        try {
+          fs.rmSync(createdForkFile, { force: true });
+        } catch {
+          // best-effort
+        }
+        createdForkFile = undefined;
+      }
       if (record.worktree && createdWorktree) {
         removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
         record.worktree = undefined;
@@ -1219,11 +1258,6 @@ export function createSubagentRuntime(options: {
     let session: Awaited<ReturnType<PiSdk['createAgentSession']>>['session'];
     let inExtensionSetup = false;
     try {
-      sessionManager = resumeFile
-        ? sdk.SessionManager.open(resumeFile)
-        : opts.parentSession !== undefined
-          ? sdk.SessionManager.create(cwd, subagentsDir('sessions'), { parentSession: opts.parentSession })
-          : sdk.SessionManager.inMemory(cwd);
       const runtime = parent ? await parentModelRuntime(parent.modelRegistry) : await modelRuntime();
 
       let model: ReturnType<PiSdk['resolveCliModel']>['model'];
@@ -1285,6 +1319,83 @@ export function createSubagentRuntime(options: {
         return fail(runId, 'crashed', loadError, startedAt);
       }
       inExtensionSetup = false;
+
+      // Create the child sessionManager last so model/extension failures never write a forked file.
+      if (resumeFile) {
+        sessionManager = sdk.SessionManager.open(resumeFile);
+      } else if (opts.fork) {
+        if (opts.parentSession !== undefined && fs.existsSync(opts.parentSession)) {
+          const sessionsDir = subagentsDir('sessions');
+          const forkId = randomUUID();
+          try {
+            sessionManager = sdk.SessionManager.forkFrom(opts.parentSession, cwd, sessionsDir, { id: forkId });
+            createdForkFile = sessionManager.getSessionFile();
+          } catch (err) {
+            // forkFrom creates its destination before copying entries and leaves partial
+            // files on disk if a write fails; remove any matching _<forkId>.jsonl file.
+            try {
+              const dir = sessionsDir ?? sdk.SessionManager.create(cwd).getSessionDir();
+              for (const entry of fs.readdirSync(dir)) {
+                if (entry.endsWith(`_${forkId}.jsonl`)) {
+                  fs.rmSync(path.join(dir, entry), { force: true });
+                }
+              }
+            } catch {
+              // best-effort
+            }
+            throw err;
+          }
+          const leafId = forkSnapshot !== undefined ? forkSnapshot.leafId : parent?.sessionManager?.getLeafId();
+          if (leafId === null) {
+            sessionManager.resetLeaf();
+          } else if (leafId && sessionManager.getLeafId() !== leafId && sessionManager.getEntry(leafId)) {
+            sessionManager.branch(leafId);
+          }
+        } else if (forkSnapshot !== undefined || parent?.sessionManager) {
+          const branch = forkSnapshot ? forkSnapshot.entries : parent!.sessionManager!.getBranch();
+          if (opts.parentSession !== undefined) {
+            const sessionsDir = subagentsDir('sessions');
+            const seed = sdk.SessionManager.create(cwd, sessionsDir, {
+              parentSession: path.resolve(opts.parentSession),
+            });
+            if (branch.length === 0) {
+              sessionManager = seed;
+            } else {
+              const dest = seed.getSessionFile();
+              const header = seed.getHeader();
+              if (!dest || !header) throw new Error('SessionManager.create did not initialize a persisted session');
+              const tmp = `${dest}.${randomUUID()}.tmp`;
+              const lines = `${[header, ...branch].map((e) => JSON.stringify(e)).join('\n')}\n`;
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              try {
+                fs.writeFileSync(tmp, lines, { flag: 'wx' });
+                fs.renameSync(tmp, dest);
+              } catch (err) {
+                try {
+                  fs.rmSync(tmp, { force: true });
+                } catch {
+                  // best-effort
+                }
+                throw err;
+              }
+              createdForkFile = dest;
+              sessionManager = sdk.SessionManager.open(dest, sessionsDir);
+            }
+          } else {
+            sessionManager = sdk.SessionManager.inMemory(cwd, undefined, [...branch]);
+          }
+        } else {
+          const error = 'fork requested but no parent session is available';
+          cleanupFailedSetup(error);
+          return fail(runId, 'crashed', error, startedAt);
+        }
+      } else if (opts.parentSession !== undefined) {
+        sessionManager = sdk.SessionManager.create(cwd, subagentsDir('sessions'), {
+          parentSession: opts.parentSession,
+        });
+      } else {
+        sessionManager = sdk.SessionManager.inMemory(cwd);
+      }
 
       ({ session } = await sdk.createAgentSession({
         cwd,
@@ -1354,6 +1465,9 @@ export function createSubagentRuntime(options: {
     let responseStarted = false;
     const executedTools = new Set<string>();
     const transcript: TranscriptEntry[] = [];
+    // Collected from message_end (not sliced from session.messages) so auto-compaction
+    // shrinking session.messages mid-run never drops a forked child's own replies.
+    const ownMessages: any[] = [];
     const liveUsage: SpawnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
     // From message_end, not session.messages, so a resumed run doesn't count its first attempt again.
     const modelUsage = new Map<string, UsageRecord>();
@@ -1400,6 +1514,7 @@ export function createSubagentRuntime(options: {
           break;
         }
         case 'message_end': {
+          ownMessages.push(event.message);
           addMessageUsage(liveUsage, event.message);
           addModelUsage(modelUsage, 'subagent', usageNote, event.message);
           if (event.message.role === 'assistant') {
@@ -1423,18 +1538,23 @@ export function createSubagentRuntime(options: {
     });
 
     let promptError: unknown;
+    let prompted = false;
     try {
       // session.abort() is a no-op on an idle session, so a child aborted
       // before it started (stopped while queued) must not prompt at all.
-      if (abortReason === undefined) await session.prompt(resumeFile ? RESUME_PROMPT : opts.prompt);
+      if (abortReason === undefined) {
+        prompted = true;
+        await session.prompt(resumeFile ? RESUME_PROMPT : opts.prompt);
+      }
       // A non-empty answer that fails the schema gets corrected in-session
       // (the context is already cached) instead of failing the run outright.
       for (let attempt = 1; opts.outputSchema && attempt < SCHEMA_ATTEMPTS && abortReason === undefined; attempt++) {
-        const last = (session.messages as readonly any[]).at(-1);
+        const candidateMessages = opts.fork ? ownMessages : (session.messages as readonly any[]);
+        const last = candidateMessages.at(-1);
         // A provider error or abort isn't a schema problem; don't re-prompt into it.
         if (childSessionError(session)) break;
         if (last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted')) break;
-        const text = lastAssistantText(session.messages as readonly any[]);
+        const text = lastAssistantText(candidateMessages);
         const problem = text ? schemaProblem(opts.outputSchema, text) : undefined;
         if (!problem) break;
         await session.prompt(
@@ -1451,11 +1571,21 @@ export function createSubagentRuntime(options: {
     }
 
     const messages = session.messages as readonly any[];
-    const text = lastAssistantText(messages);
-    const usage = sumUsage(messages);
+    const text = lastAssistantText(opts.fork ? ownMessages : messages);
+    const usage = opts.fork ? { ...liveUsage } : sumUsage(messages);
     const stateError = childSessionError(session);
     unsubscribe();
     session.dispose();
+    // If a forked child never prompted (e.g. aborted before prompt()), drop the
+    // untouched fork file so neither cancels nor pre-prompt interrupts leave an
+    // unused copy of the parent (an interrupted run restarts from opts.prompt instead).
+    if (createdForkFile && !prompted) {
+      try {
+        fs.rmSync(createdForkFile, { force: true });
+      } catch {
+        // best-effort
+      }
+    }
     // Worktree handoff/cleanup policy:
     // - Every run with a worktree captures its full patch (incl. untracked
     //   files) beside the artifact — including timeouts, stalls and
