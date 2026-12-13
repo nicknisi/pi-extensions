@@ -17,7 +17,7 @@ import type { AddressInfo } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { Api, Model, Provider } from '@earendil-works/pi-ai';
-import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { ModelRegistry, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { subagentsDir } from './subagents-dir.js';
 import { createSubagentRuntime, HOST_EXIT, parentModelRuntime, readRunArtifacts } from './subagents.js';
@@ -31,12 +31,14 @@ interface Captured {
   headers: http.IncomingHttpHeaders;
   model: string;
   tools: string[];
+  messages: Array<{ role?: string; content?: unknown }>;
 }
 
 /**
  * Minimal OpenAI chat-completions SSE stub that records each request. When
  * the request offers a `write` tool and no tool result is in the history yet,
- * it answers with one `write` call (child.txt); otherwise with text.
+ * it answers with one `write` call (child.txt); otherwise with text (or an
+ * empty reply when the last user message is `EMPTY_REPLY`).
  */
 function startStub(): Promise<{ server: http.Server; baseUrl: string; requests: Captured[] }> {
   const requests: Captured[] = [];
@@ -44,7 +46,11 @@ function startStub(): Promise<{ server: http.Server; baseUrl: string; requests: 
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
-      let parsed: { model?: string; tools?: { function?: { name?: string } }[]; messages?: { role?: string }[] } = {};
+      let parsed: {
+        model?: string;
+        tools?: { function?: { name?: string } }[];
+        messages?: Array<{ role?: string; content?: unknown }>;
+      } = {};
       try {
         parsed = JSON.parse(body);
       } catch {
@@ -54,13 +60,19 @@ function startStub(): Promise<{ server: http.Server; baseUrl: string; requests: 
       const tools = (parsed.tools ?? [])
         .map((t) => t.function?.name)
         .filter((name): name is string => typeof name === 'string');
-      requests.push({ url: req.url ?? '', headers: req.headers, model, tools });
+      const messages = parsed.messages ?? [];
+      requests.push({ url: req.url ?? '', headers: req.headers, model, tools, messages });
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const chunk = (delta: object, finish: string | null) =>
         `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 0, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
       const offersWrite = parsed.tools?.some((t) => t.function?.name === 'write');
-      const hasToolResult = parsed.messages?.some((m) => m.role === 'tool');
-      if (offersWrite && !hasToolResult) {
+      const hasToolResult = messages.some((m) => m.role === 'tool');
+      const lastContent = JSON.stringify(messages.at(-1)?.content ?? '');
+      const wantEmpty = lastContent.includes('EMPTY_REPLY');
+      if (wantEmpty) {
+        res.write(chunk({ role: 'assistant', content: '' }, null));
+        res.write(chunk({}, 'stop'));
+      } else if (offersWrite && !hasToolResult) {
         const args = JSON.stringify({ path: 'child.txt', content: 'from the child\n' });
         const call = { index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: args } };
         res.write(chunk({ role: 'assistant', tool_calls: [call] }, null));
@@ -952,4 +964,272 @@ export default function () { fs.appendFileSync(${JSON.stringify(logFile)}, 'load
       expect(fs.readFileSync(logFile, 'utf8').trim().split('\n')).toEqual(['loaded', 'loaded']);
     },
   );
+});
+
+describe('conversation forking (fork: true)', () => {
+  let root: string;
+  let repo: string;
+  const worktrees: string[] = [];
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-subagents-fork-'));
+    repo = gitRepo();
+    process.env.PI_SUBAGENTS_DIR = root;
+  });
+
+  afterEach(() => {
+    delete process.env.PI_SUBAGENTS_DIR;
+    for (const wt of worktrees.splice(0)) removeWorktree(repo, wt);
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  function seedAssistant(model: Model<Api>, text: string) {
+    return {
+      role: 'assistant' as const,
+      content: [{ type: 'text' as const, text }],
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: {
+        input: 5000,
+        output: 1000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 6000,
+        cost: { input: 0.05, output: 0.05, cacheRead: 0, cacheWrite: 0, total: 0.1 },
+      },
+      stopReason: 'stop' as const,
+      timestamp: Date.now(),
+    };
+  }
+
+  function seedUser(text: string) {
+    return { role: 'user' as const, content: text, timestamp: Date.now() };
+  }
+
+  it(
+    'forks persisted parent history on the active /tree branch without counting parent usage',
+    { timeout: 30_000 },
+    async () => {
+      const { registry, model } = await parentRegistry();
+      const parentDir = path.join(root, 'parent-sessions');
+      const parentSm = SessionManager.create(repo, parentDir);
+      parentSm.appendMessage(seedUser('shared root question'));
+      const rootReplyId = parentSm.appendMessage(seedAssistant(model, 'shared root answer'));
+      // Active branch A
+      parentSm.appendMessage(seedUser('active branch detail: codename-aurora'));
+      const activeLeafId = parentSm.appendMessage(seedAssistant(model, 'parent active answer'));
+      // Abandoned branch B (appended later in the file, so it sits at EOF)
+      parentSm.branch(rootReplyId);
+      parentSm.appendMessage(seedUser('abandoned branch detail: codename-phantom'));
+      parentSm.appendMessage(seedAssistant(model, 'parent abandoned answer'));
+      // Navigate back to active branch A
+      parentSm.branch(activeLeafId);
+
+      const parentFile = parentSm.getSessionFile()!;
+      const appendedUsage: unknown[] = [];
+      const runtime = createSubagentRuntime({
+        namespace: 'fork-test',
+        artifactsDir: subagentsDir('runs')!,
+        parent: () => ({ modelRegistry: registry, model, cwd: repo, sessionManager: parentSm }),
+        appendUsage: (record) => appendedUsage.push(record),
+      });
+
+      const result = await runtime.spawn({
+        prompt: 'follow up on the codename',
+        cwd: repo,
+        tools: [],
+        parentSession: parentFile,
+        fork: true,
+        timeoutMs: 10_000,
+      });
+      expect(result, result.ok ? '' : result.error).toMatchObject({ ok: true, text: 'stub reply' });
+      // Parent messages carried 6,000 tokens each; child usage must exclude them.
+      expect(result.usage.totalTokens).toBeLessThan(1000);
+      expect(appendedUsage).toHaveLength(1);
+      expect((appendedUsage[0] as { usage: { totalTokens: number } }).usage.totalTokens).toBeLessThan(1000);
+
+      // Model saw active branch A + child prompt, and NOT abandoned branch B.
+      const sentText = JSON.stringify(stub.requests[0]!.messages);
+      expect(sentText).toContain('codename-aurora');
+      expect(sentText).toContain('follow up on the codename');
+      expect(sentText).not.toContain('codename-phantom');
+
+      // Forked child session was persisted under PI_SUBAGENTS_DIR/sessions with parentSession linked.
+      const run = runtime.listRuns()[0]!;
+      expect(run.sessionFile?.startsWith(path.join(root, 'sessions') + path.sep)).toBe(true);
+      const header = JSON.parse(fs.readFileSync(run.sessionFile!, 'utf8').split('\n')[0]!);
+      expect(header.parentSession).toBe(path.resolve(parentFile));
+    },
+  );
+
+  it('does not leak the parent last assistant message when a forked child produces empty output', async () => {
+    const { registry, model } = await parentRegistry();
+    const parentSm = SessionManager.create(repo, path.join(root, 'parent-sessions'));
+    parentSm.appendMessage(seedUser('parent turn'));
+    parentSm.appendMessage(seedAssistant(model, 'parent answer must not leak'));
+
+    const runtime = createSubagentRuntime({
+      namespace: 'fork-empty',
+      parent: () => ({ modelRegistry: registry, model, cwd: repo, sessionManager: parentSm }),
+    });
+    const result = await runtime.spawn({
+      prompt: 'EMPTY_REPLY',
+      cwd: repo,
+      tools: [],
+      parentSession: parentSm.getSessionFile()!,
+      fork: true,
+      timeoutMs: 10_000,
+    });
+    expect(result).toMatchObject({ ok: false, kind: 'empty', text: '' });
+  });
+
+  it('forks in-memory parent sessions (--no-session) without writing session files', async () => {
+    const { registry, model } = await parentRegistry();
+    const parentSm = SessionManager.inMemory(repo);
+    parentSm.appendMessage(seedUser('memory-only context: codename-zephyr'));
+    parentSm.appendMessage(seedAssistant(model, 'acknowledged'));
+
+    const runtime = createSubagentRuntime({
+      namespace: 'fork-mem',
+      parent: () => ({ modelRegistry: registry, model, cwd: repo, sessionManager: parentSm }),
+    });
+    const result = await runtime.spawn({
+      prompt: 'what is the codename?',
+      cwd: repo,
+      tools: [],
+      fork: true,
+      timeoutMs: 10_000,
+    });
+    expect(result, result.ok ? '' : result.error).toMatchObject({ ok: true, text: 'stub reply' });
+    expect(JSON.stringify(stub.requests[0]!.messages)).toContain('codename-zephyr');
+    expect(filesUnder(path.join(root, 'sessions'))).toEqual([]);
+  });
+
+  it('fails closed when fork is requested with no parent session available', async () => {
+    const { registry, model } = await parentRegistry();
+    const runtime = createSubagentRuntime({
+      namespace: 'fork-none',
+      parent: () => ({ modelRegistry: registry, model, cwd: repo }),
+    });
+    const result = await runtime.spawn({ prompt: 'hi', cwd: repo, tools: [], fork: true, timeoutMs: 10_000 });
+    expect(result).toMatchObject({ ok: false, kind: 'crashed' });
+    if (!result.ok) expect(result.error).toContain('no parent session');
+    expect(stub.requests).toHaveLength(0);
+  });
+
+  it('leaves no orphaned forked session file when setup fails or run is pre-aborted', async () => {
+    const { registry, model } = await parentRegistry();
+    const parentSm = SessionManager.create(repo, path.join(root, 'parent-sessions'));
+    parentSm.appendMessage(seedUser('parent history'));
+    parentSm.appendMessage(seedAssistant(model, 'parent reply'));
+    const parentFile = parentSm.getSessionFile()!;
+
+    const runtime = createSubagentRuntime({
+      namespace: 'fork-cleanup',
+      parent: () => ({ modelRegistry: registry, model, cwd: repo, sessionManager: parentSm }),
+    });
+
+    const badModel = await runtime.spawn({
+      prompt: 'hi',
+      cwd: repo,
+      tools: [],
+      model: 'no-such-provider/no-such-model',
+      parentSession: parentFile,
+      fork: true,
+      timeoutMs: 10_000,
+    });
+    expect(badModel).toMatchObject({ ok: false, kind: 'crashed' });
+    expect(filesUnder(path.join(root, 'sessions'))).toEqual([]);
+
+    const controller = new AbortController();
+    controller.abort();
+    const preAborted = await runtime.spawn({
+      prompt: 'hi',
+      cwd: repo,
+      tools: [],
+      parentSession: parentFile,
+      fork: true,
+      signal: controller.signal,
+      timeoutMs: 10_000,
+    });
+    expect(preAborted).toMatchObject({ ok: false, kind: 'aborted' });
+    expect(filesUnder(path.join(root, 'sessions'))).toEqual([]);
+    expect(runtime.listRuns()[0]!.sessionFile).toBeUndefined();
+  });
+
+  it('composes fork with worktree isolation and durable HOST_EXIT resume', { timeout: 30_000 }, async () => {
+    const { registry, model } = await parentRegistry();
+    const parentSm = SessionManager.create(repo, path.join(root, 'parent-sessions'));
+    parentSm.appendMessage(seedUser('build spec: codename-borealis'));
+    parentSm.appendMessage(seedAssistant(model, 'ready to build'));
+    const parentFile = parentSm.getSessionFile()!;
+
+    const runsDir = subagentsDir('runs')!;
+    const newRuntime = () =>
+      createSubagentRuntime({
+        namespace: 'fork-durable',
+        artifactsDir: runsDir,
+        parent: () => ({ modelRegistry: registry, model, cwd: repo, sessionManager: parentSm }),
+      });
+
+    // Normal fork + worktree run writes only inside the isolated worktree and captures a patch.
+    const wtRuntime = newRuntime();
+    const built = await wtRuntime.spawn({
+      prompt: 'write child.txt',
+      cwd: repo,
+      tools: ['write'],
+      worktree: true,
+      parentSession: parentFile,
+      fork: true,
+      timeoutMs: 10_000,
+    });
+    expect(built, built.ok ? '' : built.error).toMatchObject({ ok: true, text: 'stub reply' });
+    const builtRun = wtRuntime.listRuns()[0]!;
+    if (builtRun.worktree?.path) worktrees.push(builtRun.worktree.path);
+    expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
+    expect(fs.existsSync(path.join(builtRun.worktree!.path, 'child.txt'))).toBe(true);
+    expect(builtRun.worktree?.patchPath && fs.existsSync(builtRun.worktree.patchPath)).toBe(true);
+
+    // Durable HOST_EXIT interrupt + resume keeps the forked session and worktree without re-forking.
+    const reqIndex = stub.requests.length;
+    const controller = new AbortController();
+    const first = await newRuntime().spawn({
+      prompt: 'write child.txt',
+      cwd: repo,
+      tools: ['write'],
+      worktree: true,
+      parentSession: parentFile,
+      fork: true,
+      timeoutMs: 10_000,
+      signal: controller.signal,
+      onUsage: () => controller.abort(HOST_EXIT),
+    });
+    expect(first).toMatchObject({ ok: false, kind: 'aborted' });
+    expect(JSON.stringify(stub.requests[reqIndex]!.messages)).toContain('codename-borealis');
+
+    const artifact = readRunArtifacts(runsDir).find((r) => r.runId === first.runId)!;
+    expect(artifact).toMatchObject({ status: 'aborted', interrupted: true });
+    expect(artifact.resume?.fork).toBe(true);
+    const worktree = artifact.worktree!.path;
+    worktrees.push(worktree);
+    const sessionFile = artifact.sessionFile!;
+
+    const resumed = await newRuntime().resumeDetached(artifact).done;
+    expect(resumed, resumed.ok ? '' : resumed.error).toMatchObject({
+      ok: true,
+      runId: first.runId,
+      text: 'stub reply',
+    });
+    expect(resumed.usage.totalTokens).toBeLessThan(1000);
+    // Resumed request still carries the forked parent history and the same single session file.
+    expect(JSON.stringify(stub.requests.at(-1)!.messages)).toContain('codename-borealis');
+    const entries = fs
+      .readFileSync(sessionFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(entries.filter((e) => e.type === 'session')).toHaveLength(1);
+  });
 });
