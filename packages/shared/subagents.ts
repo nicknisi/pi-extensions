@@ -1099,16 +1099,14 @@ export function createSubagentRuntime(options: {
       );
     }
 
-    // Snapshot the parent's active /tree leaf (and in-memory branch when there is no
-    // persisted file) before queueing, so a child waiting for a slot forks from spawn time.
-    let forkSnapshot: { leafId: string | null; entries?: SessionEntry[] | undefined } | undefined;
+    // Snapshot the parent's active /tree leaf and branch entries before queueing, so a
+    // child waiting for a slot forks from spawn time even if the parent file disappears.
+    let forkSnapshot: { leafId: string | null; entries: SessionEntry[] } | undefined;
     if (opts.fork && !resumed && options.parent) {
       try {
         const sm = options.parent()?.sessionManager;
         if (sm) {
-          const leafId = sm.getLeafId();
-          const hasParentFile = opts.parentSession !== undefined && fs.existsSync(opts.parentSession);
-          forkSnapshot = { leafId, ...(hasParentFile ? {} : { entries: sm.getBranch() }) };
+          forkSnapshot = { leafId: sm.getLeafId(), entries: sm.getBranch() };
         }
       } catch {
         // Stale parent context is reported uniformly by parentState() in runChild().
@@ -1134,7 +1132,7 @@ export function createSubagentRuntime(options: {
     record: RunRecord,
     resumed: boolean,
     hostExtensionPaths: readonly string[],
-    forkSnapshot?: { leafId: string | null; entries?: SessionEntry[] | undefined },
+    forkSnapshot?: { leafId: string | null; entries: SessionEntry[] },
   ): Promise<SpawnResult> {
     // Before any worktree exists, so a failed import leaves nothing to clean up.
     let sdk: PiSdk;
@@ -1327,16 +1325,34 @@ export function createSubagentRuntime(options: {
         sessionManager = sdk.SessionManager.open(resumeFile);
       } else if (opts.fork) {
         if (opts.parentSession !== undefined && fs.existsSync(opts.parentSession)) {
-          sessionManager = sdk.SessionManager.forkFrom(opts.parentSession, cwd, subagentsDir('sessions'));
-          createdForkFile = sessionManager.getSessionFile();
+          const sessionsDir = subagentsDir('sessions');
+          const forkId = randomUUID();
+          try {
+            sessionManager = sdk.SessionManager.forkFrom(opts.parentSession, cwd, sessionsDir, { id: forkId });
+            createdForkFile = sessionManager.getSessionFile();
+          } catch (err) {
+            // forkFrom creates its destination before copying entries and leaves partial
+            // files on disk if a write fails; remove any matching _<forkId>.jsonl file.
+            try {
+              const dir = sessionsDir ?? sdk.SessionManager.create(cwd).getSessionDir();
+              for (const entry of fs.readdirSync(dir)) {
+                if (entry.endsWith(`_${forkId}.jsonl`)) {
+                  fs.rmSync(path.join(dir, entry), { force: true });
+                }
+              }
+            } catch {
+              // best-effort
+            }
+            throw err;
+          }
           const leafId = forkSnapshot !== undefined ? forkSnapshot.leafId : parent?.sessionManager?.getLeafId();
           if (leafId === null) {
             sessionManager.resetLeaf();
           } else if (leafId && sessionManager.getLeafId() !== leafId && sessionManager.getEntry(leafId)) {
             sessionManager.branch(leafId);
           }
-        } else if (forkSnapshot?.entries !== undefined || parent?.sessionManager) {
-          const branch = forkSnapshot?.entries ?? parent!.sessionManager!.getBranch();
+        } else if (forkSnapshot !== undefined || parent?.sessionManager) {
+          const branch = forkSnapshot ? forkSnapshot.entries : parent!.sessionManager!.getBranch();
           sessionManager =
             branch.length === 0 && opts.parentSession !== undefined
               ? sdk.SessionManager.create(cwd, subagentsDir('sessions'), { parentSession: opts.parentSession })

@@ -40,54 +40,74 @@ interface Captured {
  * it answers with one `write` call (child.txt); otherwise with text (or an
  * empty reply when the last user message is `EMPTY_REPLY`).
  */
-function startStub(): Promise<{ server: http.Server; baseUrl: string; requests: Captured[] }> {
+function startStub(): Promise<{
+  server: http.Server;
+  baseUrl: string;
+  requests: Captured[];
+  hold?: (() => Promise<void>) | undefined;
+}> {
   const requests: Captured[] = [];
+  const handle: {
+    server: http.Server;
+    baseUrl: string;
+    requests: Captured[];
+    hold?: (() => Promise<void>) | undefined;
+  } = {
+    server: undefined as unknown as http.Server,
+    baseUrl: '',
+    requests,
+  };
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
-      let parsed: {
-        model?: string;
-        tools?: { function?: { name?: string } }[];
-        messages?: Array<{ role?: string; content?: unknown }>;
-      } = {};
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        // non-JSON body; record what we can
-      }
-      const model = parsed.model ?? '';
-      const tools = (parsed.tools ?? [])
-        .map((t) => t.function?.name)
-        .filter((name): name is string => typeof name === 'string');
-      const messages = parsed.messages ?? [];
-      requests.push({ url: req.url ?? '', headers: req.headers, model, tools, messages });
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      const chunk = (delta: object, finish: string | null) =>
-        `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 0, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
-      const offersWrite = parsed.tools?.some((t) => t.function?.name === 'write');
-      const hasToolResult = messages.some((m) => m.role === 'tool');
-      const lastContent = JSON.stringify(messages.at(-1)?.content ?? '');
-      const wantEmpty = lastContent.includes('EMPTY_REPLY');
-      if (wantEmpty) {
-        res.write(chunk({ role: 'assistant', content: '' }, null));
-        res.write(chunk({}, 'stop'));
-      } else if (offersWrite && !hasToolResult) {
-        const args = JSON.stringify({ path: 'child.txt', content: 'from the child\n' });
-        const call = { index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: args } };
-        res.write(chunk({ role: 'assistant', tool_calls: [call] }, null));
-        res.write(chunk({}, 'tool_calls'));
-      } else {
-        res.write(chunk({ role: 'assistant', content: 'stub reply' }, null));
-        res.write(chunk({}, 'stop'));
-      }
-      res.end('data: [DONE]\n\n');
+      void (async () => {
+        let parsed: {
+          model?: string;
+          tools?: { function?: { name?: string } }[];
+          messages?: Array<{ role?: string; content?: unknown }>;
+        } = {};
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          // non-JSON body; record what we can
+        }
+        const model = parsed.model ?? '';
+        const tools = (parsed.tools ?? [])
+          .map((t) => t.function?.name)
+          .filter((name): name is string => typeof name === 'string');
+        const messages = parsed.messages ?? [];
+        requests.push({ url: req.url ?? '', headers: req.headers, model, tools, messages });
+        if (handle.hold) await handle.hold();
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const chunk = (delta: object, finish: string | null) =>
+          `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 0, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+        const offersWrite = parsed.tools?.some((t) => t.function?.name === 'write');
+        const hasToolResult = messages.some((m) => m.role === 'tool');
+        const lastContent = JSON.stringify(messages.at(-1)?.content ?? '');
+        const wantEmpty = lastContent.includes('EMPTY_REPLY');
+        if (wantEmpty) {
+          res.write(chunk({ role: 'assistant', content: '' }, null));
+          res.write(chunk({}, 'stop'));
+        } else if (offersWrite && !hasToolResult) {
+          const args = JSON.stringify({ path: 'child.txt', content: 'from the child\n' });
+          const call = { index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: args } };
+          res.write(chunk({ role: 'assistant', tool_calls: [call] }, null));
+          res.write(chunk({}, 'tool_calls'));
+        } else {
+          res.write(chunk({ role: 'assistant', content: 'stub reply' }, null));
+          res.write(chunk({}, 'stop'));
+        }
+        res.end('data: [DONE]\n\n');
+      })();
     });
   });
+  handle.server = server;
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address() as AddressInfo;
-      resolve({ server, baseUrl: `http://127.0.0.1:${port}`, requests });
+      handle.baseUrl = `http://127.0.0.1:${port}`;
+      resolve(handle);
     });
   });
 }
@@ -1157,7 +1177,91 @@ describe('conversation forking (fork: true)', () => {
     expect(preAborted).toMatchObject({ ok: false, kind: 'aborted' });
     expect(filesUnder(path.join(root, 'sessions'))).toEqual([]);
     expect(runtime.listRuns()[0]!.sessionFile).toBeUndefined();
+
+    // A partial file written before SessionManager.forkFrom throws is removed.
+    const forkSpy = vi.spyOn(SessionManager, 'forkFrom').mockImplementation((_src, _cwd, sessionDir, options) => {
+      const dir = sessionDir ?? SessionManager.create(repo).getSessionDir();
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `2026-01-01T00-00-00-000Z_${options?.id}.jsonl`), '{"type":"session"}\n');
+      throw new Error('EIO: simulated partial fork write');
+    });
+    try {
+      const partial = await runtime.spawn({
+        prompt: 'hi',
+        cwd: repo,
+        tools: [],
+        parentSession: parentFile,
+        fork: true,
+        timeoutMs: 10_000,
+      });
+      expect(partial).toMatchObject({ ok: false, kind: 'crashed' });
+      if (!partial.ok) expect(partial.error).toContain('EIO: simulated partial fork write');
+      expect(filesUnder(path.join(root, 'sessions'))).toEqual([]);
+    } finally {
+      forkSpy.mockRestore();
+    }
   });
+
+  it(
+    'keeps the spawn-time branch when the parent file disappears and parent navigates while queued',
+    { timeout: 30_000 },
+    async () => {
+      const { registry, model } = await parentRegistry();
+      const parentSm = SessionManager.create(repo, path.join(root, 'parent-sessions'));
+      parentSm.appendMessage(seedUser('shared root'));
+      const rootReplyId = parentSm.appendMessage(seedAssistant(model, 'root reply'));
+      parentSm.appendMessage(seedUser('spawn-time branch: codename-alpha'));
+      const leafA = parentSm.appendMessage(seedAssistant(model, 'answer A'));
+      parentSm.branch(rootReplyId);
+      parentSm.appendMessage(seedUser('later branch: codename-beta'));
+      const leafB = parentSm.appendMessage(seedAssistant(model, 'answer B'));
+      parentSm.branch(leafA);
+      const parentFile = parentSm.getSessionFile()!;
+
+      const runtime = createSubagentRuntime({
+        namespace: 'fork-queued-missing',
+        maxConcurrent: 1,
+        parent: () => ({ modelRegistry: registry, model, cwd: repo, sessionManager: parentSm }),
+      });
+
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      stub.hold = () => gate;
+      try {
+        const blocker = runtime.spawn({ prompt: 'hold slot', cwd: repo, tools: [], timeoutMs: 10_000 });
+        await vi.waitFor(() => expect(stub.requests).toHaveLength(1));
+
+        // Enqueue forked child while parent is on branch A and parentFile exists.
+        const queued = runtime.spawn({
+          prompt: 'read codename',
+          cwd: repo,
+          tools: [],
+          parentSession: parentFile,
+          fork: true,
+          timeoutMs: 10_000,
+        });
+
+        // While queued, remove the parent file and move the parent to branch B.
+        fs.rmSync(parentFile);
+        parentSm.branch(leafB);
+
+        stub.hold = undefined;
+        release();
+
+        const [first, second] = await Promise.all([blocker, queued]);
+        expect(first, first.ok ? '' : first.error).toMatchObject({ ok: true });
+        expect(second, second.ok ? '' : second.error).toMatchObject({ ok: true });
+        const forkedSent = JSON.stringify(stub.requests[1]!.messages);
+        expect(forkedSent).toContain('codename-alpha');
+        expect(forkedSent).not.toContain('codename-beta');
+      } finally {
+        stub.hold = undefined;
+        release();
+      }
+    },
+  );
 
   it('composes fork with worktree isolation and durable HOST_EXIT resume', { timeout: 30_000 }, async () => {
     const { registry, model } = await parentRegistry();
