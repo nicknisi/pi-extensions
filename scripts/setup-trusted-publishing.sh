@@ -3,6 +3,7 @@
 # a GitHub Actions trusted publisher to each via `npm trust`.
 #
 # Prereqs:
+#   Interactive terminal with `script` (macOS or Linux util-linux)
 #   npm >= 11.15.0
 #   npm login --registry=https://registry.npmjs.org   (interactive, account 2FA on)
 #
@@ -14,6 +15,11 @@ REGISTRY="https://registry.npmjs.org"
 REPO="nicknisi/pi-extensions"
 WORKFLOW="release.yml"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ ! -t 0 || ! -t 1 ]] || ! command -v script >/dev/null; then
+  echo 'Run this setup in an interactive terminal with the script utility installed (needed for npm 2FA).' >&2
+  exit 1
+fi
 
 npm whoami --registry="$REGISTRY" >/dev/null 2>&1 || {
   echo "not logged in: run  npm login --registry=$REGISTRY" >&2
@@ -65,29 +71,42 @@ for dir in "$ROOT"/packages/*/; do
   publish_pkg "$dir"
 done
 
+# npm only prompts for 2FA when stdin and stdout are both TTYs. Use a PTY
+# to show prompts live and inspect the result without logging auth URLs to disk.
+trust() {
+  local args=(npm trust "$@" --registry="$REGISTRY")
+  local cmd
+  if [[ $OSTYPE == linux* ]]; then
+    printf -v cmd '%q ' "${args[@]}"
+    SHELL=/bin/bash script -qec "$cmd" /dev/null
+  else
+    script -q /dev/null "${args[@]}"
+  fi | tee /dev/tty
+}
+
 # Phase 2: attach the trusted publisher to each package.
 for dir in "$ROOT"/packages/*/; do
   [ -f "$dir/package.json" ] || continue
   dir="$(basename "$dir")"
   name="$(node -p "require('$ROOT/packages/$dir/package.json').name")"
-  if npm trust list "$name" --registry="$REGISTRY" 2>/dev/null | grep -q "$WORKFLOW"; then
+  if ! result=$(trust list "$name"); then
+    echo "!! failed to list trusted publishers for $name" >&2
+    exit 1
+  fi
+  if [[ $result == *"$WORKFLOW"* ]]; then
     echo "== $name already trusts $REPO/$WORKFLOW, skipping"
     continue
   fi
-  # NOTE: `npm trust list` itself can require 2FA and fail silently above —
-  # so also treat a 409 from the create call as 'already configured' (npm
-  # allows exactly one trusted publisher per package).
   echo "== trusting $name -> $REPO ($WORKFLOW)"
-  if npm trust github "$name" --file "$WORKFLOW" --repo "$REPO" --allow-publish --yes --registry="$REGISTRY" 2>&1 | tee /tmp/npm-trust-$$.log | grep -q "E409\|409 Conflict"; then
-    echo "== $name already has a trusted publisher (409) — verify it's $REPO/$WORKFLOW in the npm UI"
-  elif [ "${PIPESTATUS[0]}" -ne 0 ]; then
-    echo "!! trust failed for $name" >&2
-    cat /tmp/npm-trust-$$.log >&2
-    rm -f /tmp/npm-trust-$$.log
-    exit 1
+  if ! result=$(trust github "$name" --file "$WORKFLOW" --repo "$REPO" --allow-publish --yes); then
+    if [[ $result == *E409* || $result == *'409 Conflict'* ]]; then
+      echo "== $name already has a trusted publisher (409), verify it's $REPO/$WORKFLOW in the npm UI"
+    else
+      echo "!! trust failed for $name" >&2
+      exit 1
+    fi
   fi
-  rm -f /tmp/npm-trust-$$.log
   sleep 2
 done
 
-echo "done — all packages published and trusting $REPO via $WORKFLOW"
+echo "done: checked publishing and trust for all packages"
