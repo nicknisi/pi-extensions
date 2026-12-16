@@ -13,6 +13,7 @@ import { claimRun } from './child-resume.js';
 import {
   ARTIFACT_RETENTION_MS,
   pidAlive,
+  readRunArtifacts,
   createSharedSlots,
   sweepRunArtifacts,
   type RunArtifact,
@@ -122,6 +123,19 @@ describe('sweepRunArtifacts', () => {
     expect(fs.existsSync(old)).toBe(false);
     expect(fs.existsSync(old.replace(/\.json$/, '.patch'))).toBe(false);
     expect(fs.existsSync(fresh)).toBe(true);
+  });
+
+  it('discovers and expires older recovery patches independently of the last check', () => {
+    const root = tmpRoot();
+    const file = writeArtifact(root, 'workers', { runId: 'retry', endedAt: 1 });
+    const patch = file.replace(/\.json$/, '.patch');
+    const backup = patch + '.' + 'a'.repeat(64) + '.input';
+    const unrelated = [patch + '.garbage.input', backup + '.copy', backup.replace('retry.', 'other.')];
+    for (const f of [backup, ...unrelated]) fs.writeFileSync(f, 'recover');
+    expect(readRunArtifacts(root)[0]).toMatchObject({ recoveryPatches: [backup] });
+    expect(sweepRunArtifacts(root).deleted).toBe(1);
+    expect(fs.existsSync(backup)).toBe(false);
+    for (const f of unrelated) expect(fs.existsSync(f)).toBe(true);
   });
 
   it('reaps queued/running records whose hostPid belongs to a dead process', () => {

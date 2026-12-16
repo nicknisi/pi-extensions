@@ -2049,7 +2049,9 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         run.verification
           ? `check: ${run.verification.command} · exit: ${run.verification.exitCode ?? 'none'} · base: ${run.verification.baseCommit} · input: ${run.verification.inputSha256 ?? 'none'} · export: ${run.verification.exportSha256 ?? 'none'}`
           : undefined,
-        run.verification?.recoveryPath ? `original patch: ${run.verification.recoveryPath}` : undefined,
+        ...Array.from(new Set([...(run.recoveryPatches ?? []), run.verification?.recoveryPath]), (file) =>
+          file ? `original patch: ${file}` : undefined,
+        ),
         run.endedAt && run.storage
           ? `storage: report ${run.storage.report}, transcript ${run.storage.transcript}${run.storage.patch ? ', patch ' + run.storage.patch : ''}`
           : undefined,

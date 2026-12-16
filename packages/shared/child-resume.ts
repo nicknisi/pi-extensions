@@ -78,7 +78,7 @@ export type ChildContract = ReturnType<typeof childContract>;
 
 // Pi appends the continuation input before preparing its first request. Stage
 // those writes alongside the original so an incompatible start cannot alter it.
-export function stageTranscript(original: string) {
+export function stageTranscript(original: string, warn: (message: string) => void) {
   const stat = fs.lstatSync(original, { bigint: true });
   if (!stat.isFile() || stat.size === 0n || stat.nlink !== 1n) throw new Error('Invalid saved child transcript');
   const file = `${original}.${randomUUID()}.pending`;
@@ -94,7 +94,11 @@ export function stageTranscript(original: string) {
       manager.setSessionFile(original);
     },
     discard() {
-      fs.rmSync(file, { force: true });
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        warn(`Could not remove pending child transcript: ${file}`);
+      }
     },
   };
 }

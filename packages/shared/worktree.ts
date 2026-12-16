@@ -67,7 +67,7 @@ function run(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string {
 /** Repo toplevel for cwd, or null when cwd isn't inside a git repo. Never throws. */
 export function findRepoRoot(cwd: string): string | null {
   const res = git(['-C', cwd, 'rev-parse', '--show-toplevel']);
-  return res.ok ? res.stdout.trim() || null : null;
+  return res.ok ? res.stdout.replace(/\n$/, '') || null : null;
 }
 
 /** Persist all three fields together; never reconstruct identity from a resumed path. */
@@ -92,22 +92,20 @@ function inspect(checkout: string): Worktree['identity'] {
   const gitFile = path.join(root, '.git');
   const fileId = stamp(gitFile);
   if (!fs.lstatSync(gitFile).isFile()) throw new Error('Not a linked worktree');
-  const [top, dir, common, head] = run(root, [
-    'rev-parse',
-    '--path-format=absolute',
-    '--show-toplevel',
-    '--git-dir',
-    '--git-common-dir',
-    '--abbrev-ref',
-    'HEAD',
-  ]).split('\n');
+  // A newline is valid inside a checkout or admin path.
+  const resolveGit = (...args: string[]) => run(root, ['rev-parse', '--path-format=absolute', ...args]);
+  const top = resolveGit('--show-toplevel');
+  const dir = resolveGit('--git-dir');
+  const common = resolveGit('--git-common-dir');
+  const head = resolveGit('--abbrev-ref', 'HEAD');
   if (
     top !== root ||
     !dir ||
     !common ||
     head !== 'HEAD' ||
     path.dirname(dir) !== path.join(common, 'worktrees') ||
-    fs.realpathSync(fs.readFileSync(path.join(dir, 'gitdir'), 'utf8').trimEnd()) !== gitFile ||
+    fs.realpathSync(path.resolve(dir, fs.readFileSync(path.join(dir, 'gitdir'), 'utf8').replace(/\n$/, ''))) !==
+      gitFile ||
     !run(root, ['worktree', 'list', '--porcelain', '-z']).split('\0').includes(`worktree ${root}`)
   ) {
     throw new Error('Not a registered detached worktree');
@@ -219,6 +217,8 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     let tree = 'HEAD';
     if (fs.existsSync(index)) {
       fs.copyFileSync(index, env.GIT_INDEX_FILE);
+      // Resolve conflict stages from the working files only in our disposable index.
+      if (local('ls-files', '--unmerged', '-z')) local('add', '-u', '--', '.');
       tree = local('write-tree');
       fs.unlinkSync(env.GIT_INDEX_FILE);
     }
@@ -237,6 +237,13 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     const changedFiles = status ? status.split('\n').length : 0;
     local(...diff, '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/', `--output=${output}`, base, '--');
     if ((fs.statSync(output).size === 0) !== (changedFiles === 0)) throw new Error('Incomplete Git patch');
+    if (changedFiles) {
+      // A short --output write can exit 0, even leaving an applicable prefix.
+      const expected = local('write-tree');
+      local('read-tree', base);
+      local('apply', '--cached', '--whitespace=nowarn', '--', output);
+      if (local('write-tree') !== expected) throw new Error('Incomplete Git patch');
+    }
     return { status, changedFiles, patchSha256: digest(output) };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -302,7 +309,11 @@ export interface Verification {
 
 /** Fail closed on ordinary prose accidentally passed as a command. This is not authorization. */
 function commandStart(root: string, command: string): boolean {
-  const match = command.trimStart().match(/^(?:\(\s*)?(?:"([^"]+)"|'([^']+)'|([\w./:+-]+))(?=\s|$|[);&|])/u);
+  let rest = command.trimStart();
+  // Strip leading NAME=value words only for the executable probe. Bash gets the original command.
+  const assignment = /^[a-zA-Z_]\w*=(?:[^\s'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*\s+/u;
+  for (let prefix; (prefix = assignment.exec(rest));) rest = rest.slice(prefix[0].length);
+  const match = rest.match(/^(?:\(\s*)?(?:"([^"]+)"|'([^']+)'|([\w./:+-]+))(?=\s|$|[);&|])/u);
   const first = match?.[1] ?? match?.[2] ?? match?.[3];
   if (!first) return false;
   if ([':', 'cd', 'echo', 'exit', 'false', 'printf', 'set', 'test', 'true'].includes(first)) return true;

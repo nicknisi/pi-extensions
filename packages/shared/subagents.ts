@@ -575,6 +575,21 @@ export function resolveContainedAgentResource(
 /** A RunRecord persisted to disk, optionally carrying the run's output text. */
 export interface RunArtifact extends RunRecord {
   output?: string | undefined;
+  /** Recovery copies on disk can outlive the receipt for the most recent attempt. */
+  recoveryPatches?: string[];
+}
+
+function recoveryFiles(dir: string, files: fs.Dirent[]) {
+  const byRecord = new Map<string, string[]>();
+  for (const file of files) {
+    const match = /^([\w-]+)\.patch\.[a-f0-9]{64}\.input$/.exec(file.name);
+    if (!match || !file.isFile()) continue;
+    const record = match[1] + '.json';
+    const paths = byRecord.get(record) ?? [];
+    paths.push(path.join(dir, file.name));
+    byRecord.set(record, paths);
+  }
+  return byRecord;
 }
 
 /**
@@ -601,6 +616,7 @@ export function readRunArtifacts(rootDir: string): RunArtifact[] {
     } catch {
       continue;
     }
+    const backups = recoveryFiles(dir, files);
     for (const file of files) {
       if (read >= MAX_ARTIFACT_FILES_READ) return out;
       if (!file.isFile() || !file.name.endsWith('.json')) continue;
@@ -613,6 +629,7 @@ export function readRunArtifacts(rootDir: string): RunArtifact[] {
           typeof parsed.status === 'string' &&
           typeof parsed.promptPreview === 'string'
         ) {
+          parsed.recoveryPatches = backups.get(file.name);
           out.push(parsed as RunArtifact);
         }
       } catch {
@@ -672,6 +689,7 @@ export function sweepRunArtifacts(
     } catch {
       continue;
     }
+    const backups = recoveryFiles(dir, files);
     for (const file of files) {
       if (!file.isFile() || !file.name.endsWith('.json')) continue;
       const filePath = path.join(dir, file.name);
@@ -728,11 +746,9 @@ export function sweepRunArtifacts(
         if (record.worktree?.path && (!record.worktree.identity || verifyWorktree(record.worktree))) {
           removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
         }
+        for (const backup of backups.get(file.name) ?? []) fs.rmSync(backup, { force: true });
+        fs.rmSync(filePath.replace(/\.json$/, '.patch'), { force: true });
         fs.rmSync(filePath, { force: true });
-        const patch = filePath.replace(/\.json$/, '.patch');
-        fs.rmSync(patch, { force: true });
-        const input = record.verification?.inputSha256;
-        if (input && /^[a-f0-9]{64}$/.test(input)) fs.rmSync(`${patch}.${input}.input`, { force: true });
         deleted++;
       } catch {
         // Busy or unavailable records must not be swept.
@@ -1067,6 +1083,8 @@ export function createSubagentRuntime(options: {
   }
 
   function recordRun(record: RunRecord): void {
+    const previous = runs.findIndex((run) => run.runId === record.runId);
+    if (previous >= 0) runs.splice(previous, 1);
     runs.unshift(record);
     if (runs.length > MAX_RETAINED_RUNS) runs.length = MAX_RETAINED_RUNS;
     persist(record);
@@ -1490,7 +1508,7 @@ export function createSubagentRuntime(options: {
       // Create the child sessionManager last so model/extension failures never write a forked file.
       if (resumeFile) {
         if (!record.contract) throw new Error('Saved child has no runtime contract; start a fresh task instead.');
-        staged = stageTranscript(resumeFile);
+        staged = stageTranscript(resumeFile, warnStorage);
         sessionManager = sdk.SessionManager.open(staged.file);
       } else if (opts.fork) {
         if (opts.parentSession !== undefined && fs.existsSync(opts.parentSession)) {
@@ -1659,7 +1677,8 @@ export function createSubagentRuntime(options: {
     const usageNote = opts.agent ? `${namespace}: ${opts.agent}` : namespace;
     let rejected: string | undefined;
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-      if (staged || rejected) return;
+      // Pi emits turn_start before prepareRequest admits the staged transcript.
+      if (rejected || (staged && event.type !== 'turn_start')) return;
       // Typed narrowing: a pi event rename fails the build here instead of
       // silently disabling budget enforcement.
       switch (event.type) {

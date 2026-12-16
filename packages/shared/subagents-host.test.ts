@@ -95,7 +95,7 @@ function startStub(): Promise<{
         if (wantEmpty) {
           res.write(chunk({ role: 'assistant', content: '' }, null));
           res.write(chunk({}, 'stop'));
-        } else if (offersWrite && !hasToolResult) {
+        } else if (offersWrite && !hasToolResult && !lastContent.includes('WRITE_ON_RESUME')) {
           const args = JSON.stringify({ path: 'child.txt', content: 'from the child\n' });
           const call = { index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: args } };
           res.write(chunk({ role: 'assistant', tool_calls: [call] }, null));
@@ -504,6 +504,89 @@ describe('durable runs', () => {
       }
     },
   );
+
+  it(
+    'counts the first resumed turn and replaces previous live records after a failed admission',
+    { timeout: 30000 },
+    async () => {
+      const { registry, model } = await parentRegistry();
+      const artifactsDir = path.join(agentDir, 'runs');
+      const runtime = createSubagentRuntime({
+        namespace: 'retry',
+        artifactsDir,
+        parent: () => ({ modelRegistry: registry, model }),
+      });
+      const controller = new AbortController();
+      const first = await runtime.spawn({
+        prompt: 'WRITE_ON_RESUME',
+        cwd: repo,
+        tools: ['write'],
+        maxTurns: 1,
+        parentSession: path.join(repo, 'parent.jsonl'),
+        signal: controller.signal,
+        onUsage: () => controller.abort(HOST_EXIT),
+      });
+      const run = readRunArtifacts(artifactsDir)[0]!;
+      expect(run.interrupted).toBe(true);
+      const file = path.join(artifactsDir, 'retry', first.runId + '.json');
+      const tmp = file + '.' + process.pid + '.tmp';
+      const original = fs.readFileSync(file);
+      fs.mkdirSync(tmp);
+      expect(await runtime.resumeDetached(run).done).toMatchObject({ ok: false, storage: { report: 'unavailable' } });
+      expect(fs.readFileSync(file)).toEqual(original);
+      fs.rmdirSync(tmp);
+      const retry = runtime.resumeDetached(run);
+      const live = runtime.listRuns();
+      const result = await retry.done;
+      expect(result).toMatchObject({ ok: false, kind: 'aborted', error: 'Turn budget exceeded (1)' });
+      expect(stub.requests).toHaveLength(2);
+      expect(live).toHaveLength(1);
+      expect(live[0]?.status).toBe('queued');
+      expect(runtime.listRuns()).toHaveLength(1);
+    },
+  );
+
+  it('settles a rejected resume even if the staged copy cannot be discarded', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const onStorageWarning = vi.fn();
+    const runtime = createSubagentRuntime({
+      namespace: 'cleanup',
+      artifactsDir,
+      onStorageWarning,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const controller = new AbortController();
+    await runtime.spawn({
+      prompt: 'one',
+      cwd: repo,
+      tools: [],
+      parentSession: path.join(repo, 'parent.jsonl'),
+      signal: controller.signal,
+      onUsage: () => controller.abort(HOST_EXIT),
+    });
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    const original = fs.readFileSync(saved.sessionFile!);
+    childExtensions().set('block-cleanup', (pi) => {
+      pi.on('before_agent_start', (event) => {
+        const dir = path.dirname(saved.sessionFile!);
+        const staged = fs.readdirSync(dir).find((f) => f.endsWith('.pending'))!;
+        // Replace only the disposable copy with a directory so rmSync fails on all platforms.
+        fs.unlinkSync(path.join(dir, staged));
+        fs.mkdirSync(path.join(dir, staged));
+        return { systemPrompt: event.systemPrompt + ' changed' };
+      });
+    });
+    try {
+      expect((await runtime.resumeDetached(saved).done).ok).toBe(false);
+      expect(readRunArtifacts(artifactsDir)[0]).toMatchObject({ interrupted: true, status: 'aborted' });
+      expect(onStorageWarning).toHaveBeenCalledWith(expect.stringContaining('pending'));
+      expect(fs.readFileSync(saved.sessionFile!)).toEqual(original);
+      expect(stub.requests).toHaveLength(1);
+    } finally {
+      childExtensions().delete('block-cleanup');
+    }
+  });
 
   it.each(['before_agent_start', 'context'] as const)(
     'does not dispatch after cancellation during %s',

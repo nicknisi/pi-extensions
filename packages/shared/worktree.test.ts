@@ -45,6 +45,69 @@ afterEach(() => {
 });
 
 describe('pinned worktree capture', () => {
+  it.each(['newline', 'relative'])('supports %s worktree paths and administrative links', (mode) => {
+    if (mode === 'newline') vi.stubEnv('PI_SUBAGENTS_DIR', path.join(dir, 'line\nbreak'));
+    else git(repo, 'config', 'worktree.useRelativePaths', 'true');
+    const added = addWorktree(repo, 'another');
+    if ('error' in added) throw new Error(added.error);
+    expect(verifyWorktree(added)).toBe(true);
+  });
+
+  it('captures unmerged contents and force-added files without resolving the real index', () => {
+    write('a', 'left\n');
+    git(wt.path, 'commit', '-qam', 'left');
+    const left = git(wt.path, 'rev-parse', 'HEAD');
+    git(wt.path, 'switch', '-q', '--detach', wt.baseCommit);
+    write('a', 'right\n');
+    git(wt.path, 'commit', '-qam', 'right');
+    expect(() => execFileSync('git', ['cherry-pick', left], { cwd: wt.path, stdio: 'pipe' })).toThrow();
+    expect(git(wt.path, 'ls-files', '--unmerged')).not.toBe('');
+    write('.gitignore', 'ignored\n');
+    write('ignored');
+    git(wt.path, 'add', '-f', 'ignored');
+    const index = git(wt.path, 'rev-parse', '--git-path', 'index');
+    const before = fs.readFileSync(index);
+    expect(captureHandoff(wt, patch)).toMatchObject({ changedFiles: 3, patchPath: patch });
+    expect(fs.readFileSync(index)).toEqual(before);
+    git(repo, 'apply', patch);
+    expect(fs.readFileSync(path.join(repo, 'a'), 'utf8')).toContain('<<<<<<<');
+    expect(fs.readFileSync(path.join(repo, 'ignored'), 'utf8')).toBe('edited\n');
+  });
+
+  it('refuses a truncated but still applicable diff even if Git reports success', async () => {
+    write('a');
+    expect(captureHandoff(wt, patch).changedFiles).toBe(1);
+    const prior = sha();
+    write('a', 'a later version\n');
+    write('z');
+    // Emulate a successful --output write that stopped at the next file boundary.
+    const shim = path.join(dir, 'git');
+    const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    fs.writeFileSync(
+      shim,
+      `#!/bin/sh
+set -e
+"${real}" "$@"
+for arg; do
+  case "$arg" in
+    --output=*)
+      file=\${arg#--output=}
+      awk '/^diff --git / && ++seen == 2 {exit} {print}' "$file" > "$file.short"
+      mv "$file.short" "$file" ;;
+  esac
+done
+`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv('PATH', dir + path.delimiter + process.env.PATH);
+    const auth = vi.fn(authorized);
+    const result = await captureVerifiedHandoff(wt, patch, { command: 'true', authorized: auth });
+    expect(result.error).toContain('Incomplete Git patch');
+    expect(result.verification.verdict).toBe('unverified');
+    expect(auth).not.toHaveBeenCalled();
+    expect(sha()).toBe(prior);
+  });
+
   it('retains commit-only edits on both the old string API and a resumed record', () => {
     write('a');
     git(wt.path, 'commit', '-qam', 'child commit');
@@ -162,6 +225,15 @@ describe('check evidence', () => {
     const grant = vi.fn(() => false).mockReturnValueOnce(true);
     const changed = await captureVerifiedHandoff(wt, patch, { command: 'true', authorized: grant });
     expect(changed.verification).toMatchObject({ outcome: 'passed', verdict: 'unverified' });
+  });
+
+  it('accepts leading environment assignments only on authorized checks', async () => {
+    write('a');
+    const command = 'CI=1 LABEL="a b" bash -c \'test "$CI:$LABEL" = "1:a b"\'';
+    const allowed = await captureVerifiedHandoff(wt, patch, { command, authorized });
+    expect(allowed.verification).toMatchObject({ outcome: 'passed', verdict: 'same-patch' });
+    const blocked = await captureVerifiedHandoff(wt, patch, { command, authorized: () => false });
+    expect(blocked.verification.outcome).toBe('denied');
   });
 
   it('never verifies an unchanged patch after command failure', async () => {
