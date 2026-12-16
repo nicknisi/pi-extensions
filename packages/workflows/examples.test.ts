@@ -22,11 +22,12 @@ const examples = fs
   .map((f) => path.join(examplesDir, f));
 
 describe('examples smoke: compile + meta', () => {
-  it('discovers exactly the six example files', () => {
+  it('discovers exactly the seven example files', () => {
     expect(examples.map((e) => path.basename(e)).sort()).toEqual([
       'autoimplement.js',
       'autoplan.js',
       'bake-off.js',
+      'draft-review.js',
       'gates.js',
       'lanes.js',
       'sanity-check.js',

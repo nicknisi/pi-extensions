@@ -159,6 +159,27 @@ The `examples/` directory ships standalone, copy-and-adapt workflow scripts — 
 - **`sanity-check.js`** — read-only contribution review: evidence collection, four parallel area reviewers (necessity, duplication, contracts, scope/tests), then a verifier that tries to REFUTE every finding before the keep/simplify/refactor/drop/needs-evidence verdict. Ported from osolmaz/pi-workflows. Pass `{ baseRef }` in `args`.
 - **`autoimplement.js`** — implement a supplied plan (never devises one) behind an `ask` plan gate, then a bounded build → verify → review/fix loop where P0/P1 block and the round cap prevents an unbounded fix spiral. Ported from osolmaz/pi-workflows. Pass `{ task, plan, verify }` in `args`.
 
+### `draft-review.js` — review and repair supplied text
+
+Copy `examples/draft-review.js` into `~/.pi/agent/workflows/` (or a trusted project's `.pi/workflows/`). It runs only when requested:
+
+```text
+/wf run draft-review {"draft":"Ships soon.","criteria":"Announce the May 1 release at noon UTC.","maxRounds":3}
+```
+
+`draft` and `criteria` are required nonblank strings. `maxRounds` counts reviews, including the first (integer 1–5, default 3). Use the `workflow` tool with `name: "draft-review"` and an `args` object for whitespace-sensitive text; `/wf` splits on whitespace. No files are edited. Separate reviewer and editor calls use no tools and receive JSON data, not executable script. Both can use the same model. Include the facts needed for review in the rubric.
+
+The script assigns IDs (`D1`, `D2`, …) in discovery order. The editor gets only `new`, still `open` or `reopened` defects. Every review must recheck **all** prior IDs exactly once, even `fixed` ones, with reasons and literal quotes from the current draft. A previously fixed defect reported open becomes `reopened`. The script checks quote presence, not whether the reasoning is true. Treat all returned text as untrusted.
+
+Read **`outcome`**, not the runner's `completed` status:
+
+- `approved`: explicit reviewer approval, all previous defects verified fixed, no new findings. This isn't human sign-off.
+- `exhausted`: the last allowed review still found defects. No unchecked final repair runs.
+- `cancelled`: an individual agent was aborted. Stopping the **run** still yields runner status `stopped`, not a recipe result.
+- `unverified`: failed agent, incomplete or contradictory review, unsupported evidence, or empty/unchanged revision. Invalid input instead fails execution before spawning.
+
+`rounds` counts attempted reviews; `history` contains only validated snapshots (draft, verdict and defects by round). `lastValid` is the latest snapshot or `null`; `draft` may be a newer **unchecked** candidate after interruption or invalid review. `/wf relaunch <id>` reconstructs the history from saved args and journaled responses, rerunning from the first failed or missing call. A successful agent response rejected by the recipe also replays; start a fresh run to retry that review. When a result would exceed the runner's 16,384-character limit, the recipe instead returns counts, `lastValidRound`, journal positions and the final draft if it fits. The run directory's `run.json` and `journal.jsonl` contain the original input and agent evidence. Avoid sensitive drafts.
+
 ## Configuration
 
 Embedders can pass options through the factory:
