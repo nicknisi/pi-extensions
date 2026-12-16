@@ -77,7 +77,7 @@ const INBOX_CLAIM_TOKEN_PATTERN = /^[a-f0-9]{32}$/;
 const INBOX_FILE_TOKEN_PATTERN = /^(0|[1-9][0-9]*)-[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\.json$/;
 
 function assertAddress(addr: string): void {
-  if (!ADDRESS_PATTERN.test(addr)) throw new TypeError(`Invalid relay address: ${addr}`);
+  if (typeof addr !== 'string' || !ADDRESS_PATTERN.test(addr)) throw new TypeError(`Invalid relay address: ${addr}`);
 }
 
 function assertAliasName(name: string): void {
@@ -85,7 +85,7 @@ function assertAliasName(name: string): void {
 }
 
 function assertAskId(id: string): void {
-  if (!ASK_ID_PATTERN.test(id)) throw new TypeError(`Invalid relay ask/message id: ${id}`);
+  if (typeof id !== 'string' || !ASK_ID_PATTERN.test(id)) throw new TypeError(`Invalid relay ask/message id: ${id}`);
 }
 
 function assertInboxClaimToken(token: string): void {
@@ -104,10 +104,13 @@ function assertLetter(letter: Letter): void {
   if (typeof letter.from.name !== 'string' || typeof letter.from.cwd !== 'string') {
     throw new TypeError('Invalid relay letter sender');
   }
-  if (!['message', 'ask', 'reply', 'cancel'].includes(letter.kind) || typeof letter.body !== 'string') {
+  if (!['message', 'ask', 'reply', 'decline', 'cancel'].includes(letter.kind) || typeof letter.body !== 'string') {
     throw new TypeError('Invalid relay letter payload');
   }
-  if (letter.replyTo !== undefined) assertAskId(letter.replyTo);
+  if (letter.replyTo !== undefined || letter.kind === 'decline') {
+    if (typeof letter.replyTo !== 'string') throw new TypeError('Invalid relay replyTo');
+    assertAskId(letter.replyTo);
+  }
   if (!Number.isSafeInteger(letter.ts) || letter.ts < 0) {
     throw new TypeError(`Invalid relay letter timestamp: ${letter.ts}`);
   }

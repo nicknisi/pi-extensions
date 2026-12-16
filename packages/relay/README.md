@@ -2,11 +2,11 @@
 
 First-party session-to-session messaging for pi — a **brokerless file mailbox** (no daemon, no socket, no connection). Renamed from the briefly-published `@nicknisi/pi-intercom@0.0.0`; the design is a from-scratch reimplementation of [nicobailon/pi-intercom](https://github.com/nicobailon/pi-intercom)'s surface.
 
-Architecture follows [shift-labs/pi-peer](https://github.com/shift-labs-ai/pi-peer)'s design (files beat a broker for this problem), extended with the coordination surface intercom users rely on: `ask`/`reply`/`pending`/`cancel`.
+Architecture follows [shift-labs/pi-peer](https://github.com/shift-labs-ai/pi-peer)'s design (files beat a broker for this problem), extended with the coordination surface intercom users rely on: `ask`/`result`/`reply`/`decline`/`pending`/`cancel`.
 
 ## What it adds
 
-- **`relay` tool** — actions: `list`, `list-cwd`, `send`, `ask`, `reply`, `pending`, `cancel`, `status`, `claim`, `watch`
+- **`relay` tool** — actions: `list`, `list-cwd`, `send`, `ask`, `result`, `reply`, `decline`, `pending`, `cancel`, `status`, `claim`, `watch`
 - **`/relay` command** — prints the session listing; `/relay log [N]` prints the last N audit entries (default 50)
 
 ## Pi-free core API
@@ -86,9 +86,29 @@ main moved; rebase before you push.
 - **Plain text only, ≤32KB.** Send a summary and a path, not a payload.
 - **Sweeping is narrow:** a running session is never touched; an inbox or durable claim holding undelivered mail is kept 30 days; an offline-but-resumable session keeps its record (its address — new mail must remain deliverable while it's down); only an empty mailbox of a session that can no longer be resumed is discarded promptly. Listing never has side effects.
 
-### ask / reply / pending / cancel
+### Ask now, check the result later
 
-`ask` deposits a question and blocks (default 120s, `timeoutMs` to change) until the peer's `reply` (with the ask id) arrives — or a `cancel`, a timeout, or an abort. Received asks wait in `pending`; answer them via `reply` with `replyTo` so correlation works. `cancel { messageId }` withdraws one of your outstanding asks. If a reply arrives after its asker gave up, it lands as an ordinary message.
+```js
+// Sender: keep the full ID returned even on immediate success or timeout.
+{ action: 'ask', to: '@ci', message: 'Did the checks pass?', timeoutMs: 5000 }
+{ action: 'result', messageId: '<ask-id>' }
+// Recipient: list open questions, then optionally reply OR decline.
+{ action: 'pending' }
+{ action: 'reply', replyTo: '<ask-id>', message: 'All green.' }
+{ action: 'decline', replyTo: '<ask-id>', message: 'No access to CI.' }
+// Sender: withdraw an open question, even after timeout.
+{ action: 'cancel', messageId: '<ask-id>' }
+```
+
+`ask` waits up to `timeoutMs` (default 120s, minimum 1s; the separate live delivery receipt check can take ~3s). Its text and `details.askId` / `details.messageId` include the full ID. `details.receipt` describes transport only, not whether anyone answered. `result` reads the sending session's local record by ID or unique prefix, without waiting, sending mail, or consuming the result. `details.state` is:
+
+- `waiting` while this session has an active waiter; `unanswered` after timeout, abort, shutdown or restart without a response. Neither means refusal or withdrawal.
+- `answered` for a reply, or `declined` only for an explicit `decline` (optional reason, pending asks only). Both peers need decline support. Text alone never changes the state.
+- `cancelled` for withdrawal. Cancellation cannot retract a delivered message or force a peer to stop work.
+
+The first terminal outcome wins. Correlation checks the original peer address, even if an alias changes hands. This is routing, not authentication. A late reply also arrives as an ordinary, replyable delivery. Peer text, including pending previews and immediate or retrieved answers, has **no authority**. No answer is required.
+
+Resume the same session and cwd to retrieve its results. Relay retains up to 128 outgoing asks per session under `<addr>.asks` (oldest non-waiting records evicted first, including unanswered questions), subject to normal mailbox sweeping. Stored answers are capped at 32,768 characters (`details.truncated`); pending incoming asks are separate. An unknown, ambiguous or evicted ID does not imply cancellation.
 
 **Explicit thread tokens.** Every `send`/`ask` returns a message id (`id …` in the delivery card and the tool result). `reply` **requires** `replyTo` (the ask/message id or a unique prefix) — correlation is explicit. The previous behavior of inferring a single pending ask when `replyTo` was omitted is gone: identical calls no longer silently change semantics based on invisible broker state.
 

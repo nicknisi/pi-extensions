@@ -27,7 +27,7 @@ import {
   type RelayWatcher,
 } from './filesystem.js';
 
-export type LetterKind = 'message' | 'ask' | 'reply' | 'cancel';
+export type LetterKind = 'message' | 'ask' | 'reply' | 'decline' | 'cancel';
 
 export interface Letter {
   id: string;
@@ -388,7 +388,7 @@ interface DeliveryAcknowledgement {
 
 /** Content digest for delivery proof. `wake` is delivery mode, not content,
  * and is excluded so old and new receivers compute matching digests. */
-function letterDigest(letter: Letter): string {
+export function letterDigest(letter: Letter): string {
   return createHash('sha256')
     .update(
       JSON.stringify([
@@ -466,7 +466,7 @@ function finishClaimedLetter(
               typeof parsed.id === 'string' &&
               MESSAGE_ID_PATTERN.test(parsed.id) &&
               typeof parsed.body === 'string' &&
-              ['message', 'ask', 'reply', 'cancel'].includes(parsed.kind) &&
+              ['message', 'ask', 'reply', 'decline', 'cancel'].includes(parsed.kind) &&
               parsed.from &&
               typeof parsed.from.addr === 'string' &&
               typeof parsed.from.name === 'string' &&
@@ -638,19 +638,30 @@ export async function awaitReceipt(
 
 // ── Ask tracking ─────────────────────────────────────────────────────────
 // Received asks live at <addr>.asks/<askId>.json until we reply; our
-// outgoing asks live at <addr>.asks/out-<askId>.json until a reply/cancel
-// arrives or we time out.
+// outgoing asks retain their first outcome in the same atomic record.
+
+export const ASK_HISTORY_LIMIT = 128;
+
+export interface AskResult {
+  state: 'answered' | 'declined' | 'cancelled';
+  body?: string;
+  truncated?: boolean;
+  // A waiter consumes its response without a transcript delivery entry.
+  consumedDigest?: string;
+}
 
 export interface OutAsk {
   askId: string;
   toAddr: string;
   body: string;
   ts: number;
+  result?: AskResult;
 }
 
 function askFileName(askId: string): string {
   assertPathSegment(askId, 'relay ask id');
-  return `${askId}.json`;
+  // A peer may choose an ID beginning with the outgoing file prefix.
+  return `${/^out-/i.test(askId) ? 'in.' : ''}${askId}.json`;
 }
 
 function outAskFileName(askId: string): string {
@@ -675,6 +686,19 @@ function writeAskJson(root: string, addr: string, fileName: string, value: unkno
 
 export function trackIncomingAsk(root: string, addr: string, letter: Letter): void {
   writeAskJson(root, addr, askFileName(letter.id), letter);
+}
+
+/** Evict oldest history, never a live waiter or an incoming question. */
+export function reserveAskSlot(root: string, addr: string, active: ReadonlyMap<string, unknown>): void {
+  const ids = outgoingAskIds(root, addr);
+  if (ids.length < ASK_HISTORY_LIMIT) return;
+  const candidates = ids
+    .filter((id) => !active.has(id))
+    .map((id) => ({ id, ts: readOutgoingAsk(root, addr, id)?.ts ?? 0 }))
+    .sort((a, b) => a.ts - b.ts);
+  const count = ids.length - ASK_HISTORY_LIMIT + 1;
+  if (candidates.length < count) throw new Error('Too many active relay asks.');
+  for (const { id } of candidates.slice(0, count)) clearAsk(root, addr, id, 'out');
 }
 
 export function trackOutgoingAsk(root: string, addr: string, out: OutAsk): void {
@@ -704,16 +728,26 @@ function readAskFile(root: string, addr: string, fileName: string): unknown | nu
 
 export function readIncomingAsk(root: string, addr: string, askId: string): Letter | null {
   const parsed = readAskFile(root, addr, askFileName(askId));
-  return parsed && typeof (parsed as Letter).id === 'string' ? (parsed as Letter) : null;
+  return parsed && (parsed as Letter).id === askId ? (parsed as Letter) : null;
 }
 
 export function readOutgoingAsk(root: string, addr: string, askId: string): OutAsk | null {
   const parsed = readAskFile(root, addr, outAskFileName(askId));
-  return parsed && typeof (parsed as OutAsk).toAddr === 'string' ? (parsed as OutAsk) : null;
+  const out = parsed as OutAsk | null;
+  if (out?.askId !== askId || typeof out.toAddr !== 'string') return null;
+  if (
+    out.result !== undefined &&
+    (!out.result ||
+      !['answered', 'declined', 'cancelled'].includes(out.result.state) ||
+      (out.result.body !== undefined &&
+        (typeof out.result.body !== 'string' || out.result.body.length > MAX_BODY_CHARS)))
+  )
+    return null;
+  return out;
 }
 
-/** Remove both sides of an ask id (incoming and/or outgoing). Idempotent. */
-export function clearAsk(root: string, addr: string, askId: string): void {
+/** Remove one direction, or both for the legacy core API. Idempotent. */
+export function clearAsk(root: string, addr: string, askId: string, side?: 'in' | 'out'): void {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root);
   if (relay === null) return;
@@ -721,7 +755,10 @@ export function clearAsk(root: string, addr: string, askId: string): void {
     const asks = relay.openDirectory(`${addr}.asks`);
     if (asks === null) return;
     try {
-      for (const fileName of [askFileName(askId), outAskFileName(askId)]) {
+      const files = [];
+      if (side !== 'out') files.push(askFileName(askId));
+      if (side !== 'in') files.push(outAskFileName(askId));
+      for (const fileName of files) {
         try {
           asks.unlinkFile(fileName);
         } catch (error) {

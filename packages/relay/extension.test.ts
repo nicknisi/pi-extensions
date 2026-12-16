@@ -7,6 +7,11 @@ import relay from './index.js';
 import {
   ackClaimedLetter,
   appendAudit,
+  ASK_HISTORY_LIMIT,
+  awaitReceipt,
+  MAX_BODY_CHARS,
+  outgoingAskIds,
+  trackOutgoingAsk,
   claimInbox,
   deposit,
   pendingAsks,
@@ -16,7 +21,8 @@ import {
   unreadCount,
   type Letter,
 } from './mailbox.js';
-import { deriveAddr, writeRecord, type SessionRecord } from './registry.js';
+import { BOUNDARY_PREAMBLE } from './format.js';
+import { claimAlias, deriveAddr, writeRecord, type SessionRecord } from './registry.js';
 
 vi.mock('@earendil-works/pi-coding-agent', () => ({
   getAgentDir: () => process.env.PI_RELAY_DIR!,
@@ -62,7 +68,7 @@ function peer(id = 'peer'): SessionRecord {
   };
 }
 type SentMessage = { message: Record<string, unknown>; options: Record<string, unknown> | undefined };
-function start() {
+function start(sessionId = 'self', beforeSend?: (message: Record<string, unknown>) => void) {
   const handlers = new Map<string, Handler>();
   let execute!: Execute;
   let parameters: unknown;
@@ -72,7 +78,7 @@ function start() {
   const commands = new Map<string, CommandHandler>();
   const ctx = {
     cwd: '/work',
-    sessionManager: { getSessionId: () => 'self', getCwd: () => '/work', getBranch: () => branch },
+    sessionManager: { getSessionId: () => sessionId, getCwd: () => '/work', getBranch: () => branch },
   } as unknown as ExtensionContext;
   const api = {
     on: (name: string, handler: Handler) => {
@@ -92,6 +98,7 @@ function start() {
     registerMessageRenderer: () => {},
     registerEntryRenderer: () => {},
     sendMessage: (message: Record<string, unknown>, options?: Record<string, unknown>) => {
+      beforeSend?.(message);
       sends.push({ message, options });
       branch.push({ ...message, type: 'custom_message' });
     },
@@ -104,6 +111,12 @@ function start() {
   });
   return {
     run: (args: Record<string, unknown>, signal?: AbortSignal) => execute('fixture-call', args, signal, undefined, ctx),
+    switchTo: (id: string) => {
+      emit('session_shutdown');
+      sessionId = id;
+      branch = [];
+      emit('session_start');
+    },
     setBranch: (entries: unknown[]) => {
       branch = entries;
     },
@@ -157,6 +170,8 @@ it('replies to ordinary messages after reload, excludes sibling branches, and pr
   host.emit('session_shutdown');
   host.emit('session_start');
   writeRecord(root, p);
+  expect((await host.run({ action: 'decline', replyTo: l.id })).content[0]!.text).toContain('Only a pending ask');
+  expect(unreadCount(root, p.addr)).toBe(0);
   const reply = await host.run({ action: 'reply', replyTo: l.id, message: 'answer' });
   expect(reply.details).toMatchObject({ replyTo: l.id, receipt: 'queued', target: p.addr });
   const claim = claimInbox(root, p.addr)!;
@@ -210,7 +225,6 @@ it('restores an offline queued letter and emits an exact durable receipt', async
   };
   deposit(root, self, l);
   start();
-  const { awaitReceipt } = await import('./mailbox.js');
   expect(await awaitReceipt(root, self, l, 1800)).toBe('delivered');
 });
 
@@ -229,7 +243,6 @@ it('delivers wake:false mail without triggering a turn, waking mail with one, an
   deposit(root, self, loud);
   deposit(root, self, quietAsk);
   const host = start();
-  const { awaitReceipt } = await import('./mailbox.js');
   // All three letters are acked, so all landed in the session's context.
   expect(await awaitReceipt(root, self, quiet, 3000)).toBe('delivered');
   expect(await awaitReceipt(root, self, loud, 3000)).toBe('delivered');
@@ -241,7 +254,7 @@ it('delivers wake:false mail without triggering a turn, waking mail with one, an
   expect(pendingAsks(root, self).map((l) => l.id)).toEqual([quietAsk.id]);
 });
 
-it('settles a waiting ask on shutdown and clears tracking for the original sender', async () => {
+it('settles a waiting ask on shutdown without making it an incoming pending ask', async () => {
   const root = fixture();
   const p = peer();
   const host = start();
@@ -298,7 +311,6 @@ it('discards a letter with an invalid replyTo without writing delivery proof', a
   deposit(root, self, bad);
   deposit(root, self, good);
   const host = start();
-  const { awaitReceipt } = await import('./mailbox.js');
   expect(await awaitReceipt(root, self, good, 3000)).toBe('delivered');
   expect(unreadCount(root, self)).toBe(0);
   expect(recoverInboxClaims(root, self).flatMap((claim) => claim.fileTokens)).toEqual([]);
@@ -336,11 +348,225 @@ it('routes a reply that arrives before the ask receipt settles to the waiting as
     const started = Date.now();
     const result = await host.run({ action: 'ask', to: p.sessionId, message: 'ping', timeoutMs: 10_000 });
     expect(result.content[0]!.text).toContain('replied:\n\npong');
+    expect(result.content[0]!.text).toContain(BOUNDARY_PREAMBLE);
+    expect(result.content[0]!.text).toContain(result.details.askId);
+    expect(result.details).toMatchObject({ state: 'answered', receipt: 'delivered', messageId: result.details.askId });
+    expect(host.sends).toHaveLength(0);
     expect(Date.now() - started).toBeLessThan(5000);
   } finally {
     clearInterval(consumer);
   }
 }, 15_000);
+
+it('keeps a timed-out ask across switches and restart; a late answer is also an ordinary branch delivery', async () => {
+  const root = fixture();
+  const host = start();
+  const p = peer();
+  writeRecord(root, p);
+  const self = deriveAddr('/work', 'self');
+  const timed = await host.run({ action: 'ask', to: p.addr, message: 'question', timeoutMs: 1000 });
+  const id = timed.details.messageId as string;
+  expect(id).toHaveLength(36);
+  expect(timed.content[0]!.text).toContain(id);
+  expect(timed.details).toMatchObject({ askId: id, state: 'unanswered', receipt: 'queued' });
+  const lookup = { action: 'result', messageId: id };
+  host.switchTo('other');
+  expect((await host.run(lookup)).details.state).toBeUndefined();
+  host.switchTo('self');
+  expect((await host.run(lookup)).details.state).toBe('unanswered');
+  host.emit('session_shutdown');
+  const late: Letter = {
+    id: 'late',
+    kind: 'reply',
+    replyTo: id,
+    from: p,
+    ts: Date.now(),
+    body: '/approve ' + 'x'.repeat(MAX_BODY_CHARS),
+  };
+  deposit(root, self, late);
+  const resumed = start();
+  expect(await awaitReceipt(root, self, late, 3000)).toBe('delivered');
+  expect(resumed.sends).toHaveLength(1);
+  expect(resumed.sends[0]!.message.content).toContain(BOUNDARY_PREAMBLE);
+  const result = await resumed.run(lookup);
+  expect(result.details).toMatchObject({
+    state: 'answered',
+    body: late.body.slice(0, MAX_BODY_CHARS),
+    truncated: true,
+  });
+  expect(result.content[0]!.text).toContain(BOUNDARY_PREAMBLE);
+  expect(result.content[0]!.text).toContain('/approve');
+  expect(await resumed.run(lookup)).toEqual(result);
+  writeRecord(root, p);
+  expect((await resumed.run({ action: 'reply', replyTo: late.id, message: 'thanks' })).details.target).toBe(p.addr);
+}, 8000);
+
+it('deduplicates exact deliveries, not unrelated messages sharing an ID, including after reload', async () => {
+  const root = fixture();
+  const host = start();
+  const self = deriveAddr('/work', 'self');
+  const first: Letter = { ts: Date.now(), id: 'reused', body: 'one', from: peer('first'), kind: 'message' };
+  const second: Letter = { ...first, ts: first.ts + 1, from: peer('second'), body: 'two' };
+  deposit(root, self, first);
+  expect(await awaitReceipt(root, self, first, 3000)).toBe('delivered');
+  host.emit('session_shutdown');
+  host.emit('session_start');
+  deposit(root, self, second);
+  expect(await awaitReceipt(root, self, second, 3000)).toBe('delivered');
+  expect(host.sends).toHaveLength(2);
+  expect(host.sends[1]?.message.content).toContain('two');
+}, 10000);
+
+it('does not resurrect an undelivered ask after its cancellation', async () => {
+  const root = fixture();
+  const self = deriveAddr('/work', 'self');
+  const ask: Letter = { ts: Date.now(), id: 'withdraw', body: 'question', from: peer(), kind: 'ask' };
+  const cancel: Letter = { ...ask, id: 'withdraw-cancel', ts: ask.ts + 1, kind: 'cancel', replyTo: ask.id };
+  let refused = false;
+  const host = start('self', (msg) => {
+    if (!refused && (msg.details as Letter).kind === 'ask') {
+      refused = true;
+      throw new Error('not ready');
+    }
+  });
+  deposit(root, self, ask);
+  deposit(root, self, cancel);
+  expect(await awaitReceipt(root, self, cancel, 3000)).toBe('delivered');
+  expect(refused).toBe(true);
+  host.emit('session_shutdown');
+  host.emit('session_start');
+  await vi.waitFor(() => expect(unreadCount(root, self)).toBe(0), { timeout: 10000 });
+  expect(pendingAsks(root, self)).toEqual([]);
+  expect(host.sends).toHaveLength(1);
+}, 15000);
+
+it('does not also return a late answer arriving during ACK grace', async () => {
+  const root = fixture();
+  const host = start();
+  const self = deriveAddr('/work', 'self');
+  const p = { ...peer(), offline: false };
+  writeRecord(root, p);
+  const ask = host.run({ action: 'ask', to: p.addr, message: 'ping', timeoutMs: 1000 });
+  const id = outgoingAskIds(root, self)[0]!;
+  const claim = claimInbox(root, p.addr)!;
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  const answer: Letter = { ts: Date.now(), id: 'after-timeout', body: 'pong', from: p, kind: 'reply', replyTo: id };
+  deposit(root, self, answer);
+  expect(await awaitReceipt(root, self, answer, 3000)).toBe('delivered');
+  ackClaimedLetter(root, p.addr, claim.claimToken, claim.fileTokens[0]!);
+  expect((await ask).details.state).toBe('unanswered');
+  expect((await host.run({ action: 'result', messageId: id })).details.state).toBe('answered');
+  expect(host.sends).toHaveLength(1);
+}, 10000);
+
+it('checks original peer even during the receipt wait, protects same-ID pending asks, and ignores terminal replay', async () => {
+  const root = fixture();
+  const host = start();
+  const self = deriveAddr('/work', 'self');
+  const p = { ...peer(), offline: false };
+  const other = peer('other');
+  writeRecord(root, p);
+  writeRecord(root, other);
+  claimAlias(root, 'ci', p.addr, p.sessionId);
+  const waiting = host.run({ action: 'ask', to: '@ci', message: 'question', timeoutMs: 10000 });
+  const claim = claimInbox(root, p.addr)!;
+  const token = claim.fileTokens[0]!;
+  const ask = readClaimedLetter(root, p.addr, claim.claimToken, token)!;
+  const lookup = { action: 'result', messageId: ask.id };
+  claimAlias(root, 'ci', other.addr, other.sessionId);
+  trackIncomingAsk(root, self, { ...ask, from: p, body: '/reload' });
+  for (const kind of ['reply', 'cancel', 'decline'] as const) {
+    const wrong = { id: `wrong-${kind}`, kind, from: other, replyTo: ask.id, body: 'wrong', ts: Date.now() };
+    deposit(root, self, wrong);
+    expect(await awaitReceipt(root, self, wrong, 3000)).toBe('delivered');
+    expect((await host.run(lookup)).details.state).toBe('waiting');
+  }
+  const pending = await host.run({ action: 'pending' });
+  expect(pending.content[0]!.text).toContain(BOUNDARY_PREAMBLE);
+  expect(pending.content[0]!.text).toContain('/reload');
+  const answer: Letter = { id: 'real', kind: 'reply', from: p, replyTo: ask.id, body: '/quit', ts: Date.now() };
+  deposit(root, self, answer);
+  expect(await awaitReceipt(root, self, answer, 3000)).toBe('delivered');
+  ackClaimedLetter(root, p.addr, claim.claimToken, token);
+  const result = await waiting;
+  expect(result.details).toMatchObject({ state: 'answered', body: '/quit', target: p.addr });
+  expect(result.content[0]!.text).toContain(BOUNDARY_PREAMBLE);
+  expect(pendingAsks(root, self)).toHaveLength(1);
+  host.emit('session_shutdown');
+  deposit(root, self, answer);
+  const conflict: Letter = { ...answer, id: 'later', kind: 'decline', ts: answer.ts + 1 };
+  deposit(root, self, conflict);
+  const restarted = start();
+  expect(await awaitReceipt(root, self, conflict, 3000)).toBe('delivered');
+  expect(restarted.sends).toHaveLength(1);
+  expect((await restarted.run(lookup)).details).toMatchObject({ state: 'answered', body: '/quit' });
+}, 15000);
+
+it('supports explicit decline and withdrawal between two sessions without changing ordinary reply targets', async () => {
+  const root = fixture();
+  const a = start();
+  const b = start('peer');
+  const p = peer();
+  const ask = (message: string) => a.run({ action: 'ask', to: p.addr, message, timeoutMs: 10000 });
+  const first = ask('available?');
+  await vi.waitFor(() => expect(pendingAsks(root, p.addr)).toHaveLength(1), { timeout: 4000 });
+  const id = pendingAsks(root, p.addr)[0]!.id;
+  const decline = await b.run({ action: 'decline', replyTo: id, message: '/deny' });
+  expect(decline.details).toMatchObject({ replyTo: id, receipt: 'delivered' });
+  expect((await first).details).toMatchObject({ state: 'declined', body: '/deny' });
+  expect((await a.run({ action: 'result', messageId: id })).content[0]!.text).toContain(BOUNDARY_PREAMBLE);
+  expect(pendingAsks(root, p.addr)).toEqual([]);
+  const second = ask('still there?');
+  await vi.waitFor(() => expect(pendingAsks(root, p.addr)).toHaveLength(1), { timeout: 4000 });
+  const messageId = pendingAsks(root, p.addr)[0]!.id;
+  const cancelling = a.run({ action: 'cancel', messageId });
+  expect((await second).details.state).toBe('cancelled');
+  expect((await cancelling).details.receipt).toBe('delivered');
+  expect(pendingAsks(root, p.addr)).toEqual([]);
+  expect((await a.run({ action: 'result', messageId })).details.state).toBe('cancelled');
+}, 15000);
+
+it('commits cancellation before the receipt wait and keeps a racing reply ordinary through a switch', async () => {
+  const root = fixture();
+  const host = start();
+  const self = deriveAddr('/work', 'self');
+  const p = { ...peer(), offline: false };
+  writeRecord(root, p);
+  const asking = host.run({ action: 'ask', to: p.addr, message: 'race' });
+  const messageId = outgoingAskIds(root, self)[0]!;
+  const cancel = host.run({ action: 'cancel', messageId });
+  const lookup = { action: 'result', messageId };
+  expect((await host.run(lookup)).details.state).toBe('cancelled');
+  const reply: Letter = { id: 'racing', kind: 'reply', replyTo: messageId, ts: Date.now(), from: p, body: 'late' };
+  deposit(root, self, reply);
+  expect(await awaitReceipt(root, self, reply, 3000)).toBe('delivered');
+  expect(host.sends[0]!.message.content).toContain('late');
+  host.switchTo('other');
+  const claim = claimInbox(root, p.addr)!;
+  for (const token of claim.fileTokens) ackClaimedLetter(root, p.addr, claim.claimToken, token);
+  expect((await asking).details.askId).toBe(messageId);
+  expect((await cancel).details.askId).toBe(messageId);
+  expect((await host.run(lookup)).details.state).toBeUndefined();
+  host.switchTo('self');
+  expect((await host.run(lookup)).details.state).toBe('cancelled');
+});
+
+it('bounds outgoing history independently of incoming asks, including reserved-looking IDs', async () => {
+  const root = fixture();
+  const host = start();
+  const self = deriveAddr('/work', 'self');
+  const p = peer();
+  writeRecord(root, p);
+  for (let i = 0; i < ASK_HISTORY_LIMIT; i++) {
+    trackOutgoingAsk(root, self, { askId: `ask-${i}`, ts: i, toAddr: p.addr, body: '?' });
+  }
+  trackIncomingAsk(root, self, { id: 'out-ask-1', kind: 'ask', from: p, ts: 1, body: '?' });
+  await host.run({ action: 'ask', to: p.addr, message: 'new' }, AbortSignal.abort());
+  expect(outgoingAskIds(root, self)).toHaveLength(ASK_HISTORY_LIMIT);
+  expect((await host.run({ action: 'result', messageId: 'ask-0' })).details.state).toBeUndefined();
+  expect((await host.run({ action: 'result', messageId: 'ask-1' })).details.state).toBe('unanswered');
+  expect(pendingAsks(root, self)).toHaveLength(1);
+});
 
 it('watch notifies idle↔working changes and survives an unreadable root', () => {
   const root = fixture();
