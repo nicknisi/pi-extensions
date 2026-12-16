@@ -17,6 +17,7 @@
  *   any are in flight.
  */
 
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -46,6 +47,7 @@ import {
 import {
   bindPiSdk,
   createSubagentRuntime,
+  compareHandoff,
   subagentsDir,
   readRunArtifacts,
   sweepRunArtifactsOnce,
@@ -66,10 +68,11 @@ import {
 } from '@nicknisi/pi-shared';
 import { SearchableSelectList } from './searchable-select-list.js';
 import { Type } from 'typebox';
-import { backgroundNotice, MAX_TASK_OUTPUT_CHARS } from './background.js';
+import { backgroundNotice, MAX_TASK_OUTPUT_CHARS, runEvidence } from './background.js';
 import { mergeFleet, scopeFleetRuns, type FleetScope } from './fleet.js';
 import { createCachedArtifactReader } from './artifact-cache.js';
-import { findLastDispatch, planDispatch } from './dispatch-plan.js';
+import { DEFAULT_TOOLS, findLastDispatch, planDispatch, wantsTreeMutation } from './dispatch-plan.js';
+import { acquireVerifier, withWriters } from './checkout-barrier.js';
 import {
   buildHunkPatch,
   loadPatchState,
@@ -115,7 +118,6 @@ const INLINE_WIDGET_KEY = 'subagents-inline';
 const RADAR_SHORTCUT = 'alt+ctrl+f';
 const STATUS_INTERVAL = 2000;
 const MAX_TASKS = 8;
-const DEFAULT_TOOLS = ['read', 'grep', 'find', 'ls'];
 const MAX_FLEET_LIST = 20;
 /** How long session_shutdown waits for aborted runs to settle before letting pi exit. */
 const SHUTDOWN_SETTLE_MS = 5000;
@@ -140,8 +142,11 @@ interface TaskSpec {
   systemPrompt?: string | undefined;
   background?: boolean | undefined;
   allowTreeMutation?: boolean | undefined;
+  freshVerifier?: boolean | undefined;
+  verification?: string | undefined;
   worktree?: boolean | undefined;
   fork?: boolean | undefined;
+  projectProfile?: boolean;
   /** Resolved by profile merging — not part of the tool schema. */
   skillPaths?: string[] | undefined;
   replaceSystemPrompt?: boolean | undefined;
@@ -158,6 +163,7 @@ type TaskProgress = {
   error?: string | undefined;
   text?: string | undefined;
   tokens?: SpawnUsage | undefined;
+  evidence?: string;
   runId?: string | undefined;
 };
 
@@ -166,8 +172,12 @@ type DispatchDetails = {
   settled: boolean;
 };
 
-function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | undefined): SpawnOptions {
-  const opts: SpawnOptions = {
+// The runtime copies serializable options into resume. Keep scheduling metadata
+// there without changing the shared SDK or inferring intent from a role label.
+type ManagedOptions = SpawnOptions & { freshVerifier?: boolean; projectProfile?: boolean };
+
+function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | undefined): ManagedOptions {
+  const opts: ManagedOptions = {
     prompt: spec.task,
     tools: spec.tools ?? DEFAULT_TOOLS,
     cwd,
@@ -179,6 +189,12 @@ function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | und
   if (spec.replaceSystemPrompt) opts.replaceSystemPrompt = true;
   if (spec.skillPaths && spec.skillPaths.length > 0) opts.skillPaths = spec.skillPaths;
   if (spec.worktree) opts.worktree = true;
+  else if (!wantsTreeMutation(spec)) {
+    opts.builtinReadersOnly = true;
+    if (spec.freshVerifier === true) opts.freshVerifier = true;
+  }
+  if (spec.projectProfile) opts.projectProfile = true;
+  if (spec.verification !== undefined) opts.verification = spec.verification;
   if (spec.fork) opts.fork = true;
   if (parentSession) opts.parentSession = parentSession;
   return opts;
@@ -200,9 +216,10 @@ function skillRegistry(pi: ExtensionAPI): Map<string, string> {
 
 /**
  * Rescan profile dirs (cheap: a few readdirs) so edits apply without a restart.
- * Pass `projectCwd` undefined to skip `<cwd>/.pi/agents` (no session ctx yet).
+ * Filter before discovery: untrusted files cannot shadow profiles or leak diagnostics.
  */
-function loadProfiles(projectCwd: string | undefined, extraDirs: string[]): DiscoveredProfiles {
+function loadProfiles(ctx: ExtensionContext | undefined, extraDirs: string[]): DiscoveredProfiles {
+  const projectCwd = ctx?.isProjectTrusted?.() === true ? ctx.cwd : undefined;
   return discoverProfiles(profileSearchDirs(projectCwd, getAgentDir(), extraDirs));
 }
 
@@ -221,7 +238,9 @@ function mergeProfile(spec: TaskSpec, discovered: DiscoveredProfiles, registry: 
     return { ok: false, error: `unknown profile '${spec.profile}'. ${knownText}${parseErrors}` };
   }
   const { skillPaths, missing } = resolveProfileSkills(profile, registry);
-  return { ok: true, spec: applyProfile(spec, profile, skillPaths), missingSkills: missing, profile };
+  const merged = applyProfile(spec, profile, skillPaths);
+  if (profile.scope === 'project') merged.projectProfile = true;
+  return { ok: true, spec: merged, missingSkills: missing, profile };
 }
 
 function profileCatalogLine(profiles: Map<string, AgentProfile>): string {
@@ -266,6 +285,7 @@ function formatRunLine(run: RunArtifact): string {
     run.interrupted ? 'interrupted' : run.status,
     formatSeconds(run.startedAt, run.endedAt) + (run.endedAt ? '' : '…'),
   ];
+  if (run.endedAt && runEvidence(run)) bits.push(runEvidence(run));
   const tokens = formatTokens(run.usage);
   return `- ${run.runId.slice(0, 8)} [${run.namespace}]${run.agent ? ` ${run.agent}` : ''} — ${bits.join(', ')}${tokens} · ${short(run.promptPreview ?? '', 60)}`;
 }
@@ -363,6 +383,7 @@ function renderTaskTree(tasks: TaskProgress[], theme: Theme, frame: number): str
     const model = task.model ? ` ${theme.fg('dim', task.model)}` : '';
     lines.push(indentLine(`${taskIcon(task.status, theme, frame)} ${theme.fg('accent', task.label)}${model}`));
     lines.push(indentLine(branchLine(taskSubLine(task, theme), theme)));
+    if (task.evidence) lines.push(indentLine(theme.fg('muted', sanitizeTerminalLabel(task.evidence))));
     if (i < tasks.length - 1) lines.push('');
   }
   return lines;
@@ -381,6 +402,7 @@ function createExpandedDispatchView(tasks: TaskProgress[], theme: Theme) {
         const model = task.model ? ` ${theme.fg('dim', task.model)}` : '';
         lines.push(indentLine(`${taskIcon(task.status, theme, 0)} ${theme.fg('accent', task.label)}${model}`));
         lines.push(indentLine(branchLine(taskSubLine(task, theme), theme)));
+        if (task.evidence) lines.push(indentLine(theme.fg('muted', sanitizeTerminalLabel(task.evidence))));
         if (task.status === 'error' && task.error) {
           lines.push(indentLine(indentLine(theme.fg('error', short(task.error, 200)))));
         }
@@ -649,6 +671,9 @@ class FleetOverlay implements Component, Focusable {
     if (turns + tools > 0) meta.push(`${turns} turn${turns === 1 ? '' : 's'} · ${tools} tool${tools === 1 ? '' : 's'}`);
     lines.push(theme.fg('muted', meta.join(' · ')));
     if (run.model) lines.push(theme.fg('muted', `model: ${run.model}`));
+    if (run.endedAt && runEvidence(run)) lines.push(theme.fg('muted', sanitizeTerminalLabel(runEvidence(run))));
+    if (run.verification?.command)
+      lines.push(theme.fg('dim', `Check: ${sanitizeTerminalLabel(run.verification.command)}`));
     lines.push(theme.fg('dim', short(sanitizeTerminalLabel(run.promptPreview ?? ''), Math.max(20, contentWidth))));
     if (run.error) lines.push(theme.fg('error', `error: ${short(sanitizeTerminalLabel(run.error), 200)}`));
     lines.push(theme.fg('borderMuted', '─'.repeat(Math.max(1, contentWidth))));
@@ -758,6 +783,7 @@ interface PatchEntry {
   patchPath: string;
   parsed: ParsedPatch;
   stamp: 'clean' | 'conflicts' | 'stale';
+  coverage: string;
   promptPreview: string;
   agent?: string | undefined;
   changedFiles: number;
@@ -825,19 +851,23 @@ async function collectPatches(pi: ExtensionAPI, cwd: string, state: PatchState):
   for (const a of readRunArtifacts(root)) artifacts.set(a.runId, a);
   const candidates = selectPendingPatches(files, artifacts, state.decisions);
   const entries = await mapLimit(candidates, PATCH_CHECK_CONCURRENCY, async ({ runId, patchPath, run }) => {
-    let diff: string;
+    let diff: Buffer;
     try {
-      diff = fs.readFileSync(patchPath, 'utf8');
+      diff = fs.readFileSync(patchPath);
     } catch {
       return undefined;
     }
-    const parsed = parseUnifiedDiff(diff);
+    const parsed = parseUnifiedDiff(diff.toString('utf8'));
     const stamp = await stampPatch(pi, cwd, parsed, patchPath);
     const entry: PatchEntry = {
       runId,
       patchPath,
       parsed,
       stamp,
+      coverage:
+        run?.verification?.exportSha256 === createHash('sha256').update(diff).digest('hex')
+          ? sanitizeTerminalLabel(runEvidence(run))
+          : 'unverified',
       promptPreview: run?.promptPreview ?? '',
       agent: run?.agent,
       changedFiles: run?.worktree?.changedFiles ?? parsed.files.length,
@@ -930,13 +960,14 @@ class PatchesOverlay implements Component, Focusable {
     private readonly tui: TUI,
     private readonly pi: ExtensionAPI,
     private readonly cwd: string,
+    private readonly signal: AbortSignal,
     private readonly notify: (message: string, type?: 'info' | 'warning' | 'error') => void,
     private readonly close: () => void,
   ) {
     const items: SelectItem[] = patches.map((p) => ({
       value: p.patchPath,
       label: `${stampIcon(p.stamp, theme)} ${p.runId.slice(0, 8)}${p.agent ? ` ${theme.fg('dim', p.agent)}` : ''} ${diffstatLine(p.parsed, theme)}`,
-      description: `${p.stamp} · ${p.changedFiles} changed · ${relativeTime(p.startedAt)} · ${short(sanitizeTerminalLabel(p.promptPreview), 48)}`,
+      description: `${p.stamp} · ${p.coverage} · ${p.changedFiles} changed · ${relativeTime(p.startedAt)} · ${short(sanitizeTerminalLabel(p.promptPreview), 48)}`,
     }));
     this.list = new SelectList(items, Math.min(Math.max(items.length, 1), 12), getSelectListTheme());
     this.list.onSelect = (item) => {
@@ -996,11 +1027,19 @@ class PatchesOverlay implements Component, Focusable {
     if (this.diff?.patchPath === entry.patchPath) this.diff = null;
   }
 
+  private async apply(write: () => Promise<{ ok: boolean; message: string }>) {
+    try {
+      return await withWriters(this.cwd, this.signal, async () => {}, write);
+    } catch (error) {
+      return { ok: false, message: String(error) };
+    }
+  }
+
   private async applyWhole(entry: PatchEntry): Promise<void> {
     this.busy = true;
     this.status = `applying ${entry.runId.slice(0, 8)}…`;
     this.tui.requestRender();
-    const res = await applyWholePatch(this.pi, this.cwd, entry.patchPath);
+    const res = await this.apply(() => applyWholePatch(this.pi, this.cwd, entry.patchPath));
     this.busy = false;
     if (res.ok) {
       this.setDecision(entry, 'applied');
@@ -1025,7 +1064,7 @@ class PatchesOverlay implements Component, Focusable {
     this.busy = true;
     this.status = `applying hunk ${this.focusedHunk + 1}…`;
     this.tui.requestRender();
-    const res = await applySingleHunk(this.pi, this.cwd, entry.parsed, hunk);
+    const res = await this.apply(() => applySingleHunk(this.pi, this.cwd, entry.parsed, hunk));
     this.busy = false;
     if (res.ok) {
       this.status = `applied hunk ${this.focusedHunk + 1} of ${entry.parsed.hunks.length}`;
@@ -1042,7 +1081,7 @@ class PatchesOverlay implements Component, Focusable {
     const items: SelectItem[] = this.patches.map((p) => ({
       value: p.patchPath,
       label: `${stampIcon(p.stamp, this.theme)} ${p.runId.slice(0, 8)}${p.agent ? ` ${this.theme.fg('dim', p.agent)}` : ''} ${diffstatLine(p.parsed, this.theme)}`,
-      description: `${p.stamp} · ${p.changedFiles} changed · ${relativeTime(p.startedAt)} · ${short(sanitizeTerminalLabel(p.promptPreview), 48)}`,
+      description: `${p.stamp} · ${p.coverage} · ${p.changedFiles} changed · ${relativeTime(p.startedAt)} · ${short(sanitizeTerminalLabel(p.promptPreview), 48)}`,
     }));
     this.list = new SelectList(items, Math.min(Math.max(items.length, 1), 12), getSelectListTheme());
     this.list.onSelect = (item) => {
@@ -1213,14 +1252,22 @@ function startCancellable(
     if (toolSignal.aborted) controller.abort();
     else toolSignal.addEventListener('abort', onToolAbort, { once: true });
   }
-  const { runId, done } = start(controller.signal);
+  let started: ReturnType<typeof start>;
+  try {
+    started = start(controller.signal);
+  } catch (error) {
+    toolSignal?.removeEventListener('abort', onToolAbort);
+    throw error;
+  }
+  const { runId, done } = started;
   cancellables.set(runId, controller);
   inFlight.add(done);
-  void done.finally(() => {
+  const cleanup = () => {
     cancellables.delete(runId);
     inFlight.delete(done);
     toolSignal?.removeEventListener('abort', onToolAbort);
-  });
+  };
+  void done.then(cleanup, cleanup);
   // Attach the runId so callers can report it without racing the registry.
   return Object.assign(done, { runId }) as Promise<SpawnResult>;
 }
@@ -1342,6 +1389,12 @@ async function dispatchInline(
   runtime: SubagentRuntime,
   spec: TaskSpec,
 ): Promise<void> {
+  // Inline syntax carries no shared-write consent, including on /again.
+  const refusal = planDispatch([spec], new Map()).refused[0];
+  if (refusal) {
+    ctx.ui.notify(`Refused ${spec.agent ?? 'inline task'}: ${refusal.error} Use dispatch for shared writes.`, 'error');
+    return;
+  }
   const parentSession = ctx.sessionManager?.getSessionFile();
   const task: TaskProgress = { label: spec.agent ?? short(spec.task, 40), status: 'pending' };
   if (spec.model) task.model = spec.model;
@@ -1392,6 +1445,7 @@ async function dispatchInline(
   }
 
   task.doneAt = Date.now();
+  task.evidence = runEvidence(result);
   task.tokens = result.usage;
   if (result.ok) {
     task.status = 'done';
@@ -1407,7 +1461,12 @@ async function dispatchInline(
     ? `## ${task.label} — ${formatSeconds(task.startedAt, task.doneAt)}${formatTokens(result.usage)}\n\n${result.text.slice(0, MAX_TASK_OUTPUT_CHARS)}`
     : `## ✗ ${task.label} — ${result.kind} (${formatSeconds(task.startedAt, task.doneAt)})\n\n${result.error}${result.text ? `\n\nPartial output:\n${result.text.slice(0, 1000)}` : ''}`;
   try {
-    pi.sendMessage({ customType: 'subagents:inline', content, display: true, details });
+    pi.sendMessage({
+      customType: 'subagents:inline',
+      content: [task.evidence, content].filter(Boolean).join('\n'),
+      display: true,
+      details,
+    });
   } catch {
     // sending into a dying session is best-effort
   }
@@ -1424,26 +1483,57 @@ async function dispatchInline(
   }
 }
 
+// Only the user's agent directory can define executable checks.
+function verificationCommands(): Record<string, string> {
+  try {
+    const file = path.join(getAgentDir(), 'configs', 'subagents.json');
+    const checks = JSON.parse(fs.readFileSync(file, 'utf8')).verificationCommands;
+    if (checks && typeof checks === 'object' && !Array.isArray(checks)) {
+      return Object.fromEntries(
+        Object.entries(checks).filter(
+          ([key, value]) =>
+            /^[\w-]{1,64}$/.test(key) && typeof value === 'string' && value.trim() && value.length <= 8192,
+        ),
+      ) as Record<string, string>;
+    }
+  } catch {
+    /* Absent or invalid verification config grants nothing. */
+  }
+  return {};
+}
+
 export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = {}) {
   // shared loads natively and can't see pi's module aliases; hand it this pi.
   bindPiSdk(piSdk);
   // Children share the parent session's model registry and default model.
   let parentCtx: ExtensionContext | undefined;
+  const configured = verificationCommands();
+  const trustedBash = (ctx: ExtensionContext) =>
+    ctx.isProjectTrusted?.() === true &&
+    pi.getActiveTools().includes('bash') &&
+    pi.getAllTools().some((t) => t.name === 'bash' && t.sourceInfo.source === 'builtin');
   const runtime = createSubagentRuntime({
     namespace: 'subagents',
     artifactsDir: artifactsRoot(),
     parent: () => parentCtx,
     appendUsage: (record) => pi.appendUsage?.(record),
+    onStorageWarning: (message) => parentCtx?.ui.notify(message, 'warning'),
+    resolveVerification(name, cwd) {
+      if (!parentCtx || parentCtx.cwd !== cwd || !trustedBash(parentCtx) || !Object.hasOwn(configured, name)) return;
+      const command = configured[name];
+      return command === verificationCommands()[name] ? command : undefined;
+    },
     ...(options.extensionPaths !== undefined ? { extensionPaths: options.extensionPaths } : {}),
   });
   const extraProfileDirs = options.profileDirs ?? [];
+  let lifetime = new AbortController();
 
   // Soft profile resolution for `&<name>` / `/again`: a matching profile is
   // applied; a non-matching name stays a plain label (back-compat with
   // `&scout`-style ad-hoc labels).
   const resolveInlineSpec = (ctx: ExtensionContext, spec: TaskSpec): TaskSpec => {
     if (!spec.agent) return spec;
-    const discovered = loadProfiles(ctx.cwd, extraProfileDirs);
+    const discovered = loadProfiles(ctx, extraProfileDirs);
     if (!discovered.profiles.has(spec.agent)) {
       if (discovered.profiles.size > 0 && ctx.hasUI) {
         ctx.ui.notify(`No profile '${spec.agent}' — running as a plain label`, 'info');
@@ -1463,8 +1553,8 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
 
   pi.on('session_start', (_event, ctx) => {
     parentCtx = ctx;
-    // The catalog in dispatch's description reflects this session's cwd.
-    const catalog = profileCatalogLine(loadProfiles(ctx.cwd, extraProfileDirs).profiles);
+    if (lifetime.signal.aborted) lifetime = new AbortController();
+    const catalog = profileCatalogLine(loadProfiles(ctx, extraProfileDirs).profiles);
     if (catalog !== registeredCatalog) registerDispatch(catalog);
     declareUnlessSearchable(pi, ['fleet']);
     if (!ctx.hasUI) return;
@@ -1481,19 +1571,43 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     // or reloading cut off, from their transcripts, as background runs.
     const sessionFile = statusParentSession;
     if (!sessionFile) return;
-    const interrupted = readRunArtifacts(artifactsRoot()).filter(
-      (run) => run.namespace === runtime.namespace && run.interrupted && run.ownerSession === sessionFile,
-    );
+    const interrupted = readRunArtifacts(artifactsRoot()).filter((run) => {
+      if (run.namespace !== runtime.namespace || !run.interrupted || run.ownerSession !== sessionFile) return false;
+      const opts = run.resume as ManagedOptions | undefined;
+      if (opts?.projectProfile && (opts.cwd !== ctx.cwd || ctx.isProjectTrusted?.() !== true)) {
+        ctx.ui.notify(`Cannot resume ${run.runId.slice(0, 8)}: original project profile is not trusted.`, 'warning');
+        return false;
+      }
+      return true;
+    });
     if (interrupted.length === 0) return;
     widgetUi = ctx.ui;
-    for (const run of interrupted) {
+    // Admit interrupted writers before any fresh readers from this same batch.
+    const fresh = (run: RunArtifact) => (run.resume as ManagedOptions | undefined)?.freshVerifier === true;
+    for (const run of interrupted.sort((a, b) => Number(fresh(a)) - Number(fresh(b)))) {
       // Drop any legacy per-run extensionPaths from disk so host extensions always resolve fresh.
       let resumable = run;
       if (run.resume?.extensionPaths !== undefined) {
         const { extensionPaths: _, ...resume } = run.resume;
         resumable = { ...run, resume };
       }
-      const done = startCancellable((signal) => runtime.resumeDetached(resumable, { signal }));
+      const resume = async (signal: AbortSignal) => {
+        const start = () => runtime.resumeDetached(resumable, { signal }).done;
+        const opts = resumable.resume;
+        if (!opts || opts.worktree) return start();
+        const cwd = opts.cwd ?? ctx.cwd;
+        // Missing tools on a legacy resume mean SDK defaults, not our read-only list.
+        if (!opts.tools || wantsTreeMutation(opts)) return withWriters(cwd, signal, async () => {}, start);
+        if (!fresh(run)) return start();
+        const release = await acquireVerifier(cwd, signal);
+        try {
+          signal.throwIfAborted();
+          return await start();
+        } finally {
+          release();
+        }
+      };
+      const done = startCancellable((signal) => ({ runId: run.runId, done: resume(signal) }));
       watchBackground(pi, run.runId, run.agent ?? short(run.promptPreview, 40), done, true);
     }
     ctx.ui.notify(
@@ -1512,6 +1626,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
   // that skips this handler is caught on the next host startup by
   // sweepRunArtifactsOnce, which marks the same runs interrupted.
   pi.on('session_shutdown', async () => {
+    lifetime.abort(HOST_EXIT);
     if (statusTimer) {
       clearInterval(statusTimer);
       statusTimer = undefined;
@@ -1552,7 +1667,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         'extensions/skills/context files) with a read-only tool allowlist unless overridden, and',
         'returns its final answer. Children cannot spawn children. Not for trivial questions or',
         'sequential work — dispatch only when tasks are independent and parallel.',
-        'Tasks whose tools include edit, write, or bash mutate the shared working tree: they require',
+        'Set freshVerifier: true for a read-only check after shared writers. Tools outside read/grep/find/ls require',
         'allowTreeMutation: true and run sequentially after the parallel batch. Prefer worktree: true',
         'for builders instead — isolated worktrees stay parallel and hand off a patch for central integration.',
         'A task may name a profile — a persona file bundling a skill basket, tool allowlist, model, and',
@@ -1567,7 +1682,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         'Children default to read-only tools (read, grep, find, ls). Pass tools explicitly for builders.',
         'Prefer profile: "<name>" when a defined profile matches the work — it attaches the persona\'s skills, tools, and prompt.',
         'Set background: true for long-running tasks; the result arrives as a message when the child finishes (starting a turn if idle), so do other work or end the turn instead of polling fleet.',
-        'Tasks with edit/write/bash tools need allowTreeMutation: true and serialize after the parallel batch — or set worktree: true to isolate them and keep them parallel.',
+        'Tools outside read/grep/find/ls need allowTreeMutation: true and serialize after the parallel batch — or set worktree: true to isolate them and keep them parallel.',
       ],
       parameters: Type.Object({
         tasks: Type.Array(
@@ -1597,10 +1712,23 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
             background: Type.Optional(
               Type.Boolean({ description: 'Run detached; the result arrives as a message when the child finishes' }),
             ),
+            verification: Type.Optional(
+              Type.String({
+                pattern: '^[A-Za-z0-9_-]{1,64}$',
+                description:
+                  'Named check from user configs/subagents.json. Requires a trusted project, worktree: true and explicit bash in tools. Never pass shell text.',
+              }),
+            ),
+            freshVerifier: Type.Optional(
+              Type.Boolean({
+                description:
+                  'Shared read-only check: wait for admitted shared writers and block later writers until completion. Not inferred from agent names.',
+              }),
+            ),
             allowTreeMutation: Type.Optional(
               Type.Boolean({
                 description:
-                  'Required when tools include edit/write/bash; such tasks run sequentially after the parallel batch',
+                  'Required for shared tools outside read/grep/find/ls; such tasks serialize after the parallel batch',
               }),
             ),
             worktree: Type.Optional(
@@ -1637,11 +1765,11 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         const profileFailures = new Map<TaskSpec, string>();
         const profileWarnings: string[] = [];
         let specs = rawSpecs;
-        if (rawSpecs.some((spec) => spec.profile)) {
-          const discovered = loadProfiles(ctx.cwd, extraProfileDirs);
+        if (rawSpecs.some((spec) => spec.profile !== undefined)) {
+          const discovered = loadProfiles(ctx, extraProfileDirs);
           const registry = skillRegistry(pi);
           specs = rawSpecs.map((raw) => {
-            if (!raw.profile) return raw;
+            if (raw.profile === undefined) return raw;
             const merged = mergeProfile(raw, discovered, registry);
             if (!merged.ok) {
               profileFailures.set(raw, merged.error);
@@ -1656,11 +1784,25 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
           });
         }
 
+        for (const [i, spec] of specs.entries()) {
+          if (spec.verification === undefined || profileFailures.has(spec)) continue;
+          if (
+            !spec.worktree ||
+            !rawSpecs[i]?.tools?.includes('bash') ||
+            !trustedBash(ctx) ||
+            !Object.hasOwn(configured, spec.verification)
+          ) {
+            profileFailures.set(
+              spec,
+              'Verification needs a trusted checkout, an enabled host bash tool, worktree: true, explicitly requested bash and a named user-configured check.',
+            );
+          }
+        }
         if (ctx.hasUI) widgetUi = ctx.ui;
 
         // Owning pi session file path, for parentSession linkage on the
         // dual-written standard session JSONL mirror. undefined in print /
-        // in-memory hosts — the mirror is still written, just unparented.
+        // in-memory hosts use a non-resumable, in-memory child transcript.
         const parentSession = ctx.sessionManager?.getSessionFile();
 
         const progress = new Map<TaskSpec, TaskProgress>();
@@ -1680,10 +1822,11 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
             details,
           });
         };
-        emit();
 
         const settle = (task: TaskProgress, result: SpawnResult) => {
           task.doneAt = Date.now();
+          task.runId = result.runId;
+          task.evidence = runEvidence(result);
           task.tokens = result.usage;
           if (result.ok) {
             task.status = 'done';
@@ -1696,30 +1839,29 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         };
 
         const lines: string[] = [];
+        if (!parentSession && !ctx.hasUI)
+          lines.push('No persistent parent session; child transcripts will not be saved.');
         if (profileWarnings.length > 0) {
           lines.push(profileWarnings.map((w) => `> ⚠ ${w}`).join('\n'));
         }
 
         // Refuse undeclared tree-mutating tasks outright; declared ones serialize after the parallel batch.
-        const { refused, background, foreground, mutating } = planDispatch(specs, profileFailures);
-        for (const { spec, reason, error } of refused) {
+        const { refused, background, foreground, mutating, verifiers } = planDispatch(specs, profileFailures);
+        const stop = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+        for (const { spec, error } of refused) {
           const task = progress.get(spec)!;
           task.status = 'error';
           task.error = error;
           task.doneAt = Date.now();
-          lines.push(
-            reason === 'profile'
-              ? `## ✗ ${task.label} — refused\n\n${error}`
-              : `## ✗ ${task.label} — refused\n\nTools include edit/write/bash, which mutate the shared working tree. Resubmit with allowTreeMutation: true (the task will run sequentially, after the parallel batch).`,
-          );
+          lines.push(`## ✗ ${task.label} — refused\n\n${error}`);
         }
-        emit();
 
-        for (const spec of background) {
+        const detach = (spec: TaskSpec, release?: () => void) => {
           const task = progress.get(spec)!;
           // Deliberately no tool signal for background runs: pi may abort tool
           // signals after execute returns, which would kill the child.
           const done = spawnCancellable(runtime, toSpawnOptions(spec, ctx.cwd, parentSession), undefined);
+          if (release) void done.then(release, release);
           const runId = (done as Promise<SpawnResult> & { runId: string }).runId;
           task.status = 'background';
           task.runId = runId;
@@ -1728,50 +1870,10 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
             `⏳ ${task.label} — background run ${runId.slice(0, 8)} (its result arrives as a message when it finishes)`,
           );
           watchBackground(pi, runId, task.label, done);
-          emit();
-        }
+        };
 
-        if (foreground.length > 0) {
-          const results = await Promise.all(
-            foreground.map(async (spec) => {
-              const task = progress.get(spec)!;
-              task.status = 'working';
-              task.startedAt = Date.now();
-              emit();
-              const result = await spawnCancellable(
-                runtime,
-                {
-                  ...toSpawnOptions(spec, ctx.cwd, parentSession),
-                  onUsage: (usage) => {
-                    task.tokens = usage;
-                    emit();
-                  },
-                },
-                signal ?? undefined,
-              );
-              settle(task, result);
-              emit();
-              return result;
-            }),
-          );
-          for (let i = 0; i < results.length; i++) {
-            const result = results[i]!;
-            const label = progress.get(foreground[i]!)!.label;
-            if (result.ok) {
-              lines.push(
-                `## ✓ ${label} — ${formatSeconds(0, result.durationMs)}${formatTokens(result.usage)}\n\n${result.text.slice(0, MAX_TASK_OUTPUT_CHARS)}`,
-              );
-            } else {
-              lines.push(
-                `## ✗ ${label} — ${result.kind} (${formatSeconds(0, result.durationMs)})\n\n${result.error}${result.text ? `\n\nPartial output:\n${result.text.slice(0, 1000)}` : ''}`,
-              );
-            }
-          }
-        }
-
-        // Tree-mutating tasks run strictly sequentially, after the parallel batch, so they never
-        // stomp the working tree concurrently with each other or with read-only children.
-        for (const spec of mutating) {
+        const run = async (spec: TaskSpec) => {
+          stop.throwIfAborted();
           const task = progress.get(spec)!;
           task.status = 'working';
           task.startedAt = Date.now();
@@ -1789,20 +1891,46 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
           );
           settle(task, result);
           emit();
-          if (result.ok) {
-            lines.push(
-              `## ✓ ${task.label} — ${formatSeconds(0, result.durationMs)}${formatTokens(result.usage)}\n\n${result.text.slice(0, MAX_TASK_OUTPUT_CHARS)}`,
-            );
-          } else {
-            lines.push(
-              `## ✗ ${task.label} — ${result.kind} (${formatSeconds(0, result.durationMs)})\n\n${result.error}${result.text ? `\n\nPartial output:\n${result.text.slice(0, 1000)}` : ''}`,
-            );
-          }
-        }
+          const summary = result.ok
+            ? `## ✓ ${task.label} — ${formatSeconds(0, result.durationMs)}${formatTokens(result.usage)}\n\n${result.text.slice(0, MAX_TASK_OUTPUT_CHARS)}`
+            : `## ✗ ${task.label} — ${result.kind} (${formatSeconds(0, result.durationMs)})\n\n${result.error}${result.text ? `\n\nPartial output:\n${result.text.slice(0, 1000)}` : ''}`;
+          return [task.evidence, summary].filter(Boolean).join('\n');
+        };
 
-        details.settled = true;
-        liveDispatches.delete(toolCallId);
-        return toolResult(lines.join('\n\n'), details);
+        const parallel = async () => {
+          emit();
+          for (const spec of background) {
+            stop.throwIfAborted();
+            detach(spec);
+            emit();
+          }
+          lines.push(...(await Promise.all(foreground.map(run))));
+        };
+        const verify = async (spec: TaskSpec) => {
+          let release: (() => void) | undefined = await acquireVerifier(ctx.cwd, stop);
+          try {
+            stop.throwIfAborted();
+            if (spec.background) {
+              detach(spec, release);
+              release = undefined; // detached completion now owns the lease
+              emit();
+            } else lines.push(await run(spec));
+          } finally {
+            release?.();
+          }
+        };
+        try {
+          if (mutating.length) {
+            await withWriters(ctx.cwd, stop, parallel, async () => {
+              for (const spec of mutating) lines.push(await run(spec));
+            });
+          } else await parallel();
+          await Promise.all(verifiers.map(verify));
+          return toolResult(lines.join('\n\n'), details);
+        } finally {
+          details.settled = true;
+          liveDispatches.delete(toolCallId);
+        }
       },
 
       renderCall(args, theme, ctx) {
@@ -1918,8 +2046,15 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       const text = [
         formatRunLine(run),
         run.error ? `error: ${run.error}` : undefined,
+        run.verification
+          ? `check: ${run.verification.command} · exit: ${run.verification.exitCode ?? 'none'} · base: ${run.verification.baseCommit} · input: ${run.verification.inputSha256 ?? 'none'} · export: ${run.verification.exportSha256 ?? 'none'}`
+          : undefined,
+        run.verification?.recoveryPath ? `original patch: ${run.verification.recoveryPath}` : undefined,
+        run.endedAt && run.storage
+          ? `storage: report ${run.storage.report}, transcript ${run.storage.transcript}${run.storage.patch ? ', patch ' + run.storage.patch : ''}`
+          : undefined,
         run.worktree
-          ? `worktree: ${run.worktree.path}${run.worktree.patchPath ? ` · patch: ${run.worktree.patchPath} (${run.worktree.changedFiles ?? 0} files)` : ' · no changes'}`
+          ? `worktree: ${run.worktree.path}${run.worktree.patchPath ? ` · patch: ${run.worktree.patchPath} (${run.worktree.changedFiles ?? 0} files)` : run.storage?.patch === 'empty' ? ' · no changes' : run.endedAt ? ' · export unavailable' : ' · export pending'}`
           : undefined,
         run.sessionFile ? `session: ${run.sessionFile} (pi /resume, /tree, --fork)` : undefined,
         run.transcript && run.transcript.length > 0
@@ -1938,9 +2073,22 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
   });
 
   pi.registerCommand('fleet', {
-    description: 'Show active subagents for this session; pass `all` for persisted machine-wide history',
+    description: 'Show active subagents, `all` for history, or `freshness <runId>` to compare a verified export',
     handler: async (args, ctx) => {
       const query = args.trim();
+      if (query.startsWith('freshness ')) {
+        const id = query.slice('freshness '.length).trim();
+        const run = collectFleet(runtime.listRuns()).find((r) => r.runId === id);
+        const receipt = run?.verification;
+        const state =
+          receipt && trustedBash(ctx) && pi.getActiveTools().includes('read')
+            ? compareHandoff(ctx.cwd, receipt)
+            : 'unknown';
+        const message = `Git export: ${state}. Historical: ${run && receipt ? runEvidence(run) : 'no exact receipt'}. No check was rerun.`;
+        if (ctx.hasUI) ctx.ui.notify(sanitizeTerminalLabel(message), state === 'same-snapshot' ? 'info' : 'warning');
+        else postText(pi, message);
+        return;
+      }
       const scope: FleetScope = query === 'all' || (query !== '' && query !== 'current') ? 'all' : 'current';
       const parentSession = ctx.sessionManager.getSessionFile();
       const runs = collectFleetForScope(runtime, scope, parentSession);
@@ -2018,7 +2166,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
             : pending
                 .map(
                   (p) =>
-                    `- ${p.runId.slice(0, 8)} [${p.stamp}] +${p.parsed.totalAdded} -${p.parsed.totalRemoved} · ${short(p.promptPreview, 60)}`,
+                    `- ${p.runId.slice(0, 8)} [${p.stamp} · ${p.coverage}] +${p.parsed.totalAdded} -${p.parsed.totalRemoved} · ${short(p.promptPreview, 60)}`,
                 )
                 .join('\n'),
         );
@@ -2038,6 +2186,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
             tui,
             pi,
             ctx.cwd,
+            lifetime.signal,
             (m, t) => ctx.ui.notify(m, t),
             () => done(undefined),
           );

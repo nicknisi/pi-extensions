@@ -214,6 +214,11 @@ describe('applyProfile', () => {
     expect(merged.tools).toEqual(['read', 'grep', 'find', 'ls']);
   });
 
+  it('does not expand a deliberately empty or filtered list into default readers', () => {
+    for (const tools of [[], ['bash']])
+      expect(applyProfile({ agent: 'reader' }, profile({ tools }), [])).toMatchObject({ tools: [] });
+  });
+
   it('keeps inherited bash when mutation is isolated or allowed', () => {
     const explorer = profile({ tools: ['read', 'bash', 'grep', 'find', 'ls'] });
     const isolated: Spec = { task: 'search', worktree: true };

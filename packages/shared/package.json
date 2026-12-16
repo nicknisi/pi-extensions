@@ -19,6 +19,7 @@
     "index.ts",
     "subagents.ts",
     "subagents-dir.ts",
+    "child-resume.ts",
     "worktree.ts",
     "patches.ts",
     "workflow.ts",

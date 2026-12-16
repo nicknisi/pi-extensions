@@ -13,6 +13,21 @@ describe('wantsTreeMutation', () => {
 });
 
 describe('planDispatch', () => {
+  it('treats unknown tools conservatively and reserves fresh checks only by explicit flag', () => {
+    const extension = { tools: ['custom'] };
+    const writer = { ...extension, allowTreeMutation: true };
+    const isolated = { ...extension, worktree: true };
+    const fresh = { freshVerifier: true, background: true };
+    const conflicting = { ...writer, freshVerifier: true };
+    const plain = { freshVerifier: false, agent: 'verifier' };
+    const plan = planDispatch([extension, writer, isolated, fresh, conflicting, plain], new Map());
+    expect(plan.refused.map((entry) => entry.spec)).toEqual([extension, conflicting]);
+    expect(plan.foreground).toEqual([isolated, plain]);
+    expect(plan.mutating).toEqual([writer]);
+    expect(plan.verifiers).toEqual([fresh]);
+    expect(plan.background).toEqual([]);
+  });
+
   it('partitions refused, background, foreground, and mutating tasks', () => {
     const readOnly: Spec = { task: 'read' };
     const bg: Spec = { task: 'bg', background: true };

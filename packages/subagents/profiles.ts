@@ -295,7 +295,7 @@ export function applyProfile<T extends ProfileTaskFields>(spec: T, profile: Agen
       !profile.tools.some((tool) => tool === 'edit' || tool === 'write')
         ? profile.tools.filter((tool) => tool !== 'bash')
         : profile.tools;
-    if (tools.length > 0) merged.tools = tools;
+    merged.tools = tools;
   }
   if (skillPaths.length > 0) merged.skillPaths = skillPaths;
   if (merged.systemPrompt === undefined && profile.prompt !== '') {

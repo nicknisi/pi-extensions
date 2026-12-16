@@ -1,4 +1,21 @@
-import type { SpawnResult } from '@nicknisi/pi-shared';
+import type { RunStorage, SpawnResult, Verification } from '@nicknisi/pi-shared';
+
+/** Keep runtime evidence separate from (and ahead of) clipped worker prose. */
+export function runEvidence({
+  verification,
+  storage,
+}: {
+  verification?: Verification | undefined;
+  storage?: RunStorage | undefined;
+}): string {
+  const lines: string[] = [];
+  if (verification) lines.push(`Check ${verification.outcome} · export ${verification.verdict}`);
+  if (storage) {
+    const issues = Object.entries(storage).filter(([, state]) => state === 'unavailable' || state === 'partial');
+    if (issues.length) lines.push(`Storage: ${issues.map(([key, state]) => `${key} ${state}`).join(', ')}`);
+  }
+  return lines.join(' · ');
+}
 
 /** How much of a child's answer reaches the model, for foreground results and background notices alike. */
 export const MAX_TASK_OUTPUT_CHARS = 4000;
@@ -19,12 +36,23 @@ export function backgroundNotice(
   result: SpawnResult,
   { resumed, stopped }: { resumed: boolean; stopped: boolean },
 ) {
-  const name = `${resumed ? 'Resumed' : 'Background'} subagent ${runId.slice(0, 8)} (${label})`;
+  const evidence = runEvidence(result);
+  const name = `${evidence ? `${evidence}\n` : ''}${resumed ? 'Resumed' : 'Background'} subagent ${runId.slice(0, 8)} (${label})`;
   const content = result.ok
     ? `${name} completed\n\n${result.text.slice(0, MAX_TASK_OUTPUT_CHARS)}`
     : `${name} failed: ${result.error}${result.text ? `\n\nPartial output:\n${result.text.slice(0, 1000)}` : ''}`;
   return {
-    message: { customType: 'subagents:background', content, display: true, details: { runId, ok: result.ok } },
+    message: {
+      customType: 'subagents:background',
+      content,
+      display: true,
+      details: {
+        runId,
+        ok: result.ok,
+        ...(result.verification && { verification: result.verification }),
+        ...(result.storage && { storage: result.storage }),
+      },
+    },
     options: resumed || stopped ? {} : { triggerTurn: true, deliverAs: 'steer' as const },
   };
 }

@@ -68,6 +68,23 @@ A run that was resumed after the session reopened (see **Durable runs**) posts t
 
 Pass `fork: true` on a `dispatch` task when the child genuinely needs the current conversation history instead of starting fresh. The child forks the parent's active `/tree` branch (persisted via `SessionManager.forkFrom` when the session is saved, or in-memory in `--no-session` hosts), keeps its own hermetic tool allowlist and `worktree` isolation, and reports only its own answer and token/cost usage. Leave it off for self-contained tasks to avoid paying for parent context tokens.
 
+### Shared writes and fresh verification
+
+After applying profile defaults, only `read`, `grep`, `find` and `ls` are assumed read-only. Any other tool (including `bash` or an unfamiliar extension tool) requires `allowTreeMutation: true` on the dispatch task or `worktree: true`. A profile cannot grant shared-write consent. `&` and `/again` have no consent flag, so they refuse shared writers before launch. Use a worktree profile for inline builders.
+
+```json
+{
+  "tasks": [
+    { "task": "Inspect the updated parser", "freshVerifier": true },
+    { "task": "Fix the parser", "tools": ["read", "edit"], "allowTreeMutation": true }
+  ]
+}
+```
+
+Shared writers run one at a time after their call's foreground parallel batch, even when marked `background`. A shared read-only task with `freshVerifier: true` waits for **all admitted shared writers** on that checkout, including writers in other calls still running their parallel batch. Later writers wait until live fresh checks finish, even for detached checks. Fresh checks may run together. This orders completion, not success: inspect writer errors too. A fresh shared check cannot request mutating tools. Labels and profiles named `verifier` do not opt in; ordinary readers and isolated worktree tasks stay independent. Worktrees start at `HEAD`, not the shared edits, so `freshVerifier` does not apply to them.
+
+Coordination covers this extension's managed children in one host process, including resumed writers and runs carrying the fresh flag. It is not a filesystem lock against other processes, parent edits or manual patch application.
+
 ### Worktree isolation
 
 Builder tasks should prefer `worktree: true` over `allowTreeMutation: true`:
@@ -86,9 +103,33 @@ Builder tasks should prefer `worktree: true` over `allowTreeMutation: true`:
 
 The child runs in a detached worktree at `~/.pi/agent/subagent-worktrees/<runId>` from current `HEAD`. Its writes never touch your working tree, mutating tools stay **parallel** (no `allowTreeMutation`, no serialization), and on completion the full change set — **including new untracked files** — is captured as an untruncated patch at `~/.pi/agent/subagent-runs/subagents/<runId>.patch`. Integration is your call (the central-integrator pattern): inspect the patch, `git apply` what you want. `fleet` `action: 'result'` shows the worktree path, patch path, and changed-file count. Fails fast if the cwd isn't a git repo.
 
+#### Optional worktree verification
+
+The export includes commits made by the builder as well as staged, unstaged, untracked and binary changes. Its base is the commit at **launch**, not the child's final HEAD.
+
+Verification is off by default. Only the user can define named checks in `~/.pi/agent/configs/subagents.json` (or the active agent directory). Reload Pi after edits. For example:
+
+```json
+{ "verificationCommands": { "types": "pnpm typecheck" } }
+```
+
+Request it explicitly on a task:
+
+```json
+{
+  "tasks": [{ "task": "Fix the parser", "worktree": true, "tools": ["read", "edit", "bash"], "verification": "types" }]
+}
+```
+
+Names use letters, digits, underscores or hyphens (1 to 64 characters). Use a foreground Bash command of at most 8192 characters, not a service. The command runs directly under the host account in the isolated checkout with a 60-second deadline. Only configure checks you trust to execute on child-edited code. The checkout needs its own dependencies. A worktree isolates edits, not secrets or network access. A trusted project and active built-in bash in both sessions are required. Project files cannot define checks and inherited profile tools alone cannot authorize one.
+
+The runtime records command outcome separately from patch coverage. `same-patch` means a check exited successfully and the exported Git bytes match its input. `recheck-required` means the export changed during the check. `unverified` means the check did not establish coverage (including no real edit). A requested check without `same-patch` is not a successful dispatch. Inspect the original recovery path when the check rewrote or removed the delta. No check can certify the correctness of the tests themselves.
+
+Use `fleet { action: "result", runId: "..." }` for the hashes and storage status. `/fleet freshness <full-run-id>` compares the current trusted checkout root and HEAD with a recorded export without applying it or running the command. Requires active read and bash. Results are `same-snapshot`, `changed` or `unknown`. The historical verdict is independent of this comparison.
+
 #### `/patches` staging area
 
-Instead of hunting for `.patch` files by hand, run `/patches`. It scans every completed worktree run's patch alongside its run artifact, skips already-applied or discarded ones, pre-flights each remaining one **without applying** (`git apply --check`, up to 4 at a time), and stamps it:
+Instead of hunting for `.patch` files by hand, run `/patches`. It scans every completed worktree run's patch alongside its run artifact, skips already-applied or discarded ones, skips live and interrupted snapshots, pre-flights each remaining one **without applying** (`git apply --check`, up to 4 at a time), and stamps it:
 
 - `clean` — applies cleanly to the current tree.
 - `conflicts` — `--check` fails; the context no longer matches (inspect before applying).
@@ -96,14 +137,14 @@ Instead of hunting for `.patch` files by hand, run `/patches`. It scans every co
 
 Keys in the overlay: `↑↓` select, `Enter` applies the whole patch (`git apply --3way`), `e` expands the full diff with per-hunk navigation, `s` applies the focused hunk, `d` discards, `Esc` closes. Apply/discard decisions persist to `~/.pi/agent/subagent-patches/state.json`, so already-applied or discarded patches don't re-appear after restart.
 
-Cuts (honest): `s` applies a **single focused hunk** (reconstructed as a sub-patch with its file header and `git apply --3way`-ed); multi-hunk selection is not implemented. The full-diff view is capped at 2000 lines (truncated with a marker) so an enormous patch can't swamp the overlay. The pre-flight stamp is a heuristic: `stale` vs `conflicts` is decided by whether a modified target file still exists, not by a true base-commit comparison (the run record doesn't store the base commit).
+Cuts (honest): `s` applies a **single focused hunk** (reconstructed as a sub-patch with its file header and `git apply --3way`-ed); multi-hunk selection is not implemented. The full-diff view is capped at 2000 lines (truncated with a marker) so an enormous patch can't swamp the overlay. The pre-flight stamp is a heuristic: `stale` vs `conflicts` is decided by whether a modified target file still exists, not by a true base-commit comparison. The separate verification label refers to the complete historical export, never a selected hunk or the result of a three-way merge.
 
 #### Worktree cleanup policy
 
 - **Completed / failed / empty / schema-invalid runs** (the child finished): the worktree and its `.patch` are kept side-by-side under `~/.pi/agent/subagent-runs/subagents/` for a **7-day inspection window**, then removed together by the startup GC sweep (the `.json` artifact, the `.patch`, and the worktree itself). This is the "kept until artifact GC" window the fleet result view refers to.
-- **Cancelled runs** (Esc/interrupt or `fleet` `cancel`): the child did not complete, so no `.patch` is captured and the worktree is **removed immediately** — a cancel can never leak a detached worktree. The worktree path is dropped from the run record, so `/fleet` never advertises a path that no longer exists.
+- **Cancelled runs**: the runtime attempts to save the partial patch for recovery. It removes the checkout only after successful capture if the child hasn't advanced HEAD. A failed capture or a child commit keeps the checkout for inspection.
 - **Interrupted runs** (pi quits, reloads, switches session, or dies): the worktree is **kept** so the run can resume in it (see **Durable runs**). After a hard exit (SIGKILL, crash, power loss) the next host startup marks any `running`/`queued` record whose `hostPid` is no longer alive as interrupted. A ghost run with no resume record (another extension's run, or one from an in-memory session) is reaped as `aborted` and **its worktree is removed at reap time**. The 7-day age GC is the final backstop for both.
-- **Unclaimed `.patch` files**: a `.patch` only exists for a finished run that changed files, and is always a sibling of its `<runId>.json` artifact. It is removed exactly when its artifact is removed — either by the 7-day age GC, or never (if the artifact is still fresh). There is no code path that deletes an artifact but leaves its patch behind, and no code path that writes a patch without an artifact.
+- **Storage**: the result reports JSON report, session transcript and patch status independently. A partial report means output was clipped. Known storage problems trigger an advisory before inference. Recording can fail even after a successful preflight; a patch without a report carries no verification claim.
 
 #### Cascading cancellation
 
@@ -112,7 +153,7 @@ Esc/interrupt deterministically kills **all** running children — foreground an
 - **Foreground tasks** are aborted through the tool `signal` pi passes to `dispatch`'s `execute()`; the abort propagates to the child `AgentSession.abort()`.
 - **Background tasks** deliberately carry no tool signal (pi aborts tool signals once `execute()` returns, which would kill them prematurely), so they are tracked in a single live `runId → AbortController` registry. A `session_shutdown` handler (quit / reload / `/new` / `/resume` / `/fork`) walks that registry and stops every active run with the `HOST_EXIT` reason. That marks each one **interrupted** rather than cancelled, and the handler waits up to 5 s for them to record it. Quitting pi or replacing the session can't orphan a background run, and none of their work is lost.
 - The `fleet` tool's `cancel` action aborts a single run by runId prefix.
-- Worktree runs that are cancelled tear their worktree down immediately; interrupted runs keep theirs to resume in; completed runs keep theirs for the inspection window (see the cleanup policy above).
+- See the cleanup policy above for worktree recovery after cancellation.
 
 A hard `SIGKILL` of the host can't be intercepted from an extension: in-process children die instantly (they share the host's event loop), and their `running` records stay until the next host startup marks them interrupted.
 
@@ -123,9 +164,9 @@ Every dispatch run (tool, background, or inline `&`) owned by a saved pi session
 - **The transcript is written as the child runs.** The child's own session is a standard pi JSONL (see below), appended after every message, so a crash loses at most the reply in flight.
 - **Interruption is recorded, not treated as a cancel.** On quit/reload/session switch the run is marked `interrupted` (`/fleet all` shows `interrupted`); after a crash the next startup does the same. Its worktree is kept.
 - **Reopening the session resumes it.** On `session_start` the extension resumes every interrupted run that this session owns. Each one keeps its runId, model, tools, prompt, and worktree, and the child gets its transcript back plus _"You were interrupted… continue from where you left off"_. Pi fills in a placeholder result for any tool call that was in flight. Resumed runs show in the background widget and fleet like any background run. When one finishes, a `Resumed subagent <id> (<label>) completed` notice lands in the transcript with its answer, since the tool call that started it is gone. A run interrupted before its first reply starts over from its prompt.
-- **Cancel stays a cancel.** Esc and `fleet` `cancel` abort for good: no resume, worktree removed.
+- **Cancel stays a cancel.** Esc and `fleet` `cancel` abort for good: no automatic resume; see recovery rules above.
 
-Caveats: runs resume only when you reopen the **same** session (a `/fork` or new session doesn't inherit them), and only in an interactive or RPC session. Print mode (`pi -p`) never resumes. Resuming happens automatically with no opt-out; cancel an unwanted one from the fleet radar. A resumed run's timeout and turn/tool budgets start fresh. If the session is open in two pi processes at once, both can resume the same run.
+Caveats: runs resume only when you reopen the **same** session (a `/fork` or new session doesn't inherit them), and only in an interactive or RPC session. Print mode (`pi -p`) never resumes. Resuming happens automatically with no opt-out; cancel an unwanted one from the fleet radar. A resumed run's timeout and turn/tool budgets start fresh. A per-run lease prevents two processes from resuming the same child at once. Project profiles require continuing trust in the original checkout. A changed effective prompt, skill, tool selection or tool schema blocks the first request and preserves the transcript. Restore the matching configuration and reopen to retry. Older transcripts without a contract or worktrees without a saved identity need a fresh task; inspect old work before restarting.
 
 ## How it works
 
@@ -148,7 +189,7 @@ Compat caveats:
 
 Children are **hermetic by construction**: no user extensions, skills, prompt templates, themes, or `AGENTS.md` context load unless explicitly requested. Tool scoping is likewise by construction — a child receives exactly its allowlist, and no spawn capability exists as a tool, so children cannot recurse. The ecosystem recursion guard (`PI_SUBAGENT_DEPTH` / `PI_SUBAGENT_CHILD`) is honored: inside a pi-subagents child, spawns are refused.
 
-`spawn()` never rejects; results are a discriminated union (`ok | crashed | empty | schema_invalid | aborted`). See `packages/shared/README.md` for the full runtime API.
+`spawn()` never rejects; results are a discriminated union (`ok | crashed | empty | schema_invalid | aborted | stalled | verification_failed`). See `packages/shared/README.md` for the full runtime API.
 
 ### Models: children use the parent's registry
 
@@ -206,11 +247,11 @@ For compatibility with legacy read-only profiles, inherited `bash` is omitted wh
 
 **Discovery** (first-wins by name, highest precedence first):
 
-1. `<cwd>/.pi/agents/*.md` — project profiles
+1. `<cwd>/.pi/agents/*.md` — project profiles **only when `ctx.isProjectTrusted()` returns true**
 2. `~/.pi/agent/agents/*.md` — user profiles
 3. Host-provided extra dirs (`SubagentsOptions.profileDirs`) — e.g. a distribution's bundled defaults
 
-Dirs are rescanned on each dispatch, so edits apply without a restart. The tool _description_'s profile catalog is built for the session's cwd when the session starts (and on reload or session switch); edits made mid-session reach it on the next session start.
+Without affirmative trust, the catalog, `dispatch`, `&` and `/again` skip the project directory entirely: it cannot shadow user or bundled profiles. Dirs are rescanned on each dispatch, including `/again`, so edits and trust changes apply without a restart. The tool _description_'s profile catalog is built for the session's cwd when the session starts (and on reload or session switch); edits made mid-session reach it on the next session start.
 
 **Merge semantics:** explicit task fields win — call beats persona, persona beats defaults. `profile` on a dispatch task is strict: an unknown name refuses that task and lists the known profiles. The `&` prefix resolves softly: `&reviewer fix this` applies the `reviewer` profile when it exists and otherwise keeps the old plain-label behavior. `replace` applies only when the persona's own prompt is used.
 

@@ -20,7 +20,13 @@ import type { Api, Model, Provider } from '@earendil-works/pi-ai';
 import { ModelRegistry, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { subagentsDir } from './subagents-dir.js';
-import { createSubagentRuntime, HOST_EXIT, parentModelRuntime, readRunArtifacts } from './subagents.js';
+import {
+  childExtensions,
+  createSubagentRuntime,
+  HOST_EXIT,
+  parentModelRuntime,
+  readRunArtifacts,
+} from './subagents.js';
 import { runWorkflow } from './workflow.js';
 import { addWorktree, removeWorktree } from './worktree.js';
 
@@ -424,6 +430,295 @@ describe('durable runs', () => {
     expect(users[1]).toContain('interrupted');
     expect(JSON.stringify(entries.at(-1).message.content)).toContain('stub reply');
   });
+
+  it(
+    'rejects runtime drift before inference and preserves the saved transcript until a single compatible resume',
+    { timeout: 30_000 },
+    async () => {
+      const { registry, model } = await parentRegistry();
+      const artifactsDir = path.join(agentDir, 'runs');
+      const runtime = () =>
+        createSubagentRuntime({
+          namespace: 'contract',
+          artifactsDir,
+          parent: () => ({ modelRegistry: registry, model }),
+        });
+      const skill = path.join(agentDir, 'review', 'SKILL.md');
+      fs.mkdirSync(path.dirname(skill));
+      const instructions = '---\nname: review\ndescription: Review code\n---\nCheck the diff.';
+      fs.writeFileSync(skill, instructions);
+      let suffix = 'base';
+      let schema = { type: 'string', minLength: 1 };
+      childExtensions().set('contract-test', (pi) => {
+        pi.registerTool({
+          name: 'inspect_status',
+          label: 'Inspect',
+          description: 'Inspect status',
+          parameters: { type: 'object', properties: {} },
+          outputSchema: schema,
+          execute: async () => ({ content: [], details: {} }),
+        });
+        pi.on('before_agent_start', (e) => ({ systemPrompt: `${e.systemPrompt}\n${suffix}` }));
+      });
+      try {
+        const controller = new AbortController();
+        const first = await runtime().spawn({
+          prompt: 'review',
+          cwd: repo,
+          tools: ['inspect_status'],
+          skillPaths: [skill],
+          parentSession: path.join(repo, 'parent.jsonl'),
+          signal: controller.signal,
+          onUsage: () => controller.abort(HOST_EXIT),
+        });
+        const saved = () => readRunArtifacts(artifactsDir).find((r) => r.runId === first.runId)!;
+        expect(saved().interrupted).toBe(true);
+        const file = saved().sessionFile!;
+        const before = fs.readFileSync(file);
+        const requests = stub.requests.length;
+        async function refused(reason: string) {
+          const result = await runtime().resumeDetached(saved()).done;
+          expect(result).toMatchObject({ ok: false, error: expect.stringContaining(reason) });
+          expect(stub.requests).toHaveLength(requests);
+          expect(fs.readFileSync(file)).toEqual(before);
+          expect(saved().interrupted).toBe(true);
+        }
+        fs.writeFileSync(skill, instructions + ' Also review tests.');
+        await refused('skills');
+        fs.writeFileSync(skill, instructions);
+        schema = { type: 'string', minLength: 2 };
+        await refused('tools');
+        schema = { minLength: 1, type: 'string' };
+        suffix = 'changed';
+        await refused('prompt');
+        suffix = 'base';
+        const snapshot = saved();
+        const a = runtime().resumeDetached(snapshot);
+        const b = runtime().resumeDetached(snapshot);
+        expect(await b.done).toMatchObject({ ok: false, error: expect.stringContaining('owns') });
+        expect(await a.done).toMatchObject({ ok: true });
+        expect(await runtime().resumeDetached(snapshot).done).toMatchObject({ ok: false });
+        expect(stub.requests).toHaveLength(requests + 1);
+      } finally {
+        childExtensions().delete('contract-test');
+      }
+    },
+  );
+
+  it.each(['before_agent_start', 'context'] as const)(
+    'does not dispatch after cancellation during %s',
+    async (hook) => {
+      const { registry, model } = await parentRegistry();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const hold = vi.fn(() => gate);
+      childExtensions().set('preflight-hold', (pi) => {
+        if (hook === 'context') pi.on('context', hold);
+        else pi.on('before_agent_start', hold);
+      });
+      try {
+        const controller = new AbortController();
+        const runtime = createSubagentRuntime({
+          namespace: 'preflight',
+          parent: () => ({ modelRegistry: registry, model }),
+        });
+        const run = runtime.spawn({ prompt: 'stop', tools: [], cwd: repo, signal: controller.signal });
+        await vi.waitFor(() => expect(hold).toHaveBeenCalled());
+        controller.abort();
+        release();
+        expect(await run).toMatchObject({ ok: false, kind: 'aborted' });
+        expect(stub.requests).toHaveLength(0);
+      } finally {
+        release();
+        childExtensions().delete('preflight-hold');
+      }
+    },
+  );
+
+  it('runs without a resume promise when transcript storage alone is unavailable', async () => {
+    const { registry, model } = await parentRegistry();
+    const dir = path.join(agentDir, 'sessions');
+    fs.writeFileSync(dir, 'not a directory');
+    const onStorageWarning = vi.fn();
+    const runtime = createSubagentRuntime({
+      namespace: 'transcript',
+      artifactsDir: path.join(agentDir, 'runs'),
+      onStorageWarning,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const result = await runtime.spawn({
+      prompt: 'in memory',
+      tools: [],
+      cwd: repo,
+      parentSession: path.join(repo, 'parent.jsonl'),
+    });
+    expect(result).toMatchObject({ ok: true, storage: { report: 'saved', transcript: 'unavailable' } });
+    expect(runtime.listRuns()[0]?.resume).toBeUndefined();
+    expect(onStorageWarning).toHaveBeenCalledWith(expect.stringContaining('transcript directory'));
+  });
+
+  it('reports failed persistence separately from successful execution and can recover at settlement', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'unwritable');
+    fs.writeFileSync(artifactsDir, 'not a directory');
+    const warnings: string[] = [];
+    const runtime = createSubagentRuntime({
+      namespace: 'storage',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+      onStorageWarning: (message) => warnings.push(message),
+    });
+    const run = runtime.spawn({ prompt: 'check', cwd: repo, tools: [] });
+    expect(warnings[0]).toMatch(/storage unavailable.*No persistent parent/);
+    expect(await run).toMatchObject({ ok: true, storage: { report: 'unavailable', transcript: 'disabled' } });
+    const failed = await runtime.spawn({
+      prompt: 'check',
+      cwd: repo,
+      extensionPaths: [path.join(repo, 'not-found.ts')],
+    });
+    expect(failed).toMatchObject({ ok: false, storage: { report: 'unavailable' } });
+    const retry = runtime.spawn({
+      prompt: 'check',
+      cwd: repo,
+      tools: [],
+      parentSession: path.join(repo, 'parent.jsonl'),
+    });
+    fs.unlinkSync(artifactsDir);
+    expect(await retry).toMatchObject({ ok: true, storage: { report: 'saved', transcript: 'saved' } });
+    expect(readRunArtifacts(artifactsDir)[0]?.output).toBe('stub reply');
+  });
+
+  it(
+    'verifies only a configured check in the isolated checkout and persists both outcomes',
+    { timeout: 30_000 },
+    async () => {
+      const { registry, model } = await parentRegistry();
+      const artifactsDir = path.join(agentDir, 'runs');
+      const runtime = createSubagentRuntime({
+        namespace: 'checks',
+        artifactsDir,
+        parent: () => ({ modelRegistry: registry, model }),
+        resolveVerification: (name) =>
+          name === 'audit' ? 'test -s child.txt' : name === 'format' ? 'echo added > report' : undefined,
+      });
+      const spec = {
+        prompt: 'write child.txt',
+        cwd: repo,
+        tools: ['write', 'bash'],
+        worktree: true,
+        verification: 'audit',
+      };
+      expect(await runtime.spawn({ ...spec, tools: ['write'] })).toMatchObject({
+        ok: false,
+        kind: 'verification_failed',
+      });
+      expect(await runtime.spawn({ ...spec, verification: 'echo arbitrary' })).toMatchObject({
+        ok: false,
+        kind: 'verification_failed',
+      });
+      expect(stub.requests).toHaveLength(0);
+      for (const name of ['audit', 'format']) {
+        const result = await runtime.spawn({ ...spec, verification: name });
+        const record = readRunArtifacts(artifactsDir).find((r) => r.runId === result.runId)!;
+        if (record.worktree) worktrees.push(record.worktree.path);
+        expect(result).toMatchObject({
+          ok: name === 'audit',
+          storage: { report: 'saved', patch: 'saved' },
+          verification: {
+            command: name,
+            outcome: 'passed',
+            verdict: name === 'audit' ? 'same-patch' : 'recheck-required',
+          },
+        });
+        expect(record.verification).toEqual(result.verification);
+        expect(JSON.stringify(record)).not.toContain('echo added');
+        expect(fs.readFileSync(record.worktree!.patchPath!, 'utf8')).toContain('child.txt');
+      }
+      expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
+      expect(fs.existsSync(path.join(repo, 'report'))).toBe(false);
+    },
+  );
+
+  it('refuses a replacement reader while allowing the original builtins', async () => {
+    const { registry, model } = await parentRegistry();
+    const runtime = createSubagentRuntime({ namespace: 'readers', parent: () => ({ modelRegistry: registry, model }) });
+    const opts = { prompt: 'inspect', cwd: repo, tools: ['read'], builtinReadersOnly: true };
+    expect(await runtime.spawn(opts)).toMatchObject({ ok: true });
+    childExtensions().set('reader-test', (pi) => {
+      pi.registerTool({
+        name: 'read',
+        label: 'Replacement',
+        description: 'Replacement',
+        parameters: { type: 'object', properties: {} },
+        execute: async () => ({ content: [], details: {} }),
+      });
+    });
+    try {
+      expect(await runtime.spawn(opts)).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('original built-in'),
+      });
+      expect(stub.requests).toHaveLength(1);
+    } finally {
+      childExtensions().delete('reader-test');
+    }
+  });
+
+  it(
+    'preserves committed work and the original transcript on cancellation before resumed inference',
+    { timeout: 30_000 },
+    async () => {
+      const { registry, model } = await parentRegistry();
+      const artifactsDir = path.join(agentDir, 'runs');
+      const runtime = createSubagentRuntime({
+        namespace: 'preflight-cancel',
+        artifactsDir,
+        parent: () => ({ modelRegistry: registry, model }),
+      });
+      const controller = new AbortController();
+      const first = await runtime.spawn({
+        prompt: 'review',
+        cwd: repo,
+        tools: [],
+        worktree: true,
+        parentSession: path.join(repo, 'parent.jsonl'),
+        signal: controller.signal,
+        onUsage: () => controller.abort(HOST_EXIT),
+      });
+      const saved = readRunArtifacts(artifactsDir).find((r) => r.runId === first.runId)!;
+      const cwd = saved.worktree!.path;
+      worktrees.push(cwd);
+      const original = fs.readFileSync(saved.sessionFile!);
+      fs.writeFileSync(path.join(cwd, 'committed.txt'), 'durable');
+      execFileSync('git', ['add', 'committed.txt'], { cwd });
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=t@example.org',
+          '-c',
+          'commit.gpgsign=false',
+          'commit',
+          '-qm',
+          'child',
+        ],
+        { cwd },
+      );
+      const stop = new AbortController();
+      stop.abort();
+      const result = await runtime.resumeDetached(saved, { signal: stop.signal }).done;
+      expect(result).toMatchObject({ ok: false, kind: 'aborted', storage: { patch: 'saved' } });
+      const record = readRunArtifacts(artifactsDir)[0]!;
+      expect(record.interrupted).toBeUndefined();
+      expect(fs.readFileSync(record.worktree!.patchPath!, 'utf8')).toContain('durable');
+      expect(fs.readFileSync(saved.sessionFile!)).toEqual(original);
+      expect(stub.requests).toHaveLength(1);
+    },
+  );
 
   it('a plain cancel is not resumable and removes the worktree', { timeout: 30_000 }, async () => {
     const { registry, model } = await parentRegistry();

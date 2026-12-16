@@ -87,9 +87,20 @@ export function selectPendingPatches(
   artifacts: Map<string, RunArtifact>,
   decisions: Record<string, unknown>,
 ): PatchCandidate[] {
-  return files
-    .filter((file) => !decisions[file.patchPath])
-    .map((file) => ({ ...file, run: artifacts.get(file.runId) }));
+  return (
+    files
+      .filter((file) => !decisions[file.patchPath])
+      .map((file) => ({ ...file, run: artifacts.get(file.runId) }))
+      // A pre-check or interrupted snapshot is recovery material, not a settled export.
+      .filter(
+        ({ run }) =>
+          !run ||
+          (!run.interrupted &&
+            run.status !== 'running' &&
+            run.status !== 'queued' &&
+            (!run.storage?.patch || run.storage.patch === 'saved')),
+      )
+  );
 }
 
 /** A standalone patch holding one hunk under its owning file's header, for `git apply`. */

@@ -50,6 +50,19 @@ describe('backgroundNotice', () => {
     });
   });
 
+  it('keeps verification and storage failures ahead of clipped prose', () => {
+    const result: SpawnResult = {
+      ...failed,
+      error: 'check changed files',
+      text: 'x'.repeat(5000),
+      storage: { report: 'unavailable', transcript: 'saved', patch: 'saved' },
+      verification: { baseCommit: 'a'.repeat(40), outcome: 'passed', verdict: 'recheck-required' },
+    };
+    const { message } = backgroundNotice('abc', 'builder', result, fresh);
+    expect(message.content).toMatch(/^Check passed · export recheck-required · Storage: report unavailable/);
+    expect(message.details.verification).toEqual(result.verification);
+  });
+
   it('caps the answer', () => {
     const long: SpawnResult = { ...ok, text: 'x'.repeat(10_000) };
     expect(backgroundNotice('abcdef123456', 'scout', long, fresh).message.content.length).toBeLessThan(4100);

@@ -1,5 +1,6 @@
 export * from './tui-utils.js';
 export * from './subagents.js';
+export { compareHandoff, type Verification } from './worktree.js';
 export * from './workflow.js';
 export * from './patches.js';
 export * from './subagents-dir.js';

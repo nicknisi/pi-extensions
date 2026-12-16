@@ -19,6 +19,7 @@
     "index.ts",
     "artifact-cache.ts",
     "background.ts",
+    "checkout-barrier.ts",
     "dispatch-plan.ts",
     "fleet.ts",
     "patch-staging.ts",

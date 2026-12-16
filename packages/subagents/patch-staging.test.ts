@@ -23,6 +23,17 @@ function artifact(runId: string, repoRoot?: string): RunArtifact {
 }
 
 describe('selectPendingPatches', () => {
+  it('does not offer an interrupted, pre-check or unavailable export for integration', () => {
+    for (const state of [
+      { interrupted: true },
+      { status: 'running' as const },
+      { storage: { report: 'saved', transcript: 'saved', patch: 'unavailable' } as const },
+    ]) {
+      const runs = new Map([['run', { ...artifact('run'), ...state }]]);
+      expect(selectPendingPatches([{ runId: 'run', patchPath: 'run.patch' }], runs, {})).toEqual([]);
+    }
+  });
+
   it('keeps every undecided patch, from any repo, orphans included', () => {
     const files = ['here', 'decided', 'other-repo', 'no-root', 'no-artifact'].map((runId) => ({
       runId,

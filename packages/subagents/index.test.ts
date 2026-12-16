@@ -3,12 +3,14 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { ModelRegistry, ModelRuntime, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readRunArtifacts } from '@nicknisi/pi-shared';
+import * as shared from '@nicknisi/pi-shared';
+import { readRunArtifacts, type SpawnOptions, type SpawnResult } from '@nicknisi/pi-shared';
 import subagents, { type SubagentsOptions } from './index.js';
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 interface Tool {
   name: string;
+  description: string;
   execute: (
     id: string,
     params: Record<string, unknown>,
@@ -44,22 +46,23 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function loadExtension(options?: SubagentsOptions) {
+function loadExtension(options?: SubagentsOptions, builtins: string[] = []) {
   const handlers = new Map<string, Handler[]>();
   const tools = new Map<string, Tool>();
+  const commands = new Map<string, { handler: Handler }>();
   const messages: Array<{ customType?: string; content?: string }> = [];
   const entries: Array<{ customType: string; data: unknown }> = [];
-  let active: string[] = [];
+  let active: string[] = [...builtins];
   const pi = {
     on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
     registerTool: (tool: Tool) => tools.set(tool.name, tool),
-    registerCommand: () => {},
+    registerCommand: (name: string, command: { handler: Handler }) => commands.set(name, command),
     registerShortcut: () => {},
     registerMessageRenderer: () => {},
     getCommands: () => [],
     getActiveTools: () => active,
     setActiveTools: (names: string[]) => (active = names),
-    getAllTools: () => [...tools.values()],
+    getAllTools: () => [...tools.values(), ...builtins.map((name) => ({ name, sourceInfo: { source: 'builtin' } }))],
     sendMessage: (message: { customType?: string; content?: string }) => messages.push(message),
     appendEntry: (customType: string, data: unknown) => entries.push({ customType, data }),
   };
@@ -67,7 +70,10 @@ function loadExtension(options?: SubagentsOptions) {
   return {
     messages,
     entries,
-    dispatch: tools.get('dispatch')!,
+    get dispatch() {
+      return tools.get('dispatch')!;
+    },
+    again: (ctx: unknown) => commands.get('again')!.handler('', ctx),
     async emit(event: string, payload: unknown, ctx: unknown): Promise<unknown> {
       let last: unknown;
       for (const handler of handlers.get(event) ?? []) last = await handler(payload, ctx);
@@ -82,6 +88,7 @@ function fakeCtx(opts: {
   sessionFile?: string;
   modelRegistry?: ModelRegistry;
   noSessionManager?: boolean;
+  branch?: unknown[];
 }) {
   const widgets = new Map<string, unknown>();
   const widgetCalls: Array<{ key: string; value: unknown }> = [];
@@ -95,7 +102,13 @@ function fakeCtx(opts: {
     ...(opts.modelRegistry ? { modelRegistry: opts.modelRegistry } : {}),
     ...(opts.noSessionManager
       ? {}
-      : { sessionManager: { getSessionFile: () => opts.sessionFile, getBranch: () => [], getLeafId: () => null } }),
+      : {
+          sessionManager: {
+            getSessionFile: () => opts.sessionFile,
+            getBranch: () => opts.branch ?? [],
+            getLeafId: () => null,
+          },
+        }),
     ui: {
       theme: undefined,
       notify: (text: string) => notes.push(text),
@@ -118,6 +131,308 @@ async function waitFor<T>(get: () => T | undefined, ms = 2000): Promise<T> {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+function controlledRuntime() {
+  const started: SpawnOptions[] = [];
+  const pending = new Map<string, () => void>();
+  function spawn(opts: SpawnOptions, runId = opts.prompt) {
+    started.push(opts);
+    const done = new Promise<SpawnResult>((resolve) => {
+      pending.set(opts.prompt, () =>
+        resolve({
+          ok: true,
+          text: 'done',
+          runId,
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+          durationMs: 1,
+        }),
+      );
+    });
+    return { runId, done };
+  }
+  vi.spyOn(shared, 'createSubagentRuntime').mockReturnValue({
+    namespace: 'subagents',
+    spawnDetached: spawn,
+    spawn: (opts) => spawn(opts).done,
+    resumeDetached: (run) => spawn(run.resume!, run.runId),
+    listRuns: () => [],
+    activeCount: () => 0,
+  });
+  return {
+    started,
+    finish: (prompt: string) => pending.get(prompt)!(),
+    until: (prompt: string) => waitFor(() => started.find((s) => s.prompt === prompt)),
+  };
+}
+
+function profile(dir: string, description: string, tools: string) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'reviewer.md'),
+    `---\ndescription: ${description}\ntools: ${tools}\n---\n${description}`,
+  );
+}
+
+describe('profile trust and admission', () => {
+  it('requires a configured name, trusted host and explicit task shell grant for verification', async () => {
+    const cwd = tmp();
+    const configs = path.join(process.env.PI_CODING_AGENT_DIR!, 'configs');
+    fs.mkdirSync(configs);
+    fs.writeFileSync(path.join(configs, 'subagents.json'), JSON.stringify({ verificationCommands: { check: 'true' } }));
+    profile(path.join(cwd, '.pi', 'agents'), 'builder', 'bash, write');
+    const runtime = controlledRuntime();
+    const ext = loadExtension(undefined, ['bash']);
+    let trust = false;
+    const ctx = { ...fakeCtx({ cwd, hasUI: false }), isProjectTrusted: () => trust };
+    await ext.emit('session_start', {}, ctx);
+    const spec = { task: 'verify', tools: ['bash'], verification: 'check', worktree: true };
+    const call = (task: object) => ext.dispatch.execute('checks', { tasks: [task] }, undefined, undefined, ctx);
+    expect((await call(spec)).content[0]?.text).toContain('refused');
+    trust = true;
+    for (const task of [
+      { ...spec, worktree: false },
+      { ...spec, verification: 'true' },
+      { ...spec, tools: undefined, profile: 'reviewer' },
+    ]) {
+      expect((await call(task)).content[0]?.text).toContain('refused');
+    }
+    expect(runtime.started).toEqual([]);
+    const allowed = call(spec);
+    expect(await runtime.until('verify')).toMatchObject({ verification: 'check', worktree: true });
+    runtime.finish('verify');
+    await allowed;
+  });
+
+  it('filters before catalog, strict lookup and soft inline lookup, then rechecks trust and tools on /again', async () => {
+    const cwd = tmp();
+    profile(path.join(process.env.PI_CODING_AGENT_DIR!, 'agents'), 'user persona', 'read, bash');
+    const project = path.join(cwd, '.pi', 'agents');
+    profile(project, 'project persona', 'edit');
+    fs.writeFileSync(path.join(project, 'hidden.md'), '---\ndescription: private\n---');
+    const runtime = controlledRuntime();
+    const ext = loadExtension();
+    const branch: unknown[] = [];
+    let trusted = false;
+    const ctx = { ...fakeCtx({ cwd, hasUI: true, branch }), isProjectTrusted: () => trusted };
+    try {
+      await ext.emit('session_start', {}, ctx);
+      expect(ext.dispatch.description).toContain('user persona');
+      expect(ext.dispatch.description).not.toMatch(/project persona|private/);
+      const call = ext.dispatch.execute(
+        'trust',
+        {
+          tasks: [
+            { task: 'audit', profile: 'reviewer' },
+            { task: 'other', profile: 'hidden' },
+          ],
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(await runtime.until('audit')).toMatchObject({ systemPrompt: 'user persona', tools: ['read'] });
+      runtime.finish('audit');
+      expect((await call).content[0]!.text).toContain("unknown profile 'hidden'");
+      await ext.emit('input', { text: '&reviewer inspect', source: 'user' }, ctx);
+      expect(await runtime.until('inspect')).toMatchObject({ systemPrompt: 'user persona', tools: ['read'] });
+      runtime.finish('inspect');
+      branch.push({ type: 'custom', ...(await waitFor(() => ext.entries[0])) });
+      trusted = true;
+      await ext.again(ctx);
+      profile(project, 'project persona', 'custom_tool');
+      await ext.emit('input', { text: '&reviewer inspect', source: 'user' }, ctx);
+      expect(ctx.notes.filter((n) => n.includes('allowTreeMutation'))).toHaveLength(2);
+      expect(runtime.started).toHaveLength(2);
+      await ext.emit('session_start', {}, ctx);
+      expect(ext.dispatch.description).toContain('project persona');
+      expect(ext.dispatch.description).not.toContain('user persona');
+      const override = ext.dispatch.execute(
+        'override',
+        {
+          tasks: [
+            { task: 'review', profile: 'reviewer', tools: ['grep'] },
+            { task: 'mutate', profile: 'reviewer' },
+          ],
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(await runtime.until('review')).toMatchObject({ systemPrompt: 'project persona', tools: ['grep'] });
+      runtime.finish('review');
+      expect((await override).content[0]!.text).toContain('allowTreeMutation');
+      await ext.emit('input', { text: '&plain check', source: 'user' }, ctx);
+      expect(await runtime.until('check')).toMatchObject({ agent: 'plain', tools: ['read', 'grep', 'find', 'ls'] });
+      runtime.finish('check');
+    } finally {
+      await ext.emit('session_shutdown', {}, ctx);
+    }
+  });
+});
+
+describe('checkout scheduling', () => {
+  it('does not strand writer reservations on cancellation or a failed parallel batch', async () => {
+    const runtime = controlledRuntime();
+    const ext = loadExtension();
+    const ctx = fakeCtx({ cwd: tmp(), hasUI: false });
+    const params = { tasks: [{ task: 'slow' }, { task: 'never', tools: ['edit'], allowTreeMutation: true }] };
+    const controller = new AbortController();
+    const abandoned = ext.dispatch.execute('cancel', params, controller.signal, undefined, ctx);
+    await runtime.until('slow');
+    controller.abort();
+    await expect(
+      ext.dispatch.execute(
+        'fail',
+        params,
+        undefined,
+        () => {
+          throw new Error('update failed');
+        },
+        ctx,
+      ),
+    ).rejects.toThrow('update failed');
+    const check = ext.dispatch.execute(
+      'verify',
+      { tasks: [{ task: 'inspect', freshVerifier: true }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await runtime.until('inspect');
+    runtime.finish('inspect');
+    await check;
+    runtime.finish('slow');
+    await expect(abandoned).rejects.toMatchObject({ name: 'AbortError' });
+    expect(runtime.started.map((s) => s.prompt)).toEqual(['slow', 'inspect']);
+  });
+
+  it('requires the original trusted checkout before resuming a project persona', async () => {
+    const cwd = tmp();
+    const sessionFile = path.join(tmp(), 'parent.jsonl');
+    const dir = path.join(subagentsRoot, 'runs', 'subagents');
+    fs.mkdirSync(dir, { recursive: true });
+    const runId = crypto.randomUUID();
+    fs.writeFileSync(
+      path.join(dir, runId + '.json'),
+      JSON.stringify({
+        namespace: 'subagents',
+        runId,
+        interrupted: true,
+        status: 'aborted',
+        startedAt: Date.now(),
+        ownerSession: sessionFile,
+        promptPreview: 'project',
+        resume: { prompt: 'project', tools: ['read'], projectProfile: true, cwd, parentSession: sessionFile },
+      }),
+    );
+    const runtime = controlledRuntime();
+    const ext = loadExtension();
+    for (const [trusted, activeCwd] of [
+      [false, cwd],
+      [true, tmp()],
+    ] as const) {
+      const ctx = { ...fakeCtx({ cwd: activeCwd, sessionFile, hasUI: true }), isProjectTrusted: () => trusted };
+      await ext.emit('session_start', {}, ctx);
+      expect(ctx.notes.join(' ')).toContain('not trusted');
+      expect(runtime.started).toEqual([]);
+      await ext.emit('session_shutdown', {}, ctx);
+    }
+  });
+
+  it('coordinates resumed writers and fresh checks with new calls', async () => {
+    const cwd = tmp();
+    const sessionFile = path.join(tmp(), 'session.jsonl');
+    const runsDir = path.join(subagentsRoot, 'runs', 'subagents');
+    fs.mkdirSync(runsDir, { recursive: true });
+    for (const resume of [
+      { prompt: 'check', tools: ['read'], freshVerifier: true },
+      { prompt: 'edit', tools: ['write'] },
+    ]) {
+      const runId = crypto.randomUUID();
+      fs.writeFileSync(
+        path.join(runsDir, `${runId}.json`),
+        JSON.stringify({
+          namespace: 'subagents',
+          runId,
+          interrupted: true,
+          status: 'aborted',
+          startedAt: Date.now(),
+          endedAt: Date.now(),
+          ownerSession: sessionFile,
+          promptPreview: resume.prompt,
+          resume: { ...resume, cwd, parentSession: sessionFile },
+        }),
+      );
+    }
+    const runtime = controlledRuntime();
+    const ext = loadExtension();
+    const ctx = fakeCtx({ cwd, hasUI: true, sessionFile });
+    try {
+      await ext.emit('session_start', {}, ctx);
+      await runtime.until('edit');
+      expect(runtime.started).toHaveLength(1);
+      runtime.finish('edit');
+      await runtime.until('check');
+      const next = ext.dispatch.execute(
+        'next',
+        { tasks: [{ task: 'later', tools: ['write'], allowTreeMutation: true }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(runtime.started).toHaveLength(2);
+      runtime.finish('check');
+      await runtime.until('later');
+      runtime.finish('later');
+      await next;
+    } finally {
+      await ext.emit('session_shutdown', {}, ctx);
+    }
+  });
+
+  it('reserves writers before parallel work, holds detached verification until done and leaves readers and isolated writes independent', async () => {
+    const runtime = controlledRuntime();
+    const ext = loadExtension();
+    const cwd = tmp();
+    fs.mkdirSync(path.join(cwd, '.git'));
+    fs.mkdirSync(path.join(cwd, 'src'));
+    const call = (id: string, tasks: unknown[], dir = cwd) =>
+      ext.dispatch.execute(id, { tasks }, undefined, undefined, fakeCtx({ cwd: dir, hasUI: false }));
+    const writer = { tools: ['write'], allowTreeMutation: true };
+    const first = call('one', [{ task: 'slow' }, { task: 'edit', ...writer }, { task: 'check', freshVerifier: true }]);
+    const second = call('two', [{ task: 'detached', freshVerifier: true, background: true }], path.join(cwd, 'src'));
+    const third = call('three', [{ task: 'edit2', ...writer }]);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(runtime.started.map((s) => s.prompt)).toEqual(['slow']);
+    runtime.finish('slow');
+    await runtime.until('edit');
+    expect(runtime.started).toHaveLength(2);
+    runtime.finish('edit');
+    await runtime.until('edit2');
+    expect(runtime.started).toHaveLength(3);
+    runtime.finish('edit2');
+    await second;
+    await runtime.until('check');
+    runtime.finish('check');
+    await Promise.all([first, third]);
+    const later = call('four', [{ task: 'later', ...writer }]);
+    const readers = call('five', [
+      { task: 'reader', agent: 'verifier' },
+      { task: 'builder', tools: ['custom'], worktree: true },
+    ]);
+    await runtime.until('reader');
+    await runtime.until('builder');
+    runtime.finish('reader');
+    runtime.finish('builder');
+    await readers;
+    expect(runtime.started.some((s) => s.prompt === 'later')).toBe(false);
+    runtime.finish('detached');
+    await runtime.until('later');
+    runtime.finish('later');
+    await later;
+  });
+});
 
 describe('subagents extensionPaths option', () => {
   it('isolates extensionPaths per factory instance (a second call without options does not clear the first)', async () => {

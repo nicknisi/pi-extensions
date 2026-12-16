@@ -9,7 +9,14 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ARTIFACT_RETENTION_MS, createSharedSlots, sweepRunArtifacts, type RunArtifact } from './subagents.js';
+import { claimRun } from './child-resume.js';
+import {
+  ARTIFACT_RETENTION_MS,
+  pidAlive,
+  createSharedSlots,
+  sweepRunArtifacts,
+  type RunArtifact,
+} from './subagents.js';
 import { addWorktree, captureHandoff, findRepoRoot, removeWorktree } from './worktree.js';
 
 const tmpdirs: string[] = [];
@@ -71,6 +78,34 @@ describe('createSharedSlots', () => {
 });
 
 describe('sweepRunArtifacts', () => {
+  it('excludes a second process and the sweeper, then reclaims a crashed owner', () => {
+    const root = tmpRoot();
+    const file = writeArtifact(root, 'subagents', { runId: 'lease', endedAt: 1 });
+    const url = new URL('./child-resume.ts', import.meta.url).href;
+    const contend = () =>
+      execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+      import { claimRun } from ${JSON.stringify(url)};
+      try {
+        claimRun(${JSON.stringify(file)}, pid => {try {process.kill(pid, 0);return true;}catch {return false;}});
+        process.stdout.write('claimed');
+      } catch {process.stdout.write('busy');}
+    `,
+        ],
+        { encoding: 'utf8' },
+      );
+    const release = claimRun(file, pidAlive);
+    expect(contend()).toBe('busy');
+    expect(sweepRunArtifacts(root).deleted).toBe(0);
+    release();
+    expect(contend()).toBe('claimed');
+    expect(sweepRunArtifacts(root).deleted).toBe(1);
+  });
+
   it('deletes records older than the retention window, plus patch siblings', () => {
     const root = tmpRoot();
     const now = Date.now();
@@ -115,6 +150,23 @@ describe('sweepRunArtifacts', () => {
     expect(reaped.error).toMatch(/host pi process exited/i);
     expect(JSON.parse(fs.readFileSync(ours, 'utf8')).status).toBe('running');
     expect(JSON.parse(fs.readFileSync(othersLive, 'utf8')).status).toBe('running');
+  });
+
+  it('leaves the last record readable if atomic ghost recovery fails', () => {
+    const root = tmpRoot();
+    const file = writeArtifact(root, 'workers', {
+      runId: 'lost',
+      status: 'running',
+      hostPid: 999999999,
+      resume: { prompt: 'recover' },
+    });
+    const before = fs.readFileSync(file);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.mkdirSync(tmp);
+    expect(sweepRunArtifacts(root).reaped).toBe(0);
+    expect(fs.readFileSync(file)).toEqual(before);
+    fs.rmdirSync(tmp);
+    expect(sweepRunArtifacts(root).reaped).toBe(1);
   });
 
   it("removes a ghost run's worktree when reaping (no leak on hard exit)", () => {

@@ -30,7 +30,17 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { subagentsDir } from './subagents-dir.js';
-import { addWorktree, captureHandoff, findRepoRoot, removeWorktree } from './worktree.js';
+import { childContract, claimRun, stageTranscript, type ChildContract } from './child-resume.js';
+import {
+  addWorktree,
+  captureVerifiedHandoff,
+  findRepoRoot,
+  removeWorktree,
+  verifyWorktree,
+  unchangedHead,
+  type Worktree,
+  type Verification,
+} from './worktree.js';
 import type * as PiSdkModule from '@earendil-works/pi-coding-agent';
 import type {
   AgentSession,
@@ -193,6 +203,10 @@ export interface SpawnOptions {
    * when cwd is not inside a git repository.
    */
   worktree?: boolean;
+  /** A host-configured verification name, never a shell command. */
+  verification?: string;
+  /** Dispatch guards against extensions replacing a supposedly read-only builtin. */
+  builtinReadersOnly?: boolean;
   /** Owning pi session file used to group the run in operational fleet views. */
   ownerSession?: string;
   /**
@@ -244,7 +258,7 @@ export interface SpawnUsage {
   cost?: number | undefined;
 }
 
-export type SpawnFailureKind = 'crashed' | 'empty' | 'schema_invalid' | 'aborted' | 'stalled';
+export type SpawnFailureKind = 'crashed' | 'empty' | 'schema_invalid' | 'aborted' | 'stalled' | 'verification_failed';
 
 export type SpawnFailure = {
   ok: false;
@@ -258,9 +272,16 @@ export type SpawnFailure = {
   executedTools?: string[] | undefined;
 };
 
-export type SpawnResult =
+export interface RunStorage {
+  report: 'saved' | 'partial' | 'unavailable' | 'disabled';
+  transcript: 'saved' | 'unavailable' | 'disabled';
+  patch?: 'saved' | 'empty' | 'unavailable';
+}
+
+export type SpawnResult = (
   | { ok: true; runId: string; text: string; data?: unknown; usage: SpawnUsage; durationMs: number }
-  | SpawnFailure;
+  | SpawnFailure
+) & { storage?: RunStorage; verification?: Verification };
 
 /** One line of a bounded child transcript, for post-hoc debugging. */
 export interface TranscriptEntry {
@@ -269,12 +290,12 @@ export interface TranscriptEntry {
 }
 
 /** Where a worktree-isolated run lived and what it changed. */
-export interface WorktreeInfo {
-  /** Worktree path (kept on disk until GC, for inspection/manual merge). */
+export interface WorktreeInfo extends Partial<Worktree> {
+  /** Old records have a path but no trustworthy starting commit or checkout identity. */
   path: string;
   /** Main repo root the worktree belongs to, when known. */
   repoRoot?: string | undefined;
-  /** Full untruncated `git diff --cached HEAD` patch file, when anything changed. */
+  /** Full delta from the initial commit, including any commits made by the child. */
   patchPath?: string | undefined;
   changedFiles?: number | undefined;
 }
@@ -303,6 +324,9 @@ export interface RunRecord {
    * — the fleet/registry still read the .json artifact.
    */
   sessionFile?: string | undefined;
+  storage?: RunStorage | undefined;
+  verification?: Verification | undefined;
+  contract?: ChildContract | undefined;
   /** Durable runs only (parentSession set, no schema/supervisor): what resumeDetached() needs. */
   resume?: ResumeSpec | undefined;
   /** The host exited mid-run; resumeDetached() continues it from sessionFile. */
@@ -599,6 +623,22 @@ export function readRunArtifacts(rootDir: string): RunArtifact[] {
   return out.sort((a, b) => b.startedAt - a.startedAt);
 }
 
+/** Never truncate the only resume record, including when reaping a crashed host. */
+function writeArtifact(file: string, record: RunArtifact): void {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* best effort */
+    }
+    throw error;
+  }
+}
+
 /**
  * One GC + reaping pass over persisted run artifacts:
  * - records older than ARTIFACT_RETENTION_MS are deleted, together with their
@@ -643,46 +683,61 @@ export function sweepRunArtifacts(
       }
       if (!record || typeof record.runId !== 'string') continue;
 
-      const isGhost =
-        (record.status === 'running' || record.status === 'queued') &&
-        typeof record.hostPid === 'number' &&
-        record.hostPid !== process.pid &&
-        !pidAlive(record.hostPid);
-      if (isGhost) {
-        try {
-          record.status = 'aborted';
-          record.endedAt = now;
-          record.error =
-            'Host pi process exited while this run was active (in-process children cannot outlive their host).';
-          if (record.resume) {
-            // Durable run: keep its worktree; it resumes when its session reopens.
-            record.interrupted = true;
-            record.error += ' It resumes when its session reopens.';
-          } else if (record.worktree?.path) {
-            // A ghost run's host died before runChild could clean up — remove
-            // its worktree now so a hard exit (SIGKILL/crash) can't leak one.
-            // .patch siblings are reaped by the age-based GC below when their
-            // artifact ages out (a hard-killed host never got to capture one).
-            removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
-            record.worktree = undefined;
-          }
-          fs.writeFileSync(filePath, JSON.stringify(record, null, 2));
-          reaped++;
-        } catch {
-          // best-effort
-        }
-        continue;
-      }
-
-      const age = now - (record.endedAt ?? record.startedAt ?? 0);
-      if (age <= retentionMs) continue;
+      const active = record.status === 'running' || record.status === 'queued';
+      if (active && (typeof record.hostPid !== 'number' || pidAlive(record.hostPid))) continue;
+      if (!active && now - (record.endedAt ?? record.startedAt ?? 0) <= retentionMs) continue;
+      let unlock: (() => void) | undefined;
       try {
-        if (record.worktree?.path) removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
+        unlock = claimRun(filePath, pidAlive);
+        // A concurrent sweep or resume may have replaced this snapshot before admission.
+        const latest = JSON.parse(fs.readFileSync(filePath, 'utf8')) as RunArtifact;
+        if (
+          latest.startedAt !== record.startedAt ||
+          latest.status !== record.status ||
+          latest.hostPid !== record.hostPid
+        )
+          continue;
+        if (active) {
+          try {
+            record.status = 'aborted';
+            record.endedAt = now;
+            record.error =
+              'Host pi process exited while this run was active (in-process children cannot outlive their host).';
+            if (record.resume) {
+              // Durable run: keep its worktree; it resumes when its session reopens.
+              record.interrupted = true;
+              record.error += ' It resumes when its session reopens.';
+            } else if (record.worktree?.path) {
+              // A ghost run's host died before runChild could clean up — remove
+              // its worktree now so a hard exit (SIGKILL/crash) can't leak one.
+              // .patch siblings are reaped by the age-based GC below when their
+              // artifact ages out (a hard-killed host never got to capture one).
+              if (!record.worktree.identity || verifyWorktree(record.worktree)) {
+                removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
+                record.worktree = undefined;
+              }
+            }
+            writeArtifact(filePath, record);
+            reaped++;
+          } catch {
+            // best-effort
+          }
+          continue;
+        }
+
+        if (record.worktree?.path && (!record.worktree.identity || verifyWorktree(record.worktree))) {
+          removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
+        }
         fs.rmSync(filePath, { force: true });
-        fs.rmSync(filePath.replace(/\.json$/, '.patch'), { force: true });
+        const patch = filePath.replace(/\.json$/, '.patch');
+        fs.rmSync(patch, { force: true });
+        const input = record.verification?.inputSha256;
+        if (input && /^[a-f0-9]{64}$/.test(input)) fs.rmSync(`${patch}.${input}.input`, { force: true });
         deleted++;
       } catch {
-        // best-effort
+        // Busy or unavailable records must not be swept.
+      } finally {
+        unlock?.();
       }
     }
   }
@@ -881,6 +936,10 @@ export function createSubagentRuntime(options: {
   maxConcurrent?: number;
   /** When set, run records (plus bounded output) persist to "<dir>/<namespace>/<runId>.json". */
   artifactsDir?: string;
+  /** Warn before inference; actual persistence is reported separately at settlement. */
+  onStorageWarning?: (message: string) => void;
+  /** Return a trusted command only if the owning host still authorizes this check. */
+  resolveVerification?: (name: string, cwd: string) => string | undefined;
   /**
    * The parent session's model state, read at each spawn (pass the latest
    * ExtensionContext). Children then share the parent's model runtime and
@@ -977,27 +1036,34 @@ export function createSubagentRuntime(options: {
     }
   }
 
-  function persist(record: RunRecord, output?: string): void {
-    if (!artifactsDir) return;
+  function warnStorage(message: string) {
     try {
-      const dir = path.join(artifactsDir, namespace);
+      options.onStorageWarning?.(message);
+    } catch {
+      /* Observers cannot prevent execution. */
+    }
+  }
+
+  function persist(record: RunRecord, output?: string): void {
+    if (!artifactsDir || !record.storage) return;
+    const dir = path.join(artifactsDir, namespace);
+    const file = path.join(dir, `${record.runId}.json`);
+    try {
       fs.mkdirSync(dir, { recursive: true });
+      record.storage.report = output && output.length > MAX_ARTIFACT_OUTPUT_CHARS ? 'partial' : 'saved';
       const artifact: RunArtifact = { ...record };
       if (output !== undefined) artifact.output = output.slice(0, MAX_ARTIFACT_OUTPUT_CHARS);
-      const file = path.join(dir, `${record.runId}.json`);
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(artifact, null, 2));
-      fs.renameSync(tmp, file);
+      writeArtifact(file, artifact);
     } catch {
-      // artifact persistence is best-effort; never fail a run over it
+      record.storage.report = 'unavailable';
     }
   }
 
   /** Fail a run and persist it, so its artifact never stays 'queued'/'running' on disk. */
-  function failRun(record: RunRecord, result: SpawnFailure): SpawnFailure {
+  function failRun(record: RunRecord, result: SpawnFailure): SpawnResult {
     markFailed(record, result);
     persist(record);
-    return result;
+    return { ...result, ...(record.storage && { storage: record.storage }) };
   }
 
   function recordRun(record: RunRecord): void {
@@ -1019,10 +1085,38 @@ export function createSubagentRuntime(options: {
     run: RunRecord,
     extra: Pick<SpawnOptions, 'signal' | 'onUsage' | 'onResponseStart'> = {},
   ): { runId: string; done: Promise<SpawnResult> } {
-    const done = run.resume
-      ? spawnChild(run.runId, { ...run.resume, ...extra }, run)
-      : Promise.resolve(fail(run.runId, 'crashed', 'Not a durable run: nothing to resume from.', Date.now()));
-    return { runId: run.runId, done };
+    const { runId } = run;
+    const resume = async (): Promise<SpawnResult> => {
+      if (!run.resume || !run.interrupted || run.namespace !== namespace || !/^[\w-]+$/.test(runId)) {
+        return fail(runId, 'crashed', 'Not an interrupted durable run.', Date.now());
+      }
+      let unlock: (() => void) | undefined;
+      try {
+        if (!artifactsDir) throw new Error('Cannot verify ownership without the saved run');
+        const file = path.join(artifactsDir, namespace, `${runId}.json`);
+        unlock = claimRun(file, pidAlive);
+        const current = JSON.parse(fs.readFileSync(file, 'utf8')) as RunRecord;
+        if (
+          !current.interrupted ||
+          current.runId !== runId ||
+          current.namespace !== namespace ||
+          current.ownerSession !== run.ownerSession ||
+          current.sessionFile !== run.sessionFile ||
+          current.startedAt !== run.startedAt ||
+          !current.resume
+        ) {
+          throw new Error('Child already resumed or saved run changed');
+        }
+        // Session-start callers deliberately strip stale per-run extension paths.
+        if (run.resume.extensionPaths === undefined) delete current.resume.extensionPaths;
+        return await spawnChild(runId, { ...current.resume, ...extra }, current);
+      } catch (err) {
+        return fail(runId, 'crashed', `Cannot resume: ${err instanceof Error ? err.message : String(err)}`, Date.now());
+      } finally {
+        unlock?.();
+      }
+    };
+    return { runId, done: resume() };
   }
 
   async function spawnChild(runId: string, opts: SpawnOptions, resumed?: RunRecord): Promise<SpawnResult> {
@@ -1032,6 +1126,35 @@ export function createSubagentRuntime(options: {
     // the guardrail is available can still resume the run.
     if (hostExtensionError !== undefined && resumed) {
       return fail(runId, 'crashed', hostExtensionError, startedAt);
+    }
+    if (resumed?.worktree && !opts.worktree) {
+      return fail(
+        runId,
+        'crashed',
+        'Cannot resume: isolated checkout identity or Git registration changed.',
+        startedAt,
+      );
+    }
+    if (resumed?.sessionFile && !fs.existsSync(resumed.sessionFile)) {
+      return fail(runId, 'crashed', 'Cannot resume: saved transcript is missing.', startedAt);
+    }
+    const verification = opts.verification;
+    const resolveCheck = () => {
+      if (!verification || !opts.worktree || !opts.tools?.includes('bash') || !artifactsDir) return;
+      try {
+        return options.resolveVerification?.(verification, opts.cwd ?? process.cwd());
+      } catch {
+        return undefined;
+      }
+    };
+    const command = resolveCheck();
+    if (verification !== undefined && (typeof command !== 'string' || !command.trim())) {
+      return fail(
+        runId,
+        'verification_failed',
+        'Verification requires a configured check, trusted project, worktree and explicit bash access.',
+        startedAt,
+      );
     }
     let record: RunRecord;
     if (resumed) {
@@ -1043,6 +1166,7 @@ export function createSubagentRuntime(options: {
         endedAt: undefined,
         error: undefined,
         interrupted: undefined,
+        verification: undefined,
       };
       delete (record as RunArtifact).output;
     } else {
@@ -1065,7 +1189,23 @@ export function createSubagentRuntime(options: {
     }
     // Set while still queued too, so a run queued when the host dies is reaped (and resumable).
     record.hostPid = process.pid;
+    record.storage = {
+      report: artifactsDir ? 'unavailable' : 'disabled',
+      transcript: resumed?.sessionFile ? 'saved' : opts.parentSession ? 'unavailable' : 'disabled',
+    };
     recordRun(record);
+    const warnings = [];
+    if (record.storage.report === 'unavailable')
+      warnings.push('Run storage unavailable; reports and patches may not be saved.');
+    if (!opts.parentSession) warnings.push('No persistent parent session; child transcript will not be saved.');
+    if (warnings.length) warnStorage(warnings.join(' '));
+    if (resumed && record.storage.report !== 'saved') {
+      const error = 'Cannot record exclusive resume; saved run left intact.';
+      const result = fail(runId, 'crashed', error, startedAt);
+      markFailed(record, result);
+      record.interrupted = true;
+      return { ...result, storage: record.storage };
+    }
 
     if (hostExtensionError !== undefined) {
       return failRun(record, fail(runId, 'crashed', hostExtensionError, startedAt));
@@ -1118,7 +1258,16 @@ export function createSubagentRuntime(options: {
     record.status = 'running';
     persist(record);
     try {
-      return await runChild(runId, opts, startedAt, record, resumed !== undefined, hostExtensionPaths, forkSnapshot);
+      return await runChild(
+        runId,
+        opts,
+        startedAt,
+        record,
+        resumed !== undefined,
+        hostExtensionPaths,
+        forkSnapshot,
+        command ? { command, authorized: () => resolveCheck() === command } : undefined,
+      );
     } finally {
       release();
       globalSlots.release();
@@ -1133,6 +1282,7 @@ export function createSubagentRuntime(options: {
     resumed: boolean,
     hostExtensionPaths: readonly string[],
     forkSnapshot?: { leafId: string | null; entries: SessionEntry[] },
+    check?: { command: string; authorized: () => boolean },
   ): Promise<SpawnResult> {
     // Before any worktree exists, so a failed import leaves nothing to clean up.
     let sdk: PiSdk;
@@ -1163,7 +1313,19 @@ export function createSubagentRuntime(options: {
     // captured at settle; merge-back is the caller's decision.
     let createdWorktree = false;
     if (opts.worktree && record.worktree) {
-      // Resumed run: continue in the worktree it already wrote to.
+      // Admission can wait for slots. Revalidate after queueing, before loading any resource there.
+      if (!verifyWorktree(record.worktree)) {
+        const result = fail(
+          runId,
+          'crashed',
+          'Cannot resume: isolated checkout identity or Git registration changed.',
+          startedAt,
+        );
+        markFailed(record, result);
+        record.interrupted = true;
+        persist(record);
+        return { ...result, ...(record.storage && { storage: record.storage }) };
+      }
       cwd = record.worktree.path;
     } else if (opts.worktree) {
       const repoRoot = findRepoRoot(cwd);
@@ -1177,7 +1339,8 @@ export function createSubagentRuntime(options: {
       if ('error' in added) {
         return failRun(record, fail(runId, 'crashed', `worktree setup failed: ${added.error}`, startedAt));
       }
-      record.worktree = { path: added.path, repoRoot };
+      record.worktree = { ...added, repoRoot };
+      persist(record);
       createdWorktree = true;
       cwd = added.path;
     }
@@ -1187,6 +1350,10 @@ export function createSubagentRuntime(options: {
     // reaps dead hosts). A resumed run's worktree holds earlier work, so it is
     // never removed here.
     let createdForkFile: string | undefined;
+    const setupFailure = (error: string, kind: SpawnFailureKind = 'crashed'): SpawnResult => ({
+      ...fail(runId, kind, error, startedAt),
+      ...(record.storage && { storage: record.storage }),
+    });
     const cleanupFailedSetup = (error: string, { preserveInterrupted = false } = {}): void => {
       if (createdForkFile) {
         try {
@@ -1213,7 +1380,7 @@ export function createSubagentRuntime(options: {
     if (resumed && !fs.existsSync(cwd)) {
       const error = `Cannot resume: ${cwd} no longer exists`;
       cleanupFailedSetup(error);
-      return fail(runId, 'crashed', error, startedAt);
+      return setupFailure(error);
     }
 
     // Supervisor channel: a closure tool, not a protocol.
@@ -1252,8 +1419,8 @@ export function createSubagentRuntime(options: {
     // With an owning session, the child's own session is a standard pi JSONL
     // written as it runs (pi flushes it at the first reply), so its transcript
     // survives a host crash and resumeDetached() can reopen it.
-    const resumeFile =
-      resumed && record.sessionFile && fs.existsSync(record.sessionFile) ? record.sessionFile : undefined;
+    const resumeFile = resumed ? record.sessionFile : undefined;
+    let staged: ReturnType<typeof stageTranscript> | undefined;
     let sessionManager: SessionManager;
     let session: Awaited<ReturnType<PiSdk['createAgentSession']>>['session'];
     let inExtensionSetup = false;
@@ -1267,7 +1434,7 @@ export function createSubagentRuntime(options: {
         if (resolved.error || !resolved.model) {
           const error = resolved.error ?? `Unknown model: ${opts.model}`;
           cleanupFailedSetup(error);
-          return fail(runId, 'crashed', error, startedAt);
+          return setupFailure(error);
         }
         model = resolved.model;
         thinkingLevel ??= resolved.thinkingLevel;
@@ -1283,12 +1450,12 @@ export function createSubagentRuntime(options: {
       const hostResolved = await resolveExtensionSpecs(sdk, hostExtensionPaths, hostCwd, agentDir, settingsManager);
       if (hostResolved.error) {
         cleanupFailedSetup(hostResolved.error, { preserveInterrupted: true });
-        return fail(runId, 'crashed', hostResolved.error, startedAt);
+        return setupFailure(hostResolved.error);
       }
       const spawnResolved = await resolveExtensionSpecs(sdk, opts.extensionPaths ?? [], cwd, agentDir, settingsManager);
       if (spawnResolved.error) {
         cleanupFailedSetup(spawnResolved.error, { preserveInterrupted: true });
-        return fail(runId, 'crashed', spawnResolved.error, startedAt);
+        return setupFailure(spawnResolved.error);
       }
       const extensionPaths = mergeExtensionPaths(hostResolved.paths, spawnResolved.paths);
       const loader = new sdk.DefaultResourceLoader({
@@ -1316,13 +1483,15 @@ export function createSubagentRuntime(options: {
       );
       if (loadError) {
         cleanupFailedSetup(loadError, { preserveInterrupted: true });
-        return fail(runId, 'crashed', loadError, startedAt);
+        return setupFailure(loadError);
       }
       inExtensionSetup = false;
 
       // Create the child sessionManager last so model/extension failures never write a forked file.
       if (resumeFile) {
-        sessionManager = sdk.SessionManager.open(resumeFile);
+        if (!record.contract) throw new Error('Saved child has no runtime contract; start a fresh task instead.');
+        staged = stageTranscript(resumeFile);
+        sessionManager = sdk.SessionManager.open(staged.file);
       } else if (opts.fork) {
         if (opts.parentSession !== undefined && fs.existsSync(opts.parentSession)) {
           const sessionsDir = subagentsDir('sessions');
@@ -1387,12 +1556,24 @@ export function createSubagentRuntime(options: {
         } else {
           const error = 'fork requested but no parent session is available';
           cleanupFailedSetup(error);
-          return fail(runId, 'crashed', error, startedAt);
+          return setupFailure(error);
         }
       } else if (opts.parentSession !== undefined) {
         sessionManager = sdk.SessionManager.create(cwd, subagentsDir('sessions'), {
           parentSession: opts.parentSession,
         });
+        // Pi opens the file lazily. A known storage failure must not discard a
+        // useful answer or promise a restart from a transcript we cannot save.
+        try {
+          const dir = sessionManager.getSessionDir();
+          fs.mkdirSync(dir, { recursive: true });
+          fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
+        } catch {
+          warnStorage('Child transcript directory unavailable; running in memory without automatic resume.');
+          sessionManager = sdk.SessionManager.inMemory(cwd);
+          record.resume = undefined;
+          persist(record);
+        }
       } else {
         sessionManager = sdk.SessionManager.inMemory(cwd);
       }
@@ -1412,15 +1593,19 @@ export function createSubagentRuntime(options: {
     } catch (err) {
       // spawn() never rejects: a setup throw settles as a typed crash.
       const error = err instanceof Error ? err.message : String(err);
-      cleanupFailedSetup(error, { preserveInterrupted: inExtensionSetup });
-      return fail(runId, 'crashed', error, startedAt);
+      staged?.discard();
+      cleanupFailedSetup(error, { preserveInterrupted: inExtensionSetup || !!resumeFile });
+      return setupFailure(error);
     }
 
     let abortReason: string | undefined;
+    let pendingAbort: Promise<void> | undefined;
     const abortOnce = (reason: string) => {
       if (abortReason !== undefined) return;
       abortReason = reason;
-      void session.abort();
+      pendingAbort = session.abort().catch(() => {
+        abortReason = `${reason}; child abort failed`;
+      });
     };
     // Host exit (not a cancel) interrupts a durable run: it keeps its worktree and resumes later.
     let interrupted = false;
@@ -1472,7 +1657,9 @@ export function createSubagentRuntime(options: {
     // From message_end, not session.messages, so a resumed run doesn't count its first attempt again.
     const modelUsage = new Map<string, UsageRecord>();
     const usageNote = opts.agent ? `${namespace}: ${opts.agent}` : namespace;
+    let rejected: string | undefined;
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+      if (staged || rejected) return;
       // Typed narrowing: a pi event rename fails the build here instead of
       // silently disabling budget enforcement.
       switch (event.type) {
@@ -1537,6 +1724,62 @@ export function createSubagentRuntime(options: {
       armStall();
     });
 
+    // Pi may still be in prompt/auth preflight when abort() sees an idle agent.
+    // Guard the actual request after extension loadout and prompt hooks have run.
+    const checkAbort = (signal?: AbortSignal) => {
+      if (abortReason) throw new Error(abortReason);
+      signal?.throwIfAborted();
+    };
+    const builtinActive = (name: string) =>
+      session.getActiveToolNames().includes(name) &&
+      session.getAllTools().some((t) => t.name === name && t.sourceInfo.source === 'builtin');
+    // _prepareRun can otherwise compact saved context before the contract check.
+    const restoreCompaction = staged && session.autoCompactionEnabled;
+    if (restoreCompaction) session.setAutoCompactionEnabled(false);
+    const prepare = session.agent.prepareRequest;
+    let firstRequest = true;
+    session.agent.prepareRequest = (request, signal) => {
+      checkAbort(signal);
+      if (rejected) throw new Error(rejected);
+      if (
+        opts.builtinReadersOnly &&
+        session
+          .getActiveToolNames()
+          .some((name) => !['read', 'grep', 'find', 'ls'].includes(name) || !builtinActive(name))
+      ) {
+        rejected = 'Read-only dispatch requires the original built-in readers.';
+        throw new Error(rejected);
+      }
+      if (record.resume && firstRequest) {
+        try {
+          const contract = childContract(session);
+          const previous = record.contract;
+          if (previous) {
+            const changed = (Object.keys(contract) as (keyof ChildContract)[]).filter(
+              (k) => contract[k] !== previous[k],
+            );
+            if (changed.length) throw new Error(`Child configuration changed: ${changed.join(', ')}`);
+          }
+          staged?.accept(sessionManager);
+          staged = undefined;
+          if (restoreCompaction) session.setAutoCompactionEnabled(true);
+          record.contract = contract;
+          firstRequest = false;
+          persist(record);
+        } catch (error) {
+          rejected = error instanceof Error ? error.message : String(error);
+          throw error;
+        }
+      }
+      return prepare?.(request, signal);
+    };
+    const transform = session.agent.transformContext;
+    session.agent.transformContext = async (messages, signal) => {
+      checkAbort(signal);
+      const result = transform ? await transform(messages, signal) : messages;
+      checkAbort(signal);
+      return result;
+    };
     let promptError: unknown;
     let prompted = false;
     try {
@@ -1570,12 +1813,23 @@ export function createSubagentRuntime(options: {
       opts.signal?.removeEventListener('abort', onSignalAbort);
     }
 
+    await pendingAbort;
+    if ((staged && !abortReason) || rejected) {
+      unsubscribe();
+      session.dispose();
+      staged?.discard();
+      const error = rejected ?? abortReason ?? String(promptError ?? 'Resume ended before inference');
+      cleanupFailedSetup(error, { preserveInterrupted: !abortReason || interrupted });
+      return setupFailure(error, abortReason ? 'aborted' : 'crashed');
+    }
     const messages = session.messages as readonly any[];
-    const text = lastAssistantText(opts.fork ? ownMessages : messages);
-    const usage = opts.fork ? { ...liveUsage } : sumUsage(messages);
+    const text = lastAssistantText(opts.fork || resumed ? ownMessages : messages);
+    const usage = opts.fork || resumed ? { ...liveUsage } : sumUsage(messages);
     const stateError = childSessionError(session);
+    const canCheck = check && !abortReason && !promptError && !stateError && text && builtinActive('bash');
     unsubscribe();
     session.dispose();
+    staged?.discard();
     // If a forked child never prompted (e.g. aborted before prompt()), drop the
     // untouched fork file so neither cancels nor pre-prompt interrupts leave an
     // unused copy of the parent (an interrupted run restarts from opts.prompt instead).
@@ -1586,32 +1840,39 @@ export function createSubagentRuntime(options: {
         // best-effort
       }
     }
-    // Worktree handoff/cleanup policy:
-    // - Every run with a worktree captures its full patch (incl. untracked
-    //   files) beside the artifact — including timeouts, stalls and
-    //   turn/tool-call budget aborts, so a builder that runs out of time
-    //   doesn't lose its work.
-    // - The worktree itself is kept on disk for the 7-day inspection window
-    //   and removed by sweepRunArtifacts alongside the aged-out artifact.
-    // - A run the caller cancelled (opts.signal: cancel/host-shutdown) has its
-    //   worktree removed immediately so an interrupt or parent exit can never
-    //   leak a detached worktree; its patch (if any) stays at
-    //   <artifactsDir>/<namespace>/<runId>.patch. The worktree is dropped from
-    //   the record so /fleet never advertises a path that no longer exists.
-    if (record.worktree) {
-      if (artifactsDir) {
-        try {
-          const dir = path.join(artifactsDir, namespace);
-          fs.mkdirSync(dir, { recursive: true });
-          const handoff = captureHandoff(record.worktree.path, path.join(dir, `${runId}.patch`));
-          if (handoff.patchPath) record.worktree.patchPath = handoff.patchPath;
-          record.worktree.changedFiles = handoff.changedFiles;
-        } catch {
-          // handoff capture is best-effort; the worktree path on the record is the fallback
+    // Capture partial work even when the worker fails. Never run a check against
+    // a failed worker or use its prose as verification evidence.
+    if (record.worktree && record.storage) {
+      const wt = record.worktree;
+      record.storage.patch = 'unavailable';
+      if (artifactsDir && wt.baseCommit && wt.identity) {
+        const patchPath = path.join(artifactsDir, namespace, `${runId}.patch`);
+        const handoff = await captureVerifiedHandoff(
+          { path: wt.path, baseCommit: wt.baseCommit, identity: wt.identity },
+          patchPath,
+          canCheck && check ? { ...check, ...(opts.signal ? { signal: opts.signal } : {}) } : undefined,
+        );
+        wt.patchPath = handoff.patchPath ?? undefined;
+        wt.changedFiles = handoff.error ? undefined : handoff.changedFiles;
+        if (!handoff.error) record.storage.patch = handoff.patchPath ? 'saved' : 'empty';
+        if (opts.verification) {
+          // Keep only the name, never the user-configured shell source, in public artifacts.
+          const { command: _command, ...evidence } = handoff.verification;
+          record.verification = { ...evidence, command: opts.verification };
         }
       }
-      if (opts.signal?.aborted && !interrupted) {
-        removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
+      if (opts.signal?.aborted && !abortReason) {
+        interrupted = record.resume !== undefined && opts.signal.reason === HOST_EXIT;
+        abortReason = interrupted ? INTERRUPTED_ERROR : 'Aborted by caller';
+      }
+      if (
+        opts.signal?.aborted &&
+        !interrupted &&
+        record.storage.patch !== 'unavailable' &&
+        verifyWorktree(wt) &&
+        unchangedHead(wt)
+      ) {
+        removeWorktree(wt.repoRoot ?? null, wt.path);
         record.worktree = undefined;
       }
     }
@@ -1622,8 +1883,9 @@ export function createSubagentRuntime(options: {
     if (transcript.length > 0) record.transcript = [...transcript];
 
     // Only advertise a session file pi actually flushed (it waits for the first reply).
-    const sessionFile = opts.parentSession !== undefined ? sessionManager.getSessionFile() : undefined;
+    const sessionFile = resumeFile ?? (opts.parentSession !== undefined ? sessionManager.getSessionFile() : undefined);
     record.sessionFile = sessionFile && fs.existsSync(sessionFile) ? sessionFile : undefined;
+    if (record.storage && opts.parentSession) record.storage.transcript = record.sessionFile ? 'saved' : 'unavailable';
 
     const finish = (result: SpawnResult): SpawnResult => {
       if (result.ok) {
@@ -1644,7 +1906,11 @@ export function createSubagentRuntime(options: {
           // shortcut: a run that settles after its session was replaced (stale pi) goes unrecorded.
         }
       }
-      return result;
+      return {
+        ...result,
+        ...(record.storage && { storage: record.storage }),
+        ...(record.verification && { verification: record.verification }),
+      };
     };
 
     if (abortReason !== undefined) {
@@ -1678,6 +1944,18 @@ export function createSubagentRuntime(options: {
         text: '',
         usage,
         durationMs,
+      });
+    }
+    if (check && record.verification?.verdict !== 'same-patch') {
+      const v = record.verification;
+      return finish({
+        ok: false,
+        runId,
+        kind: 'verification_failed',
+        text,
+        usage,
+        durationMs,
+        error: `Verification ${v?.outcome ?? 'not-run'}; export ${v?.verdict ?? 'unverified'}`,
       });
     }
     if (opts.outputSchema) {
