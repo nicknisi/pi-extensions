@@ -250,12 +250,15 @@ export default function relay(pi: ExtensionAPI) {
     }
     if (letter.kind === 'reply' && letter.replyTo) {
       const waiter = askWaiters.get(letter.replyTo);
-      if (waiter?.peer === letter.from.addr) {
-        waiter.settle({ replied: true, body: letter.body, from: letter.from.name });
-        auditDelivery('deliver');
-        return true;
+      if (!waiter || waiter.peer === letter.from.addr) {
+        // The sender can still be awaiting the original deposit receipt.
+        clearAsk(root, self!.addr, letter.replyTo, 'out', letter.from.addr);
+        if (waiter) {
+          waiter.settle({ replied: true, body: letter.body, from: letter.from.name });
+          auditDelivery('deliver');
+          return true;
+        }
       }
-      if (!waiter) clearAsk(root, self!.addr, letter.replyTo, 'out', letter.from.addr);
     }
     if (letter.kind === 'ask') trackIncomingAsk(root, self!.addr, letter);
     // details feeds the TUI renderer only (never sent to the LLM); content
@@ -804,9 +807,10 @@ export default function relay(pi: ExtensionAPI) {
           if (!sent.letter) return toolResult(sent.error!);
           const outcome: AskOutcome =
             generation === sessionGeneration && reply ? await reply : { replied: false, reason: 'session shutdown' };
-          clearAsk(root, senderAddr, sent.letter.id, 'out', record.addr);
-          if (!outcome.replied)
+          if (!outcome.replied) {
+            clearAsk(root, senderAddr, sent.letter.id, 'out', record.addr);
             return toolResult(`Ask ${sent.letter.id.slice(0, 8)} to "${record.name}": ${outcome.reason}.`);
+          }
           return toolResult(`"${record.name}" replied:\n\n${outcome.body}`);
         }
         case 'reply': {

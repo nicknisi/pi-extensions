@@ -407,32 +407,27 @@ it('routes a reply that arrives before the ask receipt settles to the waiting as
   const host = start();
   writeRecord(root, p);
   const self = deriveAddr('/work', 'self');
-  let answered = false;
-  // A scripted peer that replies first and only acks the ask afterwards.
-  const consumer = setInterval(() => {
-    if (answered) return;
-    const claim = claimInbox(root, p.addr);
-    if (!claim) return;
-    const ask = readClaimedLetter(root, p.addr, claim.claimToken, claim.fileTokens[0]!)!;
-    answered = true;
-    deposit(root, self, {
-      id: 'early-reply',
-      kind: 'reply',
-      replyTo: ask.id,
-      body: 'pong',
-      ts: Date.now(),
-      from: { addr: p.addr, name: p.name, cwd: p.cwd },
-    });
-    setTimeout(() => ackClaimedLetter(root, p.addr, claim.claimToken, claim.fileTokens[0]!), 800);
-  }, 50);
+  const started = Date.now();
+  const waiting = host.run({ action: 'ask', to: p.sessionId, message: 'ping', timeoutMs: 10_000 });
+  const claim = claimInbox(root, p.addr)!;
+  const token = claim.fileTokens[0]!;
+  const ask = readClaimedLetter(root, p.addr, claim.claimToken, token)!;
+  expect(readOutgoingAsk(root, self, ask.id)?.toAddr).toBe(p.addr);
+
+  // The peer answers while still holding the original ask unacknowledged.
+  const reply: Letter = { id: 'early-reply', kind: 'reply', replyTo: ask.id, body: 'pong', ts: Date.now(), from: p };
+  deposit(root, self, reply);
   try {
-    const started = Date.now();
-    const result = await host.run({ action: 'ask', to: p.sessionId, message: 'ping', timeoutMs: 10_000 });
-    expect(result.content[0]!.text).toContain('replied:\n\npong');
-    expect(Date.now() - started).toBeLessThan(5000);
+    expect(await awaitReceipt(root, self, reply, 2000)).toBe('delivered');
+    expect.soft(readOutgoingAsk(root, self, ask.id)).toBeNull();
+    const cancel = host.run({ action: 'cancel', messageId: ask.id });
+    expect(unreadCount(root, p.addr)).toBe(0);
+    expect((await cancel).content[0]!.text).toContain('No outstanding ask');
   } finally {
-    clearInterval(consumer);
+    ackClaimedLetter(root, p.addr, claim.claimToken, token);
   }
+  expect((await waiting).content[0]!.text).toContain('replied:\n\npong');
+  expect(Date.now() - started).toBeLessThan(5000);
 }, 15_000);
 
 it('watch notifies idle↔working changes and survives an unreadable root', () => {
