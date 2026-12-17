@@ -111,13 +111,19 @@ describe('draft-review recipe', () => {
       'editor',
       'reviewer',
     ]);
-    expect(JSON.parse(calls[5]!.prompt).open).toEqual([{ ...open, id: 'D1', issue: date.issue, status: 'reopened' }]);
+    expect(JSON.parse(calls[5]!.prompt).open).toEqual([
+      { ...open, id: 'D1', issue: date.issue, originalQuote: date.quote, status: 'reopened' },
+    ]);
     for (const call of calls) {
       expect(call.tools).toEqual([]);
       expect(call.systemPrompt).not.toContain(injection);
       expect(call.outputSchema).toBeDefined();
     }
-    expect(JSON.parse(calls[3]!.prompt)).toEqual({ ...args, ...edit, open: [{ ...open, issue: time.issue }] });
+    expect(JSON.parse(calls[3]!.prompt)).toEqual({
+      ...args,
+      ...edit,
+      open: [{ ...open, issue: time.issue, originalQuote: time.quote }],
+    });
     expect(JSON.parse(calls[4]!.prompt).prior).toMatchObject([{ ...fixed }, open]);
   });
 
@@ -137,6 +143,34 @@ describe('draft-review recipe', () => {
     const duplicate = await execute({ ...first, newFindings: [a, { ...a, issue: ' Missing citation ' }] });
     expect(duplicate.value).toMatchObject({ outcome: 'unverified', lastValid: null });
     expect(duplicate.calls).toHaveLength(1);
+  });
+
+  it('keeps the original passages distinct after matching recheck quotes', async () => {
+    const issue = 'Needs evidence';
+    const checks = ['D1', 'D2'].map((id) => ({ id, status: 'open', quote: 'Ships', reason: issue }));
+    const { calls } = await execute(
+      {
+        ...first,
+        newFindings: [
+          { issue, quote: 'Ships' },
+          { issue, quote: 'soon' },
+        ],
+      },
+      edit,
+      { ...first, checks, newFindings: [] },
+      { draft: 'Ships later' },
+      'aborted',
+    );
+    expect(JSON.parse(calls[4]!.prompt).prior).toMatchObject([
+      { id: 'D1', originalQuote: 'Ships', quote: 'Ships' },
+      { id: 'D2', originalQuote: 'soon', quote: 'Ships' },
+    ]);
+  });
+
+  it.each(['aborted', 'malformed'])('locates a compact %s review that never became valid', async (reason) => {
+    const { spawn } = scripted(reason === 'aborted' ? reason : {});
+    const { value } = await runScript({ script, args: { ...args, draft: 'x'.repeat(18000) }, cwd: '.', spawn });
+    expect(value).toMatchObject({ history: [], failedReviewSeq: 0 });
   });
 
   it('does not reissue a finding whose current recheck quote changed', async () => {

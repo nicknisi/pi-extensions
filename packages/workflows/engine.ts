@@ -193,13 +193,15 @@ export interface JournalEntry {
   result: EngineSpawnResult;
 }
 
+type ReplayPolicy = boolean | 'pending' | 'unknown';
+
 /**
  * Relaunch replay. take() is called synchronously in start order: agents whose
  * position and inputs match a prior successful run return its saved result;
  * the first mismatch, failure, or gap — and every agent after it — runs again.
  */
 export interface Replay {
-  take(seq: number, key: string, requireVerified?: boolean): EngineSpawnOk | undefined;
+  take(seq: number, key: string, policy?: ReplayPolicy): EngineSpawnOk | undefined;
   record(entry: JournalEntry): void;
 }
 
@@ -213,14 +215,24 @@ export function createReplay(
   let mode: 'matching' | 'blocked' | 'fresh' = 'matching';
   let matched = 0;
   return {
-    take(seq, key, requireVerified) {
-      if (legacy && requireVerified && matched) throw new Error('Unchecked legacy workflow journal');
-      if (mode === 'blocked') throw new Error('Could not invalidate workflow replay');
+    take(seq, key, policy) {
+      if (mode === 'blocked') throw new Error('Workflow replay blocked');
+      if (legacy && matched && policy === true) {
+        mode = 'blocked';
+        throw new Error('Unchecked legacy workflow journal');
+      }
       if (mode === 'fresh') return undefined;
-      const entry = legacy && requireVerified ? undefined : bySeq.get(seq);
-      if (seq === matched && entry?.key === key && entry.result.ok) {
+      const entry = legacy && policy === true ? undefined : bySeq.get(seq);
+      const cached = seq === matched && entry?.key === key && entry.result.ok ? entry.result : undefined;
+      // Never guess at an unknown policy. A direct false input permits a
+      // provisional match, but not new dispatch until the declaration runs.
+      if (legacy && ((cached && policy === 'unknown') || (matched && !cached && typeof policy === 'string'))) {
+        mode = 'blocked';
+        throw new Error('Resolve requiresJournal before using legacy workflow results');
+      }
+      if (cached) {
         matched++;
-        return entry.result;
+        return cached;
       }
       // Invalidate before dispatch. A failure must also block parallel siblings.
       mode = 'blocked';
@@ -250,6 +262,37 @@ export interface RunScriptResult {
 // ── Internals ──────────────────────────────────────────────────────────────
 
 const STRIP_META = /export\s+const\s+meta\s*=/;
+// Static evaluation in an empty VM can disagree with the script. Only trust
+// literal metadata or a direct boolean input here, never evaluate script code
+// a second time with real arguments to guess an unresolved policy.
+function pendingPolicy(script: string, args: unknown): ReplayPolicy {
+  const declaration = STRIP_META.exec(script);
+  if (!declaration) return 'unknown';
+  const body = script.slice(declaration.index + declaration[0].length);
+  const open = /^\s*\{/.exec(body);
+  if (!open) return 'unknown';
+  const property =
+    /\s*['"]?(name|description|requiresJournal)['"]?\s*:\s*(true|false|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|args\.([\w$]+))\s*(,?)/y;
+  let offset = open[0].length;
+  let policy: ReplayPolicy = false;
+  for (;;) {
+    property.lastIndex = offset;
+    const match = property.exec(body);
+    if (!match) break;
+    offset = property.lastIndex;
+    if (match[1] === 'requiresJournal') {
+      if (match[3]) {
+        const value =
+          args && typeof args === 'object' ? Object.getOwnPropertyDescriptor(args, match[3])?.value : undefined;
+        if (typeof value !== 'boolean') return 'unknown';
+        policy = value || 'pending';
+      } else policy = match[2] === 'true';
+    }
+    if (!match[4]) break;
+  }
+  return /^\s*\}\s*(?:;|$|\n\s*(?:return|const|let|await|if|throw)\b)/.test(body.slice(offset)) ? policy : 'unknown';
+}
+
 const DEFAULT_TOOLS = ['read', 'grep', 'find', 'ls'];
 const MAX_LOG_ENTRIES = 200;
 const MAX_LOG_CHARS = 2000;
@@ -365,7 +408,11 @@ export async function runScript(opts: RunScriptOptions): Promise<RunScriptResult
     // Replay lookup must run before the first await so it happens in start order.
     const key = opts.replay ? agentKey(spawnOpts) : '';
     // A dynamic declaration may run after an await, even after this call.
-    const cached = opts.replay?.take(seq, key, compiled.metaPending || compiled.meta?.requiresJournal === true);
+    const cached = opts.replay?.take(
+      seq,
+      key,
+      compiled.metaPending ? pendingPolicy(script, args) : compiled.meta?.requiresJournal === true,
+    );
 
     let attempt: AbortController | undefined;
     let stopped = false;

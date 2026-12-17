@@ -7,9 +7,11 @@
  * relaunch replays it through engine.createReplay.
  */
 
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { HOST_EXIT, pidAlive } from '@nicknisi/pi-shared';
 import {
   createReplay,
@@ -72,6 +74,7 @@ interface StoredRun {
   /** Owning pi session file and host pid: how a reopened session finds its interrupted runs. */
   ownerSession?: string | undefined;
   hostPid?: number;
+  hostIdentity?: HostIdentity;
   interrupted?: boolean | undefined;
 }
 
@@ -178,6 +181,54 @@ function readHashes(file: string): Map<number, string> {
   return hashes;
 }
 
+interface HostIdentity {
+  origin: number;
+  start?: string | undefined;
+}
+
+// Use the kernel's start stamp across processes. Never infer death from a
+// failed lookup. The Node time origin also distinguishes rapid self-PID reuse
+// and is shared by worker threads and extension reloads.
+function processStart(pid: number): string | undefined {
+  try {
+    if (process.platform === 'linux') {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]; // field 22
+      const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      if (boot && ticks && /^\d+$/.test(ticks)) return `${boot}:${ticks}`;
+    } else if (process.platform === 'darwin') {
+      const start = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+        encoding: 'utf8',
+        env: { LC_ALL: 'C', TZ: 'UTC' },
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (start) return start;
+    }
+  } catch {
+    // Fall back to PID liveness on unsupported or restricted hosts.
+  }
+  return undefined;
+}
+
+let cachedIdentity: HostIdentity | undefined;
+function hostIdentity(): HostIdentity {
+  return (cachedIdentity ??= { origin: performance.timeOrigin, start: processStart(process.pid) });
+}
+
+function ownerAlive(pid: number, identity?: HostIdentity): boolean {
+  if (!pidAlive(pid)) return false;
+  if (pid === process.pid && Number.isFinite(identity?.origin)) return identity?.origin === performance.timeOrigin;
+  if (!identity?.start || typeof identity.start !== 'string') return true;
+  const start = processStart(pid);
+  return !start || start === identity.start;
+}
+
+function liveLegacyWriter(stored: StoredRun): boolean {
+  return (
+    !stored.attemptId && stored.status === 'running' && typeof stored.hostPid === 'number' && pidAlive(stored.hostPid)
+  );
+}
+
 /** A populated directory cannot be replaced by rename. A late reaper can
  * unlink only the dead owner's unique marker, never a successor's. */
 function claimWriter(dir: string): () => void {
@@ -186,7 +237,7 @@ function claimWriter(dir: string): () => void {
   const temp = `${lock}.${owner}`;
   fs.mkdirSync(temp, { mode: 0o700 });
   try {
-    fs.writeFileSync(path.join(temp, owner), '', { flag: 'wx' });
+    fs.writeFileSync(path.join(temp, owner), JSON.stringify(hostIdentity()), { flag: 'wx' });
     try {
       fs.renameSync(temp, lock);
     } catch (error) {
@@ -195,7 +246,9 @@ function claimWriter(dir: string): () => void {
       const marker = markers[0];
       const pid = marker?.match(/^(\d+)-[\da-f-]{36}$/)?.[1];
       if (marker) {
-        if (markers.length !== 1 || !pid || pidAlive(Number(pid))) {
+        const content = pid && fs.readFileSync(path.join(lock, marker), 'utf8');
+        const identity = content ? (JSON.parse(content) as HostIdentity) : undefined;
+        if (markers.length !== 1 || !pid || ownerAlive(Number(pid), identity)) {
           throw new Error(`Workflow ${path.basename(dir)} is already running.`);
         }
         fs.unlinkSync(path.join(lock, marker));
@@ -227,7 +280,9 @@ function interrupted(dir: string, stored: StoredRun, ownerSession: string): bool
   }
   return (
     stored.interrupted === true ||
-    (stored.status === 'running' && typeof stored.hostPid === 'number' && !pidAlive(stored.hostPid))
+    (stored.status === 'running' &&
+      typeof stored.hostPid === 'number' &&
+      !ownerAlive(stored.hostPid, stored.hostIdentity))
   );
 }
 
@@ -272,7 +327,10 @@ export function sweepWorkflowRuns(root: string, maxAgeMs: number, now = Date.now
       if (now - fs.statSync(dir).mtimeMs <= maxAgeMs) continue;
       const release = claimWriter(dir);
       try {
-        if (now - fs.statSync(dir).mtimeMs > maxAgeMs) fs.rmSync(dir, { recursive: true, force: true });
+        if (now - fs.statSync(dir).mtimeMs <= maxAgeMs) continue;
+        const metadata = path.join(dir, 'run.json');
+        if (fs.existsSync(metadata) && liveLegacyWriter(JSON.parse(fs.readFileSync(metadata, 'utf8')))) continue;
+        fs.rmSync(dir, { recursive: true, force: true });
       } finally {
         release();
       }
@@ -357,7 +415,8 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
   const release = claimWriter(dir);
   try {
     const run = startClaimedRun(runs, opts, id, dir);
-    run.done = run.done.finally(release);
+    if (run.status === 'failed') release();
+    else run.done = run.done.finally(release);
     return run;
   } catch (error) {
     release();
@@ -488,6 +547,7 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
   ) {
     throw new Error(`Workflow ${id} changed before it could be relaunched.`);
   }
+  if (previous && liveLegacyWriter(previous)) throw new Error(`Workflow ${id} is already running.`);
   const attemptId = randomUUID();
   const controller = new AbortController();
   const gate = createRunGate();
@@ -530,6 +590,7 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
       agents: run.agents.length,
       ownerSession: opts.ownerSession,
       hostPid: process.pid,
+      hostIdentity: hostIdentity(),
       interrupted: run.interrupted,
     };
     try {
@@ -543,7 +604,9 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
   runs.set(id, run);
   if (!persist()) {
     // Never dispatch work against the previous attempt's metadata.
-    if (previous) run.staleAttemptId = previous.attemptId ?? null;
+    if (previous && (previous.script !== opts.script || JSON.stringify(previous.args) !== JSON.stringify(inputArgs))) {
+      run.staleAttemptId = previous.attemptId ?? null;
+    }
     run.status = 'failed';
     run.summary = 'Could not save workflow metadata (run.json).';
     run.endedAt = Date.now();

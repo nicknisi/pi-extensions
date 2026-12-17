@@ -37,7 +37,7 @@ const reviewer = {
   schema: review,
   systemPrompt:
     boundary +
-    'Independently review the entire current draft. Do not rewrite it. Return exactly one check per prior ID, even previously fixed ones. Mark regressions open. Explain each decision and quote the relevant current draft substring verbatim, including for fixes. For omissions quote nearby context. Report only genuinely new defects in newFindings with a verbatim quote. Use distinct quotes for separate passages with the same issue. Use empty arrays when applicable. Approve only if the criteria are met and nothing is open or new; otherwise revise. If unsure or unable to verify, return unverified.',
+    'Independently review the entire current draft. Do not rewrite it. Return exactly one check per prior ID, even previously fixed ones. Use originalQuote to distinguish similar prior findings. Mark regressions open. Explain each decision and quote the relevant current draft substring verbatim, including for fixes. For omissions quote nearby context. Report only genuinely new defects in newFindings with a verbatim quote. Use distinct quotes for separate passages with the same issue. Use empty arrays when applicable. Approve only if the criteria are met and nothing is open or new; otherwise revise. If unsure or unable to verify, return unverified.',
 };
 const editor = {
   label: 'editor',
@@ -79,7 +79,7 @@ function assess(result, draft, prior) {
     const item = checks.get(previous.id);
     if (!item) return;
     const status = previous.status === 'fixed' && item.status === 'open' ? 'reopened' : item.status;
-    defects.push({ ...item, issue: previous.issue, status });
+    defects.push({ ...item, issue: previous.issue, originalQuote: previous.originalQuote ?? previous.quote, status });
   }
   const findingKey = ({ issue, quote }) => JSON.stringify([issue.trim(), quote]);
   const issues = new Set(history.flatMap((round) => round.defects.map(findingKey)));
@@ -116,6 +116,7 @@ function finish(outcome, reason) {
     rounds,
     reason,
     lastValidRound: history.at(-1)?.round ?? null,
+    ...(rounds > history.length ? { failedReviewSeq: 2 * (rounds - 1) } : {}),
     history: history.map(({ round, verdict, defects }) => ({
       round,
       verdict,
@@ -126,7 +127,7 @@ function finish(outcome, reason) {
     })),
     evidenceFile: null,
     evidence:
-      'Open evidenceFile in the run directory. Original: args.draft. In journal use result.data from the last valid row for each seq matching reviewSeq or editSeq. Do not use the mutable relaunch files.',
+      'Open evidenceFile in the run directory. Original: args.draft. In journal use result.data from the last valid row for each seq matching reviewSeq, editSeq or failedReviewSeq. Do not use the mutable relaunch files.',
   };
   // Leave room for the runner to replace null with the attempt filename.
   return JSON.stringify({ ...compact, draft }, null, 2).length <= 16384 - 64 ? { ...compact, draft } : compact;

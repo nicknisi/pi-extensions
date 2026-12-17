@@ -222,6 +222,46 @@ describe('session_shutdown → session_start relaunch', () => {
     expect((await run(first, { relaunch })).content[0]!.text).toContain('latest');
   });
 
+  it.each(['tool', 'command', 'automatic'])(
+    'reports a failed %s launch and allows an unchanged retry',
+    async (source) => {
+      const ext = loadExtension();
+      const ctx = fakeCtx({ hasUI: true, cwd: tmp(), sessionFile: 'session' });
+      const first = await ext.tool.execute(
+        't',
+        { action: 'run', script: 'return 1;', background: false },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const relaunch = first.details.id as string;
+      const dir = path.join(subagentsRoot, 'workflow-runs', relaunch);
+      const blocker = path.join(dir, `run.json.${process.pid}.tmp`);
+      fs.mkdirSync(blocker);
+      if (source === 'automatic') {
+        fs.writeFileSync(
+          path.join(dir, 'run.json'),
+          JSON.stringify({ ...runJson(relaunch), status: 'stopped', interrupted: true }),
+        );
+        await ext.emit('session_start', ctx);
+      } else if (source === 'command') {
+        await ext.wf.handler(`relaunch ${relaunch}`, ctx);
+      } else {
+        const failed = await ext.tool.execute('t', { action: 'run', relaunch }, undefined, undefined, ctx);
+        expect(failed.details.background).not.toBe(true);
+        expect(failed.details).toMatchObject({ id: relaunch, status: 'failed' });
+        expect(failed.content[0]!.text).toContain('Could not save workflow metadata');
+      }
+      if (source !== 'tool') expect(ctx.notes.join(' ')).toContain('Could not save workflow metadata');
+      expect(ctx.notes.join(' ')).not.toMatch(/Started workflow|Relaunching/);
+      expect(ext.messages).toHaveLength(0);
+      fs.rmdirSync(blocker);
+      await ext.wf.handler(`relaunch ${relaunch}`, ctx);
+      const msg = await waitFor(() => ext.messages[0]);
+      expect(msg.content).toContain('completed');
+    },
+  );
+
   it('refuses to relaunch a run whose directory is gone', async () => {
     const projectA = tmp();
     const ext = loadExtension();

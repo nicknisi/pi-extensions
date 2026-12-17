@@ -669,7 +669,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
     ctx: ExtensionContext,
     req: LaunchRequest,
     opts: { timeoutMs?: number | undefined; signal?: AbortSignal | undefined; onSettled?: (run: WorkflowRun) => void },
-  ): WorkflowRun | { error: string } {
+  ): WorkflowRun | { error: string; details?: Record<string, unknown> } {
     const ownerSession = ctx.sessionManager.getSessionFile();
     const cwd = req.cwd ?? ctx.cwd;
     let run: WorkflowRun;
@@ -696,6 +696,14 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
       return { error: error instanceof Error ? error.message : String(error) };
     }
     footer();
+    // Failed publication is synchronous. Report it once, with the same
+    // details as a settled foreground run, before announcing any launch.
+    if (run.status === 'failed') {
+      return {
+        error: `Workflow ${formatRunResult(run)}`,
+        details: { id: run.id, label: run.label, status: run.status },
+      };
+    }
     void run.done.then(() => {
       footer();
       // An interrupted run reports when it finishes after its session reopens.
@@ -866,7 +874,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
         timeoutMs: params.timeoutMs,
         ...(background ? { onSettled: (r: WorkflowRun) => deliver(r, true) } : { signal: signal ?? undefined }),
       });
-      if ('error' in run) return text(run.error);
+      if ('error' in run) return text(run.error, run.details);
       if (background) {
         const replay = req.relaunch ? ' Completed agents from the earlier run replay from its journal.' : '';
         return text(

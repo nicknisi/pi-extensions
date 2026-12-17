@@ -262,6 +262,7 @@ return await agent('x');`,
     { required: true, pending: false },
     { required: true, pending: true },
     { required: false, pending: false },
+    { required: false, pending: true },
   ])('checks runtime journal policy before legacy replay: %o', async ({ required, pending }) => {
     const calls: string[] = [];
     const opts = {
@@ -287,6 +288,38 @@ return await agent('x');`,
     await next.done;
     expect(calls).toEqual(required ? ['first', 'did first'] : ['unchecked']);
     expect(next.status).toBe('completed');
+  });
+
+  it.each([
+    ["{ name: 'late' }", '', 'completed'],
+    ['{ requiresJournal: false }', '', 'completed'],
+    ["{ requiresJournal: typeof args !== 'undefined' }", '', 'failed'],
+    ["{ requiresJournal: first === 'unchecked' }", '', 'failed'],
+    ['{ requiresJournal: args.required }', 'args.required = true;', 'failed'],
+    ['{ requiresJournal: args.required }', 'await agent(first);', 'failed'],
+  ])('does not repeat legacy edits or dispatch under unresolved policy: %s %s', async (meta, before, status) => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'legacy',
+      cwd: '.',
+      args: { required: false },
+      script: `return await agent('edit');`,
+    };
+    const first = startRun(new Map(), { ...opts, spawn: () => async () => ok('unchecked') });
+    await first.done;
+    fs.writeFileSync(path.join(first.dir, 'run.json'), JSON.stringify({ id: first.id, args: opts.args }));
+    fs.writeFileSync(path.join(first.dir, 'script.js'), opts.script);
+    fs.rmSync(path.join(first.dir, 'journal.sha256'));
+    const next = startRun(new Map(), {
+      ...opts,
+      relaunch: first.id,
+      spawn: () => recordingSpawn(calls),
+      script: `const first = await agent('edit'); ${before} export const meta = ${meta}; return await agent(first);`,
+    });
+    await next.done;
+    expect(next.status).toBe(status);
+    expect(calls).toEqual(status === 'failed' ? [] : ['unchecked']);
   });
 
   it.each(['key', 'row', 'input'])('cannot resurrect a stale suffix after repairing a changed %s', async (change) => {
@@ -411,6 +444,77 @@ return await agent('x');`,
     expect(() => startRun(new Map(), resume)).toThrow(/changed/);
     const latest = readStoredRun(opts.root, first.id)!;
     expect(() => startRun(new Map(), { ...resume, expectedAttempt: latest.attemptId })).toThrow(/changed/);
+  });
+
+  it.each([process.pid, process.ppid])('protects a running legacy writer without a lock (pid %i)', (hostPid) => {
+    const root = tmpRoot();
+    const id = 'wf-abcdef12';
+    const dir = path.join(root, id);
+    fs.mkdirSync(dir);
+    const metadata = JSON.stringify({ id, status: 'running', hostPid });
+    fs.writeFileSync(path.join(dir, 'run.json'), metadata);
+    fs.writeFileSync(path.join(dir, 'script.js'), 'return 1;');
+    const opts = {
+      root,
+      relaunch: id,
+      script: 'return 2;',
+      args: {},
+      cwd: '.',
+      label: 'demo',
+      spawn: () => recordingSpawn([]),
+    };
+    expect(() => startRun(new Map(), opts)).toThrow(/already running/);
+    sweepWorkflowRuns(root, 0, Date.now() + 1000);
+    expect(fs.readFileSync(path.join(dir, 'run.json'), 'utf8')).toBe(metadata);
+    expect(fs.existsSync(path.join(dir, 'journal.sha256'))).toBe(false);
+  });
+
+  it('recovers a crashed writer even when its pid is reused by this process', async () => {
+    const opts = {
+      root: tmpRoot(),
+      script: 'return 1;',
+      args: {},
+      cwd: '.',
+      label: 'demo',
+      ownerSession: 'session',
+      spawn: () => recordingSpawn([]),
+    };
+    const first = startRun(new Map(), opts);
+    await first.done;
+    const file = path.join(first.dir, 'run.json');
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    stored.status = 'running';
+    stored.hostIdentity.origin -= 1;
+    fs.writeFileSync(file, JSON.stringify(stored));
+    const lock = `${first.dir}.lock`;
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, `${process.pid}-${first.attemptId}`), JSON.stringify(stored.hostIdentity));
+    expect(findInterruptedRuns(opts.root, opts.ownerSession)).toEqual([first.id]);
+    const resumed = startRun(new Map(), { ...opts, relaunch: first.id, automatic: true });
+    await resumed.done;
+    expect(resumed.status).toBe('completed');
+  });
+
+  it('sweeps a reused foreign PID only when its process start can be distinguished', async () => {
+    const opts = {
+      root: tmpRoot(),
+      script: 'return 1;',
+      args: {},
+      cwd: '.',
+      label: 'demo',
+      spawn: () => recordingSpawn([]),
+    };
+    const first = startRun(new Map(), opts);
+    await first.done;
+    const identity = readStoredRun(opts.root, first.id)!.hostIdentity!;
+    const lock = `${first.dir}.lock`;
+    fs.mkdirSync(lock);
+    fs.writeFileSync(
+      path.join(lock, `${process.ppid}-${first.attemptId}`),
+      JSON.stringify({ ...identity, start: 'older process' }),
+    );
+    sweepWorkflowRuns(opts.root, 0, Date.now() + 1000);
+    expect(fs.existsSync(first.dir)).toBe(!identity.start);
   });
 
   it('recovers an empty lock left after a dead marker was removed', async () => {
