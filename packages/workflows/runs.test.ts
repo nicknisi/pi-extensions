@@ -228,6 +228,47 @@ return await agent('x');`,
     expect(retry.status).toBe('completed');
   });
 
+  it('keeps an exact evidence prefix when a later call has a different input scope', async () => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'mixed',
+      cwd: '.',
+      args: 'A',
+      script: "await agent('edit');",
+      spawn: () => recordingSpawn(calls),
+    };
+    const first = startRun(new Map(), opts);
+    await first.done;
+    const second = { ...opts, relaunch: first.id, script: opts.script + "await agent('report');" };
+    await startRun(new Map(), { ...second, args: 'B' }).done;
+    const last = startRun(new Map(), {
+      ...second,
+      script: 'export const meta={requiresJournal:true};' + second.script,
+    });
+    await last.done;
+    expect(last.status).toBe('completed');
+    expect(calls).toEqual(['edit', 'report', 'report']);
+  });
+
+  it('can reuse a matching step from a review for an ordinary edited workflow', async () => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'ordinary',
+      cwd: '.',
+      args: 'A',
+      script: "await agent('edit');",
+      spawn: () => recordingSpawn(calls),
+    };
+    const first = startRun(new Map(), { ...opts, script: 'export const meta={requiresJournal:true};' + opts.script });
+    await first.done;
+    const next = startRun(new Map(), { ...opts, relaunch: first.id, args: 'B' });
+    await next.done;
+    expect(next.status).toBe('completed');
+    expect(calls).toEqual(['edit']);
+  });
+
   it('keeps a matching side-effecting call on a relaunch with an unrelated option', async () => {
     const calls: string[] = [];
     const opts = {
@@ -381,6 +422,7 @@ export const meta={requiresJournal: typeof args !== 'undefined'};return {evidenc
   it.each([
     ["{ name: 'late' }", '', 'completed'],
     ['{ name: `demo` }', '', 'completed'],
+    ["{ name: 'demo', tags: ['review'] }", '', 'completed'],
     ["{ name: 'late', version: 1 }", '', 'completed'],
     ['{ requiresJournal: args.required }', 'args.required = false;', 'completed'],
     ['{ requiresJournal: false }', '', 'completed'],

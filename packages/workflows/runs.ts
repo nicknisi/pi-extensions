@@ -31,8 +31,6 @@ export type WorkflowStatus = 'running' | 'completed' | 'failed' | 'stopped';
 export interface WorkflowRun {
   id: string;
   attemptId: string | null;
-  /** The specific saved attempt left behind by a failed publication (null for legacy runs). */
-  staleAttemptId?: string | null;
   label: string;
   status: WorkflowStatus;
   meta?: ScriptMeta | undefined;
@@ -448,16 +446,16 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
   const reuse = sameDirectory && (sameInput || previous.meta?.requiresJournal !== true);
   const replayId = reuse ? (previous.replayId ?? previous.attemptId ?? attemptId) : attemptId;
   const inputs = createHash('sha256')
-    .update(JSON.stringify({ args: opts.args, cwd: opts.cwd }))
+    .update(JSON.stringify({ replayId, args: opts.args, cwd: opts.cwd }))
     .digest('hex');
   const hashRow = (row: string, scope = inputs) =>
-    scope + ':' + createHash('sha256').update(replayId).update(scope).update(row).digest('hex');
-  let legacy = false;
+    scope + ':' + createHash('sha256').update(scope).update(row).digest('hex');
+  let unverifiedFrom = Infinity;
   const hashes = readHashes(checksumFile);
   const prior: JournalEntry[] = [];
   const raw = journalText(journalFile);
   let separator = raw && !raw.endsWith('\n') ? '\n' : '';
-  if (reuse) {
+  if (sameDirectory) {
     const rows = parseJournal(raw).sort((a, b) => a.seq - b.seq);
     for (const row of rows) {
       if (row.seq !== prior.length || row.result.ok !== true) break;
@@ -469,7 +467,7 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
       const signature = saved.replace(/^legacy:/, '');
       const scope = signature.slice(0, 64);
       if (!/^[a-f0-9]{64}$/.test(scope) || hashRow(data, scope) !== signature) break;
-      if (saved !== signature || scope !== inputs) legacy = true;
+      if (saved !== signature || scope !== inputs) unverifiedFrom = Math.min(unverifiedFrom, row.seq);
       prior.push(row);
     }
   }
@@ -545,7 +543,7 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
     }
     return journal;
   }
-  return { replayId, replay: createReplay(prior, record, invalidate, legacy), evidence };
+  return { replayId, replay: createReplay(prior, record, invalidate, unverifiedFrom), evidence };
 }
 
 function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, dir: string): WorkflowRun {
@@ -587,11 +585,8 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
     }
   };
   function failedLaunch(summary: string) {
-    if (previous) {
-      if (previous.script !== opts.script || JSON.stringify(previous.args) !== JSON.stringify(inputArgs))
-        run.staleAttemptId = previous.attemptId ?? null;
-      else run.attemptId = previous.attemptId ?? null;
-    }
+    if (previous && previous.script === opts.script && JSON.stringify(previous.args) === JSON.stringify(inputArgs))
+      run.attemptId = previous.attemptId ?? null;
     run.status = 'failed';
     run.summary = summary;
     run.endedAt = Date.now();

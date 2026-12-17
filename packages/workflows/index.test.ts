@@ -187,7 +187,7 @@ describe('session_shutdown → session_start relaunch', () => {
     expect(msg.content).toContain(`ran in ${projectA}`);
   });
 
-  it.each(['journal', 'metadata'])(
+  it.each(['journal', 'metadata', 'lock'])(
     'blocks stale automatic recovery and saves after a replacement fails in %s',
     async (failure) => {
       const ext = loadExtension();
@@ -203,9 +203,13 @@ describe('session_shutdown → session_start relaunch', () => {
       const dir = path.join(subagentsRoot, 'workflow-runs', id);
       const record = path.join(dir, 'run.json');
       fs.writeFileSync(record, JSON.stringify({ ...runJson(id), status: 'stopped', interrupted: true }));
-      const blocker = path.join(dir, failure === 'journal' ? 'journal.jsonl' : `run.json.${process.pid}.tmp`);
+      const blocker =
+        failure === 'lock'
+          ? dir + '.lock'
+          : path.join(dir, failure === 'journal' ? 'journal.jsonl' : `run.json.${process.pid}.tmp`);
       if (failure === 'journal') fs.unlinkSync(blocker);
       fs.mkdirSync(blocker);
+      if (failure === 'lock') fs.writeFileSync(path.join(blocker, 'busy'), '');
       await ext.tool.execute(
         't',
         { action: 'run', relaunch: id, script: 'return "new";', args: 'replacement', background: false },
@@ -213,6 +217,7 @@ describe('session_shutdown → session_start relaunch', () => {
         undefined,
         ctx,
       );
+      if (failure === 'lock') fs.unlinkSync(path.join(blocker, 'busy'));
       fs.rmdirSync(blocker);
       await ext.wf.handler(`save ${id} old`, ctx);
       expect(ctx.notes.at(-1)).toContain('to save');

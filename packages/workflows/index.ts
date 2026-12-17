@@ -367,6 +367,7 @@ interface LaunchRequest {
   label: string;
   relaunch?: string | undefined;
   expectedAttempt?: string | null;
+  changedInputs?: boolean;
   automatic?: boolean;
   /** Working directory for the run; defaults to the session's. A relaunch keeps the original run's. */
   cwd?: string | undefined;
@@ -393,13 +394,14 @@ function resolveRunRequest(
   cwd: string,
   trusted: boolean,
   runs: WorkflowRuns,
+  stale: ReadonlyMap<string, string | null>,
 ): LaunchRequest | { error: string } {
   if (req.relaunch) {
     const id = findWorkflowRun(runs, req.relaunch)?.id ?? req.relaunch;
     if (runs.get(id)?.status === 'running') return { error: `Workflow ${id} is still running; stop it first.` };
     const stored = readStoredRun(workflowRunsRoot(), id);
     const replacing = req.script != null && req.args !== undefined;
-    if (!stored || (!replacing && runs.get(id)?.staleAttemptId === (stored.attemptId ?? null))) {
+    if (!stored || (!replacing && stale.get(id) === (stored.attemptId ?? null))) {
       return { error: `No saved workflow attempt matching '${req.relaunch}' to relaunch.` };
     }
     const runCwd = relaunchCwd(stored);
@@ -410,6 +412,9 @@ function resolveRunRequest(
       label: stored.label,
       relaunch: id,
       expectedAttempt: stored.attemptId ?? null,
+      changedInputs:
+        (req.script != null && req.script !== stored.script) ||
+        (req.args !== undefined && JSON.stringify(req.args) !== JSON.stringify(stored.args)),
       ...runCwd,
     };
   }
@@ -440,6 +445,8 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
   bindPiSdk(piSdk);
   const cancellables: Cancellables = new Map();
   const runs: WorkflowRuns = new Map();
+  // An attempted replacement can fail before we even acquire the writer lock.
+  const stale = new Map<string, string | null>();
   // Children share the parent session's model registry and default model.
   let parentCtx: ExtensionContext | undefined;
   const runtime = createSubagentRuntime({
@@ -477,7 +484,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
             args = rawArgs.trim();
           }
         }
-        const req = resolveRunRequest({ name, args }, ctx.cwd, ctx.isProjectTrusted(), runs);
+        const req = resolveRunRequest({ name, args }, ctx.cwd, ctx.isProjectTrusted(), runs, stale);
         if ('error' in req) {
           ctx.ui.notify(req.error, 'error');
           return;
@@ -496,7 +503,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
   async function saveRun(ctx: ExtensionContext, id: string, presetName?: string): Promise<void> {
     const run = findWorkflowRun(runs, id);
     const stored = readStoredRun(workflowRunsRoot(), run?.id ?? id, run?.attemptId);
-    if (!stored) {
+    if (!stored || stale.get(run?.id ?? id) === (stored.attemptId ?? null)) {
       ctx.ui.notify(`No workflow run '${id}' to save.`, 'error');
       return;
     }
@@ -627,7 +634,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
     let relaunched = 0;
     for (const id of ids) {
       const stored = readStoredRun(workflowRunsRoot(), id);
-      if (!stored || runs.get(id)?.staleAttemptId === (stored.attemptId ?? null)) continue;
+      if (!stored || stale.get(id) === (stored.attemptId ?? null)) continue;
       const runCwd = relaunchCwd(stored);
       if ('error' in runCwd) {
         ctx.ui.notify(runCwd.error, 'warning');
@@ -673,6 +680,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
     const ownerSession = ctx.sessionManager.getSessionFile();
     const cwd = req.cwd ?? ctx.cwd;
     let run: WorkflowRun;
+    if (req.relaunch && req.changedInputs) stale.set(req.relaunch, req.expectedAttempt ?? null);
     try {
       run = startRun(runs, {
         root: workflowRunsRoot(),
@@ -704,6 +712,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
         details: { id: run.id, label: run.label, status: run.status },
       };
     }
+    stale.delete(run.id);
     void run.done.then(() => {
       footer();
       // An interrupted run reports when it finishes after its session reopens.
@@ -864,7 +873,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
       if (action === 'stop') return text(params.runId ? stop(params.runId) : 'stop requires runId.');
 
       // action === 'run'
-      const req = resolveRunRequest(params, ctx.cwd, ctx.isProjectTrusted(), runs);
+      const req = resolveRunRequest(params, ctx.cwd, ctx.isProjectTrusted(), runs, stale);
       if ('error' in req) return text(req.error);
       // Print mode exits when the turn ends, which would kill a background run.
       const background = params.background ?? ctx.hasUI;
@@ -936,6 +945,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
           ctx.cwd,
           ctx.isProjectTrusted(),
           runs,
+          stale,
         );
         if ('error' in req) {
           ctx.ui.notify(req.error, 'error');

@@ -209,7 +209,7 @@ export function createReplay(
   prior: JournalEntry[],
   record: (entry: JournalEntry) => void = () => {},
   invalidate?: (seq: number) => void,
-  legacy = false,
+  unverifiedFrom = Infinity,
 ): Replay {
   const bySeq = new Map(prior.map((e) => [e.seq, e]));
   let mode: 'matching' | 'blocked' | 'fresh' = 'matching';
@@ -217,7 +217,8 @@ export function createReplay(
   return {
     take(seq, key, policy) {
       if (mode === 'blocked') throw new Error('Workflow replay blocked');
-      if (legacy && matched && policy === true) {
+      const legacy = seq >= unverifiedFrom;
+      if (matched > unverifiedFrom && policy === true) {
         mode = 'blocked';
         throw new Error('Unchecked legacy workflow journal');
       }
@@ -265,10 +266,12 @@ const STRIP_META = /export\s+const\s+meta\s*=/;
 // Static evaluation in an empty VM can disagree with the script. Only trust
 // literal metadata or a direct boolean input here, never evaluate script code
 // a second time with real arguments to guess an unresolved policy.
-function pendingPolicy(script: string, args: unknown): ReplayPolicy {
+function pendingPolicy(script: string, args: unknown, metadata?: ScriptMeta): ReplayPolicy {
   const declaration = STRIP_META.exec(script);
   if (!declaration) return 'unknown';
   const body = script.slice(declaration.index + declaration[0].length);
+  // Descriptive metadata is open ended, including e.g. arrays of tags.
+  if (metadata && !('requiresJournal' in metadata) && !body.includes('requiresJournal')) return false;
   const open = /^\s*\{/.exec(body);
   if (!open) return 'unknown';
   const property =
@@ -438,7 +441,7 @@ export async function runScript(opts: RunScriptOptions): Promise<RunScriptResult
       cached = opts.replay?.take(
         seq,
         key,
-        compiled.metaPending ? pendingPolicy(script, args) : compiled.meta?.requiresJournal === true,
+        compiled.metaPending ? pendingPolicy(script, args, compiled.meta) : compiled.meta?.requiresJournal === true,
       );
     } catch (error) {
       state.status = 'failed';
