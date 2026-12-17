@@ -28,6 +28,7 @@ export type WorkflowStatus = 'running' | 'completed' | 'failed' | 'stopped';
 
 export interface WorkflowRun {
   id: string;
+  attemptId: string;
   label: string;
   status: WorkflowStatus;
   meta?: ScriptMeta | undefined;
@@ -53,6 +54,7 @@ export type WorkflowRuns = Map<string, WorkflowRun>;
 
 interface StoredRun {
   id: string;
+  attemptId?: string;
   label: string;
   args?: unknown;
   /** Directory the run's agents work in; a relaunch runs there too. Absent in runs saved before 0.7.5. */
@@ -114,11 +116,16 @@ function writeJson(file: string, value: unknown): void {
   fs.renameSync(tmp, file);
 }
 
-export function readStoredRun(root: string, id: string): (StoredRun & { script: string }) | undefined {
+export function readStoredRun(
+  root: string,
+  id: string,
+  attemptId?: string,
+): (StoredRun & { script: string }) | undefined {
   if (!isWorkflowRunId(id)) return undefined;
   try {
     const dir = path.join(root, id);
     const stored = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8')) as StoredRun;
+    if (attemptId && stored.attemptId !== attemptId) return undefined;
     return { ...stored, script: fs.readFileSync(path.join(dir, 'script.js'), 'utf8') };
   } catch {
     return undefined;
@@ -265,6 +272,8 @@ export function formatRunStatus(run: WorkflowRun): string {
  * `done` settles when it ends (never rejects); await it for a foreground run.
  */
 export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun {
+  // Script globals are mutable. Persist the input, not the script's working copy.
+  const inputArgs = structuredClone(opts.args);
   const id = opts.relaunch ?? newRunId();
   const dir = path.join(opts.root, id);
   fs.mkdirSync(dir, { recursive: true });
@@ -298,6 +307,7 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
 
   const run: WorkflowRun = {
     id,
+    attemptId: randomUUID(),
     label: opts.label,
     status: 'running',
     gate,
@@ -319,8 +329,9 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
   const persist = () => {
     const stored: StoredRun = {
       id,
+      attemptId: run.attemptId,
       label: run.label,
-      args: opts.args,
+      args: inputArgs,
       cwd: opts.cwd,
       status: run.status,
       meta: run.meta,
@@ -432,7 +443,7 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
         // both run.json and journal.jsonl, even for a previously completed ID.
         if (value && typeof value === 'object' && 'evidenceFile' in value && value.evidenceFile === null) {
           const evidenceFile = `evidence-${randomUUID()}.json`;
-          fs.writeFileSync(path.join(dir, evidenceFile), JSON.stringify({ args: opts.args, journal }), {
+          fs.writeFileSync(path.join(dir, evidenceFile), JSON.stringify({ args: inputArgs, journal }), {
             flag: 'wx',
             mode: 0o600,
           });
@@ -476,7 +487,7 @@ export function formatRunResult(run: WorkflowRun): string {
   const logs = run.logs.filter((l) => !l.startsWith('── '));
   const logsBlock = logs.length > 0 ? `\n\nlogs (${logs.length}):\n${logs.map((l) => `  ${l}`).join('\n')}` : '';
   const relaunch =
-    run.status === 'completed' || !readStoredRun(path.dirname(run.dir), run.id)
+    run.status === 'completed' || !readStoredRun(path.dirname(run.dir), run.id, run.attemptId)
       ? ''
       : `\n\nRelaunch with workflow run relaunch=${run.id} to replay completed agents.`;
   return `${formatRunLine(run)}${desc}${body}${logsBlock}${relaunch}`;

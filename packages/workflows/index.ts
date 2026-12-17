@@ -395,8 +395,8 @@ function resolveRunRequest(
   if (req.relaunch) {
     const id = findWorkflowRun(runs, req.relaunch)?.id ?? req.relaunch;
     if (runs.get(id)?.status === 'running') return { error: `Workflow ${id} is still running; stop it first.` };
-    const stored = readStoredRun(workflowRunsRoot(), id);
-    if (!stored) return { error: `No workflow run '${req.relaunch}' to relaunch.` };
+    const stored = readStoredRun(workflowRunsRoot(), id, runs.get(id)?.attemptId);
+    if (!stored) return { error: `No saved workflow attempt matching '${req.relaunch}' to relaunch.` };
     const runCwd = relaunchCwd(stored);
     if ('error' in runCwd) return runCwd;
     return {
@@ -732,7 +732,9 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
     if (run) {
       if (run.status !== 'running') return `Workflow ${run.id} already ${run.status}.`;
       run.controller.abort();
-      return `Stopping workflow ${run.id}. Relaunch it later with relaunch=${run.id}.`;
+      return readStoredRun(workflowRunsRoot(), run.id, run.attemptId)
+        ? `Stopping workflow ${run.id}. Relaunch it later with relaunch=${run.id}.`
+        : `Stopping workflow ${run.id}. No matching saved attempt to relaunch.`;
     }
     const controller = resolveCancellable(cancellables, runtime, id);
     if (controller) {

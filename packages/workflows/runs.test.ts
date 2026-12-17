@@ -120,6 +120,72 @@ return await agent('evidence');`,
     },
   );
 
+  it('does not suggest relaunch with a previous attempt’s arguments after all metadata writes fail', async () => {
+    const root = tmpRoot();
+    const opts = {
+      root,
+      label: 'draft',
+      cwd: '/tmp',
+      script: 'export const meta = { requiresJournal: true }; return await agent(args.draft);',
+      spawn: () => recordingSpawn([]),
+    };
+    const old = startRun(new Map(), { ...opts, args: { draft: 'old' } });
+    await old.done;
+    fs.mkdirSync(path.join(old.dir, `run.json.${process.pid}.tmp`));
+    const next = startRun(new Map(), { ...opts, relaunch: old.id, args: { draft: 'replacement' } });
+    await next.done;
+    expect(next.status).toBe('failed');
+    expect(readStoredRun(root, next.id)?.args).toEqual({ draft: 'old' });
+    expect(formatRunResult(next)).not.toContain('Relaunch with');
+  });
+
+  it('rejects a valid replacement journal row with the same sequence and key', async () => {
+    const run = startRun(new Map(), {
+      root: tmpRoot(),
+      label: 'draft',
+      cwd: '/tmp',
+      args: {},
+      script: "export const meta = { requiresJournal: true }; await agent('one'); return await agent('two');",
+      spawn:
+        () =>
+        async ({ prompt }) => {
+          if (prompt === 'two') {
+            const [row] = readJournal(run.dir);
+            fs.writeFileSync(
+              path.join(run.dir, 'journal.jsonl'),
+              JSON.stringify({ ...row, result: ok('replacement') }) + '\n',
+            );
+          }
+          return ok(prompt);
+        },
+    });
+    await run.done;
+    expect(readJournal(run.dir).map((r) => r.result.text)).toEqual(['replacement', 'two']);
+    expect(run.status).toBe('failed');
+    expect(run.summary).toMatch(/journal/);
+  });
+
+  it('keeps the original nested inputs when a script mutates args', async () => {
+    const root = tmpRoot();
+    const run = startRun(new Map(), {
+      root,
+      label: 'draft',
+      cwd: '/tmp',
+      args: { input: { draft: 'original' } },
+      script: `export const meta = { requiresJournal:true };
+await agent(args.input.draft);
+args.input.draft = 'changed';
+return {evidenceFile:null};`,
+      spawn: () => recordingSpawn([]),
+    });
+    await run.done;
+    expect(run.status).toBe('completed');
+    const { evidenceFile } = JSON.parse(run.summary!);
+    const snapshot = JSON.parse(fs.readFileSync(path.join(run.dir, evidenceFile), 'utf8'));
+    expect(snapshot.args.input.draft).toBe('original');
+    expect(readStoredRun(root, run.id)?.args).toEqual(snapshot.args);
+  });
+
   it('still offers relaunch when the last metadata write failed but the saved record is readable', async () => {
     const root = tmpRoot();
     const run = startRun(new Map(), {
