@@ -2,8 +2,21 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ackClaimedLetter, awaitReceipt, claimInbox, deposit, sweepAcknowledgements, type Letter } from './mailbox.js';
-import { deriveAddr, sweep, SWEEP_MAIL_KEEP_MS, writeRecord } from './registry.js';
+import {
+  ackClaimedLetter,
+  awaitReceipt,
+  claimInbox,
+  clearAsk,
+  deposit,
+  letterDigest,
+  readOutgoingAsk,
+  recoverOutgoingAsk,
+  sweepAcknowledgements,
+  trackOutgoingAsk,
+  withAskLock,
+  type Letter,
+} from './mailbox.js';
+import { claimAlias, deriveAddr, readAlias, readRecord, sweep, SWEEP_MAIL_KEEP_MS, writeRecord } from './registry.js';
 import { openRelayRoot, RelayDirectoryHandle } from './filesystem.js';
 
 const roots: string[] = [];
@@ -175,6 +188,156 @@ it('never lets retained proof pin an expired offline record', () => {
   sweep(root, now, () => true);
   expect(fs.existsSync(path.join(root, `${addr}.json`))).toBe(false);
   expect(fs.existsSync(path.join(root, `${addr}.acks`))).toBe(false);
+});
+
+function interrupted(phase: 'queued' | 'claimed' | 'acked' | 'legacy') {
+  const root = fixture();
+  const cancel = { ...letter('cancel'), kind: 'cancel', replyTo: 'question', askDigest: 'a'.repeat(64) } as const;
+  const sender = cancel.from.addr;
+  writeRecord(root, {
+    addr,
+    sessionId: 'receiver',
+    name: 'receiver',
+    cwd: '/receiver',
+    pid: 1,
+    startedAt: 0,
+    lastSeenAt: 1,
+    status: 'idle',
+    offline: true,
+  });
+  claimAlias(root, 'peer', addr, 'receiver');
+  trackOutgoingAsk(root, sender, {
+    askId: cancel.replyTo,
+    askDigest: cancel.askDigest,
+    toAddr: addr,
+    ts: 0,
+    body: '?',
+    withdrawing: cancel,
+  });
+  deposit(root, addr, cancel);
+  const token = `${cancel.ts}-${cancel.id}.json`;
+  const acks = path.join(root, `${addr}.acks`);
+  if (phase !== 'queued') {
+    const claim = claimInbox(root, addr)!;
+    if (phase !== 'claimed') {
+      ackClaimedLetter(root, addr, claim.claimToken, token);
+      if (phase === 'legacy') {
+        // The previous receiver hashed only the original fields and stored no sender hint.
+        const { askDigest: _binding, ...legacy } = cancel;
+        fs.writeFileSync(
+          path.join(acks, token),
+          JSON.stringify({ fileName: token, digest: letterDigest(legacy), acknowledgedAt: Date.now() }),
+        );
+      }
+    }
+  }
+  const recover = () => withAskLock(root, sender, () => recoverOutgoingAsk(root, sender, cancel.replyTo));
+  return { root, cancel, sender, recover, acks, token };
+}
+
+it('accepts the old cancellation digest only for a matching legacy receipt', async () => {
+  const { root, cancel, recover } = interrupted('legacy');
+  expect(await awaitReceipt(root, addr, cancel, 0)).toBe('delivered');
+  expect(await awaitReceipt(root, addr, { ...cancel, replyTo: 'Question' }, 0)).toBe('uncertain');
+  expect(await awaitReceipt(root, addr, { ...cancel, body: 'different' }, 0)).toBe('uncertain');
+  expect(recover()?.result?.state).toBe('cancelled');
+  const modern = interrupted('acked');
+  expect(await awaitReceipt(modern.root, addr, { ...modern.cancel, askDigest: 'b'.repeat(64) }, 0)).toBe('uncertain');
+});
+
+it.each(['queued', 'claimed', 'acked', 'legacy'] as const)(
+  'preserves only interrupted %s publication across peer expiry',
+  async (phase) => {
+    const { root, sender, cancel, recover, acks } = interrupted(phase);
+    deposit(root, addr, letter('unrelated'));
+    withAskLock(root, sender, () => sweep(root));
+    expect(readRecord(root, addr)).toBeNull();
+    expect(readAlias(root, 'peer')).toBeNull();
+    expect(readOutgoingAsk(root, sender, cancel.replyTo)?.withdrawing).toEqual(cancel);
+    expect(fs.existsSync(path.join(root, `${addr}.inbox`))).toBe(false);
+    expect(fs.existsSync(path.join(root, `${addr}.claims`))).toBe(false);
+    sweep(root, Date.now() + SWEEP_MAIL_KEEP_MS + 1);
+    expect(await awaitReceipt(root, addr, cancel, 0)).toBe(
+      phase === 'acked' || phase === 'legacy' ? 'delivered' : 'uncertain',
+    );
+    expect(recover()?.result?.state).toBe('cancelled');
+    sweep(root);
+    expect(fs.existsSync(acks)).toBe(false);
+  },
+);
+
+it('reclaims orphan proof after eviction without recovering the sender', () => {
+  const { root, sender, cancel, acks } = interrupted('acked');
+  sweep(root);
+  clearAsk(root, sender, cancel.replyTo, 'out');
+  sweep(root);
+  expect(fs.existsSync(acks)).toBe(false);
+});
+
+it('never falls back to the old digest for a different queued withdrawal', () => {
+  const { root, cancel, recover, acks } = interrupted('queued');
+  deposit(root, addr, { ...cancel, askDigest: 'b'.repeat(64) });
+  sweep(root);
+  expect(recover()?.result).toBeUndefined();
+  expect(fs.existsSync(acks)).toBe(false);
+});
+
+it('keeps independent withdrawals with the same token in the inbox and a claim', () => {
+  const { root, sender, cancel, recover, acks } = interrupted('claimed');
+  const second = { ...cancel, replyTo: 'another', askDigest: 'b'.repeat(64) };
+  trackOutgoingAsk(root, sender, {
+    askId: second.replyTo,
+    askDigest: second.askDigest,
+    toAddr: addr,
+    ts: 1,
+    body: '?',
+    withdrawing: second,
+  });
+  deposit(root, addr, second);
+  sweep(root);
+  expect(recover()?.result?.state).toBe('cancelled');
+  sweep(root);
+  expect(fs.readdirSync(acks)).toHaveLength(1);
+  expect(withAskLock(root, sender, () => recoverOutgoingAsk(root, sender, second.replyTo))?.result?.state).toBe(
+    'cancelled',
+  );
+  sweep(root);
+  expect(fs.existsSync(acks)).toBe(false);
+});
+
+it('leaves the claim recoverable when proof archival fails', async () => {
+  const { root, cancel, recover } = interrupted('claimed');
+  const move = vi.spyOn(RelayDirectoryHandle.prototype, 'moveFileTo').mockImplementationOnce(() => {
+    throw new Error('archive failed');
+  });
+  try {
+    expect(() => sweep(root)).toThrow('archive failed');
+  } finally {
+    move.mockRestore();
+  }
+  expect(await awaitReceipt(root, addr, cancel, 0)).toBe('queued');
+  expect(recover()?.result?.state).toBe('cancelled');
+});
+
+it('finds publication if expiry races recovery between queue and proof reads', () => {
+  const { root, token, recover } = interrupted('queued');
+  const read = RelayDirectoryHandle.prototype.readFile;
+  const race = vi.spyOn(RelayDirectoryHandle.prototype, 'readFile').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+  ) {
+    if (name === token) {
+      race.mockRestore();
+      sweep(root);
+    }
+    return read.call(this, name);
+  });
+  try {
+    expect(recover()?.result?.state).toBe('cancelled');
+    expect(readRecord(root, addr)).toBeNull();
+  } finally {
+    race.mockRestore();
+  }
 });
 
 it('uses the platform directory-removal flag for descriptor-relative cleanup', () => {

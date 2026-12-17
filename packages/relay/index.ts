@@ -227,7 +227,7 @@ export default function relay(pi: ExtensionAPI) {
   // Backoff while the session can't accept mail: a requeued letter
   // re-fires the watcher, and without this a failing sendMessage would spin
   // claim→fail→requeue at watch speed.
-  let lastDeliveryFailureAt = 0;
+  let retryAfter = 0;
   // Letter digests this session has already accepted. Claims make redelivery
   // possible (a crash between delivery and ack, or an ack failure after a
   // successful send); without dedupe the model would see the body twice.
@@ -261,7 +261,7 @@ export default function relay(pi: ExtensionAPI) {
   }
 
   /** Hand a letter to pi (or to a waiting ask). Returns false if the session refused every delivery attempt. */
-  function deliver(letter: Letter): boolean | 'conflict' {
+  function deliver(letter: Letter): boolean | 'conflict' | 'handoff' {
     // Audited after the delivery attempts below: a 'deliver' record means the
     // session actually accepted the letter; refusal records 'deliver-failed'
     // (the caller requeues, so logging here would duplicate every retry).
@@ -291,27 +291,31 @@ export default function relay(pi: ExtensionAPI) {
       const id = letter.replyTo;
       const out = recoverOutgoingAsk(root, me, id);
       if (out?.toAddr === letter.from.addr) {
-        if (out.result?.consumedDigest === letterDigest(letter)) {
-          askWaiters.get(id)?.('response received', out.result);
-          return true;
-        }
+        const digest = letterDigest(letter);
+        if (out.result?.consumedDigest === digest) return true;
         if (!out.result) {
-          const consumed = activeWaiter(root, me, out);
-          const waiter = consumed ? askWaiters.get(id) : undefined;
+          const waiting = activeWaiter(root, me, out);
+          const waiter = waiting && askWaiters.get(id);
           out.result = {
             state: letter.kind === 'reply' ? 'answered' : 'declined',
             body: letter.body.slice(0, MAX_BODY_CHARS),
             truncated: letter.body.length > MAX_BODY_CHARS,
-            ...(consumed && { consumedDigest: letterDigest(letter) }),
+            ...(waiter ? { consumedDigest: digest } : waiting ? { offeredDigest: digest } : {}),
           };
-          // Once visible, this exact response belongs to the waiter, even if
-          // directory sync fails and the claim must be retried.
-          trackOutgoingAsk(root, me, out, () => waiter?.('response received', out.result));
-          if (consumed) {
+          trackOutgoingAsk(root, me, out, () => {
+            if (waiter) waiter('response received', out.result);
+          });
+          if (waiter) {
             auditDelivery('deliver');
             return true;
           }
-          // Late answers also follow the ordinary delivery/ack path below.
+        }
+        // A different process may time out while we are saving the answer.
+        // Keep the letter queued until that waiter confirms it or releases its lock.
+        if (out.result.offeredDigest === digest) {
+          if (activeWaiter(root, me, out)) return 'handoff';
+          delete out.result.offeredDigest;
+          trackOutgoingAsk(root, me, out);
         }
       }
     }
@@ -368,7 +372,7 @@ export default function relay(pi: ExtensionAPI) {
   function checkInbox(): void {
     if (!self) return;
     const me = self.addr;
-    if (Date.now() - lastDeliveryFailureAt < 5000) return;
+    if (Date.now() < retryAfter) return;
     // Refuse mode: never claim. Letters stay on disk (receipts honestly read
     // 'queued') instead of being silently consumed and dropped.
     if (!inboundAccepts()) return;
@@ -394,8 +398,8 @@ export default function relay(pi: ExtensionAPI) {
         // the digest suppresses the duplicate
       }
     };
-    const retry = (fileToken: string) => {
-      lastDeliveryFailureAt = Date.now();
+    const retry = (fileToken: string, delay = 5000) => {
+      retryAfter = Math.max(retryAfter, Date.now() + delay);
       try {
         requeueClaimedLetter(root, me, claimToken, fileToken);
       } catch {
@@ -425,7 +429,7 @@ export default function relay(pi: ExtensionAPI) {
         ack(fileToken);
         continue;
       }
-      let accepted: boolean | 'conflict' | 'discarded' = false;
+      let accepted: ReturnType<typeof deliver> | 'discarded' = false;
       try {
         const current = letter;
         accepted =
@@ -437,6 +441,10 @@ export default function relay(pi: ExtensionAPI) {
                 return deliver(current);
               });
         if (accepted === 'discarded') continue;
+        if (accepted === 'handoff') {
+          retry(fileToken, 150);
+          continue;
+        }
         if (accepted === 'conflict') {
           discardClaimedLetter(root, me, claimToken, fileToken);
           continue;
@@ -615,6 +623,16 @@ export default function relay(pi: ExtensionAPI) {
       const observe = () => {
         try {
           const out = readOutgoingAsk(root, me, askId);
+          if (out?.result?.offeredDigest) {
+            return withAskLock(root, me, () => {
+              const current = readOutgoingAsk(root, me, askId);
+              if (!current?.result?.offeredDigest || !activeWaiter(root, me, current)) return false;
+              current.result.consumedDigest = current.result.offeredDigest;
+              delete current.result.offeredDigest;
+              trackOutgoingAsk(root, me, current, () => settle('response received', current.result));
+              return true;
+            });
+          }
           const result = out?.withdrawing
             ? withAskLock(root, me, () => recoverOutgoingAsk(root, me, askId)?.result)
             : out?.result;
@@ -991,14 +1009,16 @@ export default function relay(pi: ExtensionAPI) {
               `${params.action} requires 'replyTo' (the ask/message id) — correlation is explicit, not inferred. Use 'pending' to list asks.`,
             );
           }
-          const sender = params.to === undefined ? undefined : resolveTarget(params.to);
+          // An explicit address must never be reinterpreted as another peer's display name.
+          const address = params.to && /^[a-f0-9]{12}$/i.test(params.to) ? params.to.toLowerCase() : undefined;
+          const sender = address || params.to === undefined ? undefined : resolveTarget(params.to);
           if (sender && !sender.record) return toolResult(sender.error!);
           const pending = pendingAsks(root, self.addr);
           const { target, error: resolveError } = resolveReplyTarget(
             params.replyTo,
             pending,
             ctx.sessionManager.getBranch(),
-            sender?.record?.addr,
+            address ?? sender?.record?.addr,
           );
           if (!target) return toolResult(resolveError!);
           if (declining && !target.ask) return toolResult('Only a pending ask can be declined.');

@@ -18,7 +18,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { sweepAcknowledgements } from './mailbox.js';
+import { expireQueue, sweepAcknowledgements } from './mailbox.js';
 import {
   assertPathSegment,
   openRelayRoot,
@@ -382,7 +382,7 @@ function claimsHaveJson(root: string, addr: string): boolean {
   }
 }
 
-function removeClaims(directory: RelayDirectoryHandle, addr: string): void {
+function removeClaims(root: string, directory: RelayDirectoryHandle, addr: string): void {
   const claimsName = `${addr}.claims`;
   const claims = directory.openDirectory(claimsName);
   if (claims === null) return;
@@ -390,12 +390,12 @@ function removeClaims(directory: RelayDirectoryHandle, addr: string): void {
     for (const entry of claims.readDirectory()) {
       if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay claim: ${entry.name}`);
       if (!entry.isDirectory()) continue;
-      claims.removeDirectory(entry.name);
+      expireQueue(root, addr, directory, claims, entry.name);
     }
   } finally {
     claims.close();
   }
-  directory.removeDirectory(claimsName);
+  directory.removeEmptyDirectory(claimsName);
 }
 
 /**
@@ -412,7 +412,20 @@ function removeClaims(directory: RelayDirectoryHandle, addr: string): void {
  * session is treated as resumable (the conservative choice).
  */
 export function sweep(root: string, now: number = Date.now(), sessionExists?: (sessionId: string) => boolean): void {
-  for (const record of listRecords(root)) {
+  const records = listRecords(root);
+  const registered = new Set(records.map((record) => record.addr));
+  const directory = openRelayRoot(root);
+  try {
+    for (const entry of directory?.readDirectory() ?? []) {
+      const addr = /^([a-f0-9]{12})\.acks$/.exec(entry.name)?.[1];
+      if (addr && !registered.has(addr) && !readRecord(root, addr, true)) {
+        sweepAcknowledgements(root, addr, now, SWEEP_MAIL_KEEP_MS, true);
+      }
+    }
+  } finally {
+    directory?.close();
+  }
+  for (const record of records) {
     const offline = presenceOf(record, now) === 'offline';
     const expired = offline && now - record.lastSeenAt >= SWEEP_MAIL_KEEP_MS;
     const retainedAcknowledgements = sweepAcknowledgements(root, record.addr, now, SWEEP_MAIL_KEEP_MS, expired);
@@ -429,11 +442,9 @@ export function sweep(root: string, now: number = Date.now(), sessionExists?: (s
     const relay = openRelayRoot(root);
     if (relay !== null) {
       try {
-        relay.removeDirectory(`${record.addr}.inbox`);
+        expireQueue(root, record.addr, relay, relay, `${record.addr}.inbox`);
+        removeClaims(root, relay, record.addr);
         relay.removeDirectory(`${record.addr}.asks`);
-        // Unsettled withdrawal proof outlives an expired recipient, not its registration.
-        if (!retainedAcknowledgements) relay.removeDirectory(`${record.addr}.acks`);
-        removeClaims(relay, record.addr);
         try {
           relay.unlinkFile(`${record.addr}.json`);
         } catch (error) {

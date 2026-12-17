@@ -387,7 +387,8 @@ interface DeliveryAcknowledgement {
   fileName: string;
   digest: string;
   acknowledgedAt: number;
-  withdrawal?: { sender: string; askId: string };
+  // Absent on older receivers, null for known non-withdrawals.
+  withdrawal?: { sender: string; askId: string } | null;
 }
 
 /** Content digest for delivery proof. `wake` is delivery mode, not content,
@@ -408,6 +409,16 @@ export function letterDigest(letter: Letter): string {
       ]),
     )
     .digest('hex');
+}
+
+function confirms(proof: DeliveryAcknowledgement | null, letter: Letter): boolean {
+  if (!proof || proof.fileName !== letterFileName(letter)) return false;
+  if (proof.digest === letterDigest(letter)) return true;
+  // Older receivers acknowledged the cancellation, not its new ask binding.
+  // Never downgrade a modern proof or the queued-letter comparison.
+  if (proof.withdrawal !== undefined || letter.kind !== 'cancel' || !letter.askDigest) return false;
+  const { askDigest: _binding, ...legacy } = letter;
+  return proof.digest === letterDigest(legacy);
 }
 
 function readAcknowledgement(raw: string | null, fileName: string): DeliveryAcknowledgement | null {
@@ -491,8 +502,10 @@ function finishClaimedLetter(
                   fileName: fileToken,
                   digest: letterDigest(parsed),
                   acknowledgedAt: Date.now(),
-                  ...(parsed.kind === 'cancel' &&
-                    parsed.replyTo && { withdrawal: { sender: parsed.from.addr, askId: parsed.replyTo } }),
+                  withdrawal:
+                    parsed.kind === 'cancel' && parsed.replyTo
+                      ? { sender: parsed.from.addr, askId: parsed.replyTo }
+                      : null,
                 };
                 acks.writeFileAtomic(fileToken, JSON.stringify(proof));
               } finally {
@@ -531,6 +544,86 @@ export function requeueClaimedLetter(root: string, addr: string, claimToken: str
   return finishClaimedLetter(root, addr, claimToken, fileToken, 'requeue');
 }
 
+function pendingWithdrawal(root: string, addr: string, sender: string, id: string): Letter | undefined {
+  if (
+    typeof sender !== 'string' ||
+    !/^[a-f0-9]{12}$/.test(sender) ||
+    typeof id !== 'string' ||
+    !MESSAGE_ID_PATTERN.test(id)
+  )
+    return;
+  const out = readOutgoingAsk(root, sender, id);
+  const letter = out?.withdrawing;
+  if (
+    out?.toAddr === addr &&
+    !out.result &&
+    letter?.kind === 'cancel' &&
+    letter.from?.addr === sender &&
+    letter.replyTo === id
+  )
+    return letter;
+}
+
+function publicationFile(root: string, addr: string, letter: Letter | null): string | undefined {
+  if (letter?.kind !== 'cancel' || !letter.replyTo || !letter.from) return;
+  const intent = pendingWithdrawal(root, addr, letter.from.addr, letter.replyTo);
+  if (!intent) return;
+  const digest = letterDigest(intent);
+  // Different claims can reuse a file token. Keep their exact evidence distinct.
+  if (digest === letterDigest(letter)) return `${digest}.published`;
+}
+
+/** Retire one expired queue. A moved letter proves publication, never delivery. */
+export function expireQueue(
+  root: string,
+  addr: string,
+  relay: RelayDirectoryHandle,
+  parent: RelayDirectoryHandle,
+  name: string,
+): void {
+  const queue = parent.openDirectory(name);
+  if (!queue) return;
+  try {
+    for (const entry of queue.readDirectory()) {
+      if (!entry.isFile()) throw new RelayFilesystemError(`Refusing symlink or non-file in relay queue: ${entry.name}`);
+      const token = entry.name;
+      const parts = inboxFileTokenParts(token);
+      const letter = parts && storedAsk(queue, token);
+      const dest = parts && letter?.id === parts.id && letter.ts === parts.ts && publicationFile(root, addr, letter);
+      if (dest) {
+        const acks = relay.openDirectory(`${addr}.acks`, true)!;
+        try {
+          if (queue.moveFileTo(token, acks, dest)) continue;
+          // A concurrent sweep may already have moved it, or a duplicate may remain.
+          if (publicationFile(root, addr, storedAsk(acks, dest)) !== dest) continue;
+        } finally {
+          acks.close();
+        }
+      }
+      queue.unlinkFile(token);
+    }
+  } finally {
+    queue.close();
+  }
+  // Never recursively delete mail that arrived after the directory snapshot.
+  parent.removeEmptyDirectory(name);
+}
+
+// Only old proofs lack a sender hint. Look up outstanding intents lazily,
+// once per pruning pass, including senders currently without a registration.
+function legacyCandidates(root: string, relay: RelayDirectoryHandle, addr: string): Letter[] {
+  const candidates: Letter[] = [];
+  for (const entry of relay.readDirectory()) {
+    const sender = /^([a-f0-9]{12})\.asks$/.exec(entry.name)?.[1];
+    if (!sender) continue;
+    for (const id of outgoingAskIds(root, sender)) {
+      const letter = pendingWithdrawal(root, addr, sender, id);
+      if (letter) candidates.push(letter);
+    }
+  }
+  return candidates;
+}
+
 /** Retain exact acknowledgement proof for the mail retention window, including live sessions. */
 export function sweepAcknowledgements(
   root: string,
@@ -546,12 +639,18 @@ export function sweepAcknowledgements(
     const acks = relay.openDirectory(`${addr}.acks`);
     if (acks === null) return 0;
     let retained = 0;
+    let legacy: Letter[] | undefined;
     try {
       for (const entry of acks.readDirectory()) {
         if (entry.isSymbolicLink())
           throw new RelayFilesystemError(`Refusing symlinked relay acknowledgement: ${entry.name}`);
         if (!entry.isFile()) {
           retained++;
+          continue;
+        }
+        if (entry.name.endsWith('.published')) {
+          if (publicationFile(root, addr, storedAsk(acks, entry.name)) === entry.name) retained++;
+          else acks.unlinkFile(entry.name);
           continue;
         }
         const parts = inboxFileTokenParts(entry.name);
@@ -563,12 +662,16 @@ export function sweepAcknowledgements(
         // The sender may have crashed immediately after publishing. Do not
         // expire its only proof before that outstanding intent is settled.
         const w = proof?.withdrawal;
-        if (proof && w && /^[a-f0-9]{12}$/.test(w.sender) && MESSAGE_ID_PATTERN.test(w.askId)) {
-          const out = readOutgoingAsk(root, w.sender, w.askId);
-          if (out?.toAddr === addr && out.withdrawing && letterDigest(out.withdrawing) === proof.digest) {
-            retained++;
-            continue;
-          }
+        const intent = w && pendingWithdrawal(root, addr, w.sender, w.askId);
+        if (
+          (intent && confirms(proof, intent)) ||
+          (proof &&
+            parts &&
+            w === undefined &&
+            (legacy ??= legacyCandidates(root, relay, addr)).some((letter) => confirms(proof, letter)))
+        ) {
+          retained++;
+          continue;
         }
         acks.unlinkFile(entry.name);
       }
@@ -652,7 +755,7 @@ export async function awaitReceipt(
       if (acks !== null) {
         try {
           const proof = readAcknowledgement(acks.readFile(fileName), fileName);
-          if (proof?.digest === letterDigest(letter)) return 'delivered';
+          if (confirms(proof, letter)) return 'delivered';
         } finally {
           acks.close();
         }
@@ -785,6 +888,8 @@ export interface AskResult {
   truncated?: boolean;
   // A waiter consumes its response without a transcript delivery entry.
   consumedDigest?: string;
+  /** Pending a different process explicitly accepting the response. */
+  offeredDigest?: string;
 }
 
 export interface OutAsk {
@@ -943,7 +1048,13 @@ export function recoverOutgoingAsk(root: string, addr: string, id: string): OutA
     if (!published) {
       const acks = relay.openDirectory(`${out.toAddr}.acks`);
       try {
-        published = !!acks && readAcknowledgement(acks.readFile(token), token)?.digest === digest;
+        if (acks) {
+          published = confirms(readAcknowledgement(acks.readFile(token), token), letter);
+          if (!published) {
+            const archived = storedAsk(acks, `${digest}.published`);
+            published = !!archived && letterDigest(archived) === digest;
+          }
+        }
       } finally {
         acks?.close();
       }

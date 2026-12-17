@@ -1008,6 +1008,53 @@ it('does not discard a valid claimed answer on a transient read error', async ()
   }
 }, 18000);
 
+it('delivers a cross-instance response as ordinary mail if the waiter exits during publication', async () => {
+  const root = fixture(),
+    first = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  const watch = vi.spyOn(RelayDirectoryHandle.prototype, 'watch');
+  const second = start();
+  const drainSecond = watch.mock.calls[0]![0];
+  watch.mockRestore();
+  writeRecord(root, p);
+  const abort = new AbortController();
+  const waiting = first.run({ action: 'ask', to: p.addr, message: 'one' }, abort.signal);
+  const id = outgoingAskIds(root, self)[0]!;
+  const write = RelayDirectoryHandle.prototype.writeFileAtomic;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomic').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+    body,
+    notify,
+  ) {
+    if (name === 'out-' + id + '.json' && JSON.parse(body).result) abort.abort();
+    return write.call(this, name, body, notify);
+  });
+  try {
+    const reply: Letter = { kind: 'reply', replyTo: id, id: 'answer', ts: Date.now(), body: 'race', from: p };
+    deposit(root, self, reply);
+    drainSecond();
+    expect((await waiting).details.state).toBe('unanswered');
+    expect(await awaitReceipt(root, self, reply, 3000)).toBe('delivered');
+    expect([...first.sends, ...second.sends]).toHaveLength(1);
+  } finally {
+    fault.mockRestore();
+  }
+});
+it('does not reinterpret a missing sender address as another peer name', async () => {
+  const root = fixture(),
+    host = start(),
+    p = peer(),
+    q = { ...peer('other'), name: p.addr };
+  writeRecord(root, q);
+  const msg: Letter = { id: 'collision', kind: 'message', ts: 1, from: p, body: 'hello' };
+  host.setBranch([delivery(msg), delivery({ ...msg, from: q })]);
+  const reply = await host.run({ action: 'reply', to: p.addr, replyTo: msg.id, message: 'not for q' });
+  expect(reply.details.target).toBeUndefined();
+  expect(unreadCount(root, q.addr)).toBe(0);
+});
+
 it('releases an aborted waiter even while another session owns the ask lock', async () => {
   const root = fixture(),
     first = start(),
@@ -1093,9 +1140,10 @@ it.each(['reply', 'decline', 'cancel'] as const)(
     expect((await second.run({ action: 'result', messageId: id })).details.state).toBe('waiting');
     for (let i = 1; i < ASK_HISTORY_LIMIT; i++)
       trackOutgoingAsk(root, self, { askId: 'old-' + i, body: '?', ts: Date.now() + i, toAddr: p.addr });
+    const response: Letter = { id: 'answer', kind, replyTo: id, ts: Date.now(), body: 'done', from: p };
     if (kind === 'cancel') await second.run({ action: 'cancel', messageId: id });
     else {
-      deposit(root, self, { id: 'answer', kind, replyTo: id, ts: Date.now(), body: 'done', from: p });
+      deposit(root, self, response);
       drainSecond();
     }
     // Fill history synchronously, before the originating instance can poll.
@@ -1104,6 +1152,8 @@ it.each(['reply', 'decline', 'cancel'] as const)(
     const answer = await pending;
     expect(answer.details.state).toBe(kind === 'reply' ? 'answered' : kind === 'decline' ? 'declined' : 'cancelled');
     if (kind !== 'cancel') {
+      expect(await awaitReceipt(root, self, response, 6000)).toBe('delivered');
+      expect(first.sends).toHaveLength(0);
       expect(second.sends).toHaveLength(0);
       expect(answer.details.body).toBe('done');
       expect(answer.content[0]?.text).toContain(BOUNDARY_PREAMBLE);
