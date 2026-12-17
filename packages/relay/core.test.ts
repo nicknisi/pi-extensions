@@ -3,7 +3,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RelayDirectoryHandle } from './filesystem.js';
 import * as core from './core.js';
 import {
   ASK_HISTORY_LIMIT,
@@ -69,6 +70,28 @@ describe('/core outgoing history', () => {
       body: 'first',
       consumedDigest: 'a'.repeat(64),
     });
+  });
+
+  it('evicts equal timestamps by admission, independent of directory order and result updates', () => {
+    const root = fixture();
+    for (let i = ASK_HISTORY_LIMIT; i > 0; i--) core.trackOutgoingAsk(root, addr, { ...out, askId: `q-${i}` });
+    core.trackOutgoingAsk(root, addr, { ...out, askId: 'q-127', result: { state: 'answered' } });
+    const list = RelayDirectoryHandle.prototype.readDirectory;
+    const sorted = vi.spyOn(RelayDirectoryHandle.prototype, 'readDirectory').mockImplementation(function (
+      this: RelayDirectoryHandle,
+    ) {
+      return list.call(this).sort((a, b) => a.name.localeCompare(b.name));
+    });
+    try {
+      core.trackOutgoingAsk(root, addr, out);
+      expect(core.readOutgoingAsk(root, addr, 'q-128')).toBeNull();
+      expect(core.readOutgoingAsk(root, addr, 'q-127')?.result?.state).toBe('answered');
+      core.trackOutgoingAsk(root, addr, { ...out, askId: 'two' });
+      expect(core.readOutgoingAsk(root, addr, 'q-127')).toBeNull();
+      expect(core.readOutgoingAsk(root, addr, 'q-1')).not.toBeNull();
+    } finally {
+      sorted.mockRestore();
+    }
   });
 
   it('bounds distinct registrations, protects live waiters and allows settlement at capacity', () => {

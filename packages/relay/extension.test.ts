@@ -1248,6 +1248,128 @@ it('rechecks ordinary mail after a same-peer question becomes pending', async ()
   }
 });
 
+it('does not consume an ordinary reply as the answer to an unseen same-ID question', async () => {
+  const root = fixture(),
+    a = start(),
+    b = start('peer'),
+    own = deriveAddr('/work', 'self'),
+    p = peer();
+  const msg: Letter = { id: 'reused', kind: 'message', ts: 1, from: { ...p, addr: own }, body: 'hi' };
+  b.setBranch([delivery(msg)]);
+  trackOutgoingAsk(root, own, { askId: msg.id, body: 'unrelated', ts: 2, toAddr: p.addr });
+  const reply = await b.run({ action: 'reply', replyTo: msg.id, message: 'answer' });
+  expect(reply.details.receipt).toBe('delivered');
+  expect((await a.run({ action: 'result', messageId: msg.id })).details.state).toBe('unanswered');
+  expect(a.sends).toHaveLength(1);
+});
+
+it('requires the immutable sender address to disambiguate a reply, not a reassigned alias', async () => {
+  const root = fixture(),
+    a = start(),
+    p = peer(),
+    other = peer('other');
+  writeRecord(root, p);
+  writeRecord(root, other);
+  const letter: Letter = { id: 'same', kind: 'message', ts: 1, from: p, body: 'hi' };
+  a.setBranch([delivery(letter), delivery({ ...letter, from: other })]);
+  claimAlias(root, 'ci', p.addr, p.sessionId);
+  claimAlias(root, 'ci', other.addr, other.sessionId);
+  const reply = await a.run({ action: 'reply', replyTo: letter.id, to: '@ci', message: 'answer' });
+  expect(reply.details.messageId).toBeUndefined();
+  expect(unreadCount(root, other.addr)).toBe(0);
+});
+
+it('returns the ask id for a successful local cancellation without a registration', async () => {
+  const root = fixture(),
+    a = start(),
+    me = deriveAddr('/work', 'self');
+  trackOutgoingAsk(root, me, { askId: 'gone', ts: 2, body: '?', toAddr: peer().addr });
+  expect((await a.run({ action: 'cancel', messageId: 'gone' })).details).toMatchObject({
+    askId: 'gone',
+    state: 'cancelled',
+  });
+});
+
+it.each(['reply', 'cancel'])('rechecks a %s prefix under the ask lock', async (action) => {
+  const root = fixture(),
+    a = start(),
+    me = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const add = (id: string) =>
+    action === 'reply'
+      ? trackIncomingAsk(root, me, { id, kind: 'ask', body: id, ts: 1, from: p })
+      : trackOutgoingAsk(root, me, { askId: id, ts: 1, body: id, toAddr: p.addr });
+  add('shared-one');
+  const lock = RelayDirectoryHandle.prototype.lockExclusive;
+  const swap = vi.spyOn(RelayDirectoryHandle.prototype, 'lockExclusive').mockImplementationOnce(function (
+    this: RelayDirectoryHandle,
+  ) {
+    add('shared-two');
+    lock.call(this);
+  });
+  try {
+    const sent = await a.run({ action, messageId: 'shared-', replyTo: 'shared-', message: 'ok' });
+    expect(swap).toHaveBeenCalled();
+    expect(sent.details.messageId).toBeUndefined();
+    expect(unreadCount(root, p.addr)).toBe(0);
+  } finally {
+    swap.mockRestore();
+  }
+});
+
+it('schedules the next inbox drain when a handoff masks an unrelated short answer', async () => {
+  const root = fixture(),
+    me = deriveAddr('/work', 'self'),
+    p = peer();
+  const watch = vi.spyOn(RelayDirectoryHandle.prototype, 'watch');
+  const first = start(),
+    second = start();
+  const drain = watch.mock.calls[1]![0];
+  watch.mockRestore();
+  writeRecord(root, p);
+  const initial = first.run({ action: 'ask', to: p.addr, message: 'one', timeoutMs: 5000 });
+  const id = outgoingAskIds(root, me)[0]!;
+  const next = second.run({ action: 'ask', to: p.addr, message: 'two', timeoutMs: 1000 });
+  const two = outgoingAskIds(root, me).find((x) => x !== id)!;
+  deposit(root, me, { id: 'first-answer', replyTo: id, kind: 'reply', body: 'one', from: p, ts: Date.now() });
+  drain();
+  deposit(root, me, { id: 'second-answer', replyTo: two, kind: 'reply', body: 'two', from: p, ts: Date.now() });
+  drain();
+  expect((await next).details).toMatchObject({ state: 'answered', body: 'two' });
+  expect((await initial).details).toMatchObject({ state: 'answered', body: 'one' });
+}, 8000);
+
+it('does not settle twice if a timeout observes a response and the final sync fails', async () => {
+  const root = fixture(),
+    first = start(),
+    me = deriveAddr('/work', 'self'),
+    p = peer();
+  const watch = vi.spyOn(RelayDirectoryHandle.prototype, 'watch');
+  const second = start();
+  const drain = watch.mock.calls[0]![0];
+  watch.mockRestore();
+  writeRecord(root, p);
+  const timer = vi.spyOn(global, 'setTimeout');
+  const waiting = first.run({ action: 'ask', to: p.addr, message: 'one', timeoutMs: 15234 });
+  const expire = timer.mock.calls.find((c) => c[1] === 15234)![0] as () => void;
+  timer.mockRestore();
+  const id = outgoingAskIds(root, me)[0]!;
+  deposit(root, me, { kind: 'reply', id: 'offered', replyTo: id, from: p, body: 'reply', ts: Date.now() });
+  drain();
+  const sync = vi.spyOn(RelayDirectoryHandle.prototype, 'sync').mockImplementationOnce(() => {
+    throw new Error('sync failed');
+  });
+  try {
+    expect(() => expire()).not.toThrow();
+    expect(sync).toHaveBeenCalled();
+    expect((await waiting).details.state).toBe('answered');
+    expect(second.sends).toHaveLength(0);
+  } finally {
+    sync.mockRestore();
+  }
+});
+
 it('releases an aborted waiter even while another session owns the ask lock', async () => {
   const root = fixture(),
     first = start(),

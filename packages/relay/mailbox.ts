@@ -37,6 +37,7 @@ export interface Letter {
   replyTo?: string;
   /** Bind a reply, decline or withdrawal to the exact original question. */
   askDigest?: string;
+  ordinaryReply?: true;
   /**
    * `false` delivers quietly: the letter still lands in the receiving
    * session's context, but does not trigger a model turn. Absent or `true`
@@ -403,6 +404,7 @@ export function letterDigest(letter: Letter): string {
         letter.from.name,
         letter.from.cwd,
         ...(letter.askDigest ? [letter.askDigest] : []),
+        ...(letter.ordinaryReply ? [true] : []),
       ]),
     )
     .digest('hex');
@@ -413,9 +415,13 @@ function confirms(proof: DeliveryAcknowledgement | null, letter: Letter): boolea
   if (proof.digest === letterDigest(letter)) return true;
   // Older receivers acknowledged the original fields, not the ask binding.
   // Never downgrade a modern proof or the queued-letter comparison.
-  if (proof.withdrawal !== undefined || !['cancel', 'reply', 'decline'].includes(letter.kind) || !letter.askDigest)
+  if (
+    proof.withdrawal !== undefined ||
+    !['cancel', 'reply', 'decline'].includes(letter.kind) ||
+    (!letter.askDigest && !letter.ordinaryReply)
+  )
     return false;
-  const { askDigest: _binding, ...legacy } = letter;
+  const { askDigest: _binding, ordinaryReply: _ordinary, ...legacy } = letter;
   return proof.digest === letterDigest(legacy);
 }
 
@@ -456,6 +462,10 @@ function finishClaimedLetter(
       if (claim === null) return false;
       let finished: boolean;
       try {
+        // A retry can cross both claims scans while the inbox is being checked.
+        // Preserve exact publication evidence before *any* move or removal.
+        const parsed = storedAsk(claim, fileToken);
+        preservePublication(root, relay, addr, fileToken, parsed);
         if (requeue) {
           const inbox = relay.openDirectory(`${addr}.inbox`, true)!;
           try {
@@ -465,18 +475,17 @@ function finishClaimedLetter(
             inbox.close();
           }
         } else {
-          // Persist proof before deleting the exact letter. Corrupt payloads are discarded without proof.
-          // Rejected letters (mode 'discard') are deleted without proof.
-          const parsed = storedAsk(claim, fileToken);
-          // The token-keyed ACK may be replaced by a different claim. Keep
-          // digest-specific proof until the sender commits its transition.
-          preservePublication(root, relay, addr, fileToken, parsed);
           if (mode === 'ack') {
             if (
               parsed &&
               typeof parsed.id === 'string' &&
               MESSAGE_ID_PATTERN.test(parsed.id) &&
               typeof parsed.body === 'string' &&
+              (parsed.ordinaryReply === undefined ||
+                (parsed.ordinaryReply === true &&
+                  parsed.kind === 'reply' &&
+                  parsed.replyTo &&
+                  parsed.askDigest === undefined)) &&
               ['message', 'ask', 'reply', 'decline', 'cancel'].includes(parsed.kind) &&
               ((parsed.replyTo === undefined && parsed.kind !== 'decline') ||
                 (typeof parsed.replyTo === 'string' && MESSAGE_ID_PATTERN.test(parsed.replyTo))) &&
@@ -642,16 +651,21 @@ export function expireQueue(
 
 // Only old proofs lack a sender hint. Look up outstanding intents lazily,
 // once per pruning pass, including senders currently without a registration.
-function legacyCandidates(root: string, relay: RelayDirectoryHandle, addr: string): Letter[] {
-  const candidates: Letter[] = [];
+function legacyCandidates(root: string, relay: RelayDirectoryHandle, addr: string) {
+  const candidates: ((proof: DeliveryAcknowledgement) => boolean)[] = [];
   for (const entry of relay.readDirectory()) {
     const sender = /^([a-f0-9]{12})\.asks$/.exec(entry.name)?.[1];
     if (!sender) continue;
+    const prepared = readAskFile(root, sender, PREPARED) as OutAsk | null;
+    if (prepared?.toAddr === addr && prepared.askDigest) {
+      const token = letterFileName({ id: prepared.askId, ts: prepared.ts });
+      candidates.push((proof) => proof.fileName === token && proof.digest === prepared.askDigest);
+    }
     const response = pendingResponse(root, addr, sender);
-    if (response) candidates.push(response);
-    for (const id of retainedAskIds(root, sender)) {
+    if (response) candidates.push((proof) => confirms(proof, response));
+    for (const { id } of retainedAsks(root, sender)) {
       const letter = pendingWithdrawal(root, addr, sender, id);
-      if (letter) candidates.push(letter);
+      if (letter) candidates.push((proof) => confirms(proof, letter));
     }
   }
   return candidates;
@@ -672,7 +686,7 @@ export function sweepAcknowledgements(
     const acks = relay.openDirectory(`${addr}.acks`);
     if (acks === null) return 0;
     let retained = 0;
-    let legacy: Letter[] | undefined;
+    let legacy: ReturnType<typeof legacyCandidates> | undefined;
     try {
       for (const entry of acks.readDirectory()) {
         if (entry.isSymbolicLink())
@@ -702,7 +716,7 @@ export function sweepAcknowledgements(
           (proof &&
             parts &&
             w === undefined &&
-            (legacy ??= legacyCandidates(root, relay, addr)).some((letter) => confirms(proof, letter)))
+            (legacy ??= legacyCandidates(root, relay, addr)).some((matches) => matches(proof)))
         ) {
           retained++;
           continue;
@@ -747,9 +761,8 @@ function matchesClaim(relay: RelayDirectoryHandle, addr: string, check: QueueChe
 }
 
 function matchesQueue(relay: RelayDirectoryHandle, addr: string, check: QueueCheck): boolean {
-  // Check claims on both sides of the live inbox. This avoids observing a
-  // false absence while a descriptor-relative rename moves in either
-  // direction between a claim and the current inbox.
+  // Catch a single move in either direction. For a full claim/requeue
+  // cycle, publication recovery also checks the retry's archived proof.
   if (matchesClaim(relay, addr, check)) return true;
   const inbox = relay.openDirectory(`${addr}.inbox`);
   if (inbox !== null) {
@@ -939,6 +952,8 @@ export interface OutAsk {
   ts: number;
   result?: AskResult;
   askDigest?: string;
+  /** Admission order among history entries with the same timestamp. */
+  tie?: number;
   /** Nonterminal until the exact withdrawal is visible in the peer mailbox. */
   withdrawing?: Letter;
   /** Other instances of the same session cannot see our in-memory waiter. */
@@ -973,7 +988,11 @@ function parseStored(raw: string | null) {
 function legacyIncoming(asks: RelayDirectoryHandle, name: string): Letter | undefined {
   if (!/^out-/i.test(name)) return;
   const value = storedAsk(asks, name);
-  if (value?.kind === 'ask' && (value.id + '.json').toLowerCase() === name.toLowerCase()) return value;
+  if (isLegacyIncoming(value, name)) return value;
+}
+
+function isLegacyIncoming(value: Letter | null, name: string) {
+  return value?.kind === 'ask' && (value.id + '.json').toLowerCase() === name.toLowerCase();
 }
 
 function preserveLegacyIncoming(asks: RelayDirectoryHandle, fileName: string) {
@@ -1021,19 +1040,25 @@ function responseInFlight(root: string, addr: string, out: OutAsk): boolean {
 }
 
 /** Choose old records now, but do not evict until the replacement is on disk and deposited. */
-export function planAskEvictions(root: string, addr: string, active: ReadonlyMap<string, unknown>): string[] {
-  const ids = retainedAskIds(root, addr);
-  if (ids.length < ASK_HISTORY_LIMIT) return [];
-  const candidates = ids
-    .filter((id) => !active.has(id))
-    .flatMap((id) => {
-      const out = readOutgoingAsk(root, addr, id);
-      // Even a terminal result may still be in transit to another instance's waiter.
-      if (!out || activeWaiter(root, addr, out) || responseInFlight(root, addr, out)) return [];
-      return [{ id, ts: out.ts }];
-    })
-    .sort((a, b) => a.ts - b.ts);
-  const count = ids.length - ASK_HISTORY_LIMIT + 1;
+export function planAskEvictions(
+  root: string,
+  addr: string,
+  active: ReadonlyMap<string, unknown>,
+  next?: OutAsk,
+): string[] {
+  const history = retainedAsks(root, addr, true);
+  const count = history.length - ASK_HISTORY_LIMIT + 1;
+  const candidates = [];
+  for (const { id, out } of history) {
+    if (!out) continue;
+    const tie = out.tie ?? 0;
+    if (next && out.ts === next.ts) next.tie = Math.max(next.tie ?? 0, tie + 1);
+    // Even a terminal result may still be in transit to another instance's waiter.
+    if (count <= 0 || active.has(id) || activeWaiter(root, addr, out) || responseInFlight(root, addr, out)) continue;
+    candidates.push({ id, ts: out.ts, tie });
+  }
+  if (count <= 0) return [];
+  candidates.sort((a, b) => a.ts - b.ts || a.tie - b.tie || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   if (candidates.length < count) throw new Error('Too many active relay asks.');
   return candidates.slice(0, count).map(({ id }) => id);
 }
@@ -1141,7 +1166,7 @@ export function prepareOutgoingAsk(
   out: OutAsk,
   active: ReadonlyMap<string, unknown>,
 ) {
-  const evictions = planAskEvictions(root, addr, active);
+  const evictions = planAskEvictions(root, addr, active, out);
   if (asks.fileExists(outAskFileName(out.askId))) throw new Error('Conflicting outgoing ask record');
   asks.writeFileAtomic(PREPARED, JSON.stringify(out));
   return (published: boolean) => {
@@ -1171,7 +1196,7 @@ export function registerOutgoingAsk(root: string, addr: string, out: OutAsk) {
     }
     const name = outAskFileName(out.askId);
     if (asks.fileExists(name) && !legacyIncoming(asks, name)) throw new Error('Conflicting outgoing ask record');
-    const evictions = planAskEvictions(root, addr, new Map());
+    const evictions = planAskEvictions(root, addr, new Map(), out);
     if (!evictions.length) return trackOutgoingAsk(root, addr, out);
     preserveLegacyIncoming(asks, name);
     asks.writeFileAtomic(COMMITTED, JSON.stringify(out));
@@ -1247,8 +1272,10 @@ export function recoverOutgoingAsk(root: string, addr: string, id: string): OutA
 /** Public history snapshots need the same crash reconciliation as result. */
 export function readHistoryAsk(root: string, addr: string, id: string): OutAsk | null {
   recoverRegistrationIfNeeded(root, addr);
-  const out = readOutgoingAsk(root, addr, id);
-  return out?.withdrawing ? withAskLock(root, addr, () => recoverOutgoingAsk(root, addr, id)) : out;
+  let out = readOutgoingAsk(root, addr, id);
+  if (out?.withdrawing) out = withAskLock(root, addr, () => recoverOutgoingAsk(root, addr, id));
+  if (out) delete out.tie;
+  return out;
 }
 
 function wasPublished(root: string, addr: string, token: string, digest: string, intent?: Letter): boolean {
@@ -1486,14 +1513,14 @@ export function outgoingAskIds(root: string, addr: string): string[] {
   // Cancellation resolves prefixes before its locked recheck. Reconcile a
   // crashed publisher first, even if no other mail has arrived since restart.
   recoverRegistrationIfNeeded(root, addr);
-  return retainedAskIds(root, addr);
+  return retainedAsks(root, addr).map(({ id }) => id);
 }
 
 function recoverRegistrationIfNeeded(root: string, addr: string): void {
   if (readAskFile(root, addr, PREPARED) || readAskFile(root, addr, COMMITTED)) withAskLock(root, addr, () => {});
 }
 
-function retainedAskIds(root: string, addr: string): string[] {
+function retainedAsks(root: string, addr: string, strict = false): { id: string; out: OutAsk | null }[] {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root);
   if (relay === null) return [];
@@ -1501,21 +1528,22 @@ function retainedAskIds(root: string, addr: string): string[] {
     const asks = relay.openDirectory(`${addr}.asks`);
     if (asks === null) return [];
     try {
-      return asks
-        .readDirectory()
-        .filter((entry) => {
-          if (!entry.name.startsWith('out-') || !entry.name.endsWith('.json')) return false;
-          if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay ask: ${entry.name}`);
-          if (!entry.isFile()) return false;
-          try {
-            return !legacyIncoming(asks, entry.name);
-          } catch (error) {
-            rethrowFilesystemError(error);
-            // Count an unreadable slot conservatively. Admission must not assume space is free.
-            return true;
-          }
-        })
-        .map((entry) => entry.name.slice('out-'.length, -'.json'.length));
+      const history = [];
+      for (const entry of asks.readDirectory()) {
+        if (!entry.name.startsWith('out-') || !entry.name.endsWith('.json')) continue;
+        if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay ask: ${entry.name}`);
+        if (!entry.isFile()) continue;
+        const id = entry.name.slice('out-'.length, -'.json'.length);
+        try {
+          const value = storedAsk(asks, entry.name);
+          if (!isLegacyIncoming(value, entry.name)) history.push({ id, out: outgoingSlot(value, id) });
+        } catch (error) {
+          rethrowFilesystemError(error);
+          if (strict) throw error;
+          history.push({ id, out: null });
+        }
+      }
+      return history;
     } finally {
       asks.close();
     }

@@ -136,6 +136,7 @@ interface DeliveryDetails {
   body: string;
   replyTo?: string;
   askDigest?: string;
+  ordinaryReply?: true;
 }
 
 interface RelayListRow {
@@ -230,6 +231,7 @@ export default function relay(pi: ExtensionAPI) {
   // re-fires the watcher, and without this a failing sendMessage would spin
   // claim→fail→requeue at watch speed.
   let retryAfter = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
   // Letter digests this session has already accepted. Claims make redelivery
   // possible (a crash between delivery and ack, or an ack failure after a
   // successful send); without dedupe the model would see the body twice.
@@ -293,6 +295,7 @@ export default function relay(pi: ExtensionAPI) {
       const id = letter.replyTo;
       const out = recoverOutgoingAsk(root, me, id);
       if (
+        !letter.ordinaryReply &&
         out?.toAddr === letter.from.addr &&
         (out.askDigest && letter.askDigest ? out.askDigest === letter.askDigest : letter.ts >= out.ts)
       ) {
@@ -336,6 +339,7 @@ export default function relay(pi: ExtensionAPI) {
       body: letter.body,
       ...(letter.replyTo !== undefined ? { replyTo: letter.replyTo } : {}),
       ...(letter.askDigest && { askDigest: letter.askDigest }),
+      ...(letter.ordinaryReply && { ordinaryReply: true }),
     };
     const message = {
       customType: DELIVERY_TYPE,
@@ -406,6 +410,10 @@ export default function relay(pi: ExtensionAPI) {
     };
     const retry = (fileToken: string, delay = 5000) => {
       retryAfter = Math.max(retryAfter, Date.now() + delay);
+      // Watch notifications inside the backoff window do not fire again.
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(checkInbox, Math.max(1, retryAfter - Date.now()));
+      retryTimer.unref();
       try {
         requeueClaimedLetter(root, me, claimToken, fileToken);
       } catch {
@@ -617,7 +625,10 @@ export default function relay(pi: ExtensionAPI) {
   ): Promise<WaitOutcome> {
     const release = signal?.aborted ? undefined : holdWaiter(root, me, askId);
     return new Promise((resolve) => {
+      let settled = false;
       const settle = (reason: string, result?: OutAsk['result']) => {
+        if (settled) return;
+        settled = true;
         clearInterval(poll);
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
@@ -667,6 +678,7 @@ export default function relay(pi: ExtensionAPI) {
   pi.on('session_start', (_event, ctx: ExtensionContext) => {
     sessionGeneration++;
     retryAfter = 0;
+    clearTimeout(retryTimer);
     for (const settle of askWaiters.values()) settle('session switched');
     try {
       startupError = undefined;
@@ -738,6 +750,7 @@ export default function relay(pi: ExtensionAPI) {
     if (watchPoller) clearInterval(watchPoller);
     unwatch?.();
     if (initialDrain) clearTimeout(initialDrain);
+    clearTimeout(retryTimer);
     for (const settle of askWaiters.values()) settle('session shutdown');
     askWaiters.clear();
     watched.clear();
@@ -1024,14 +1037,15 @@ export default function relay(pi: ExtensionAPI) {
           const address = params.to && /^[a-f0-9]{12}$/i.test(params.to) ? params.to.toLowerCase() : undefined;
           const sender = address || params.to === undefined ? undefined : resolveTarget(params.to);
           if (sender && !sender.record) return toolResult(sender.error!);
+          const reference = params.replyTo;
+          const resolve = (asks: Letter[]) =>
+            resolveReplyTarget(reference, asks, ctx.sessionManager.getBranch(), address);
           const pending = pendingAsks(root, self.addr);
-          const { target, error: resolveError } = resolveReplyTarget(
-            params.replyTo,
-            pending,
-            ctx.sessionManager.getBranch(),
-            address ?? sender?.record?.addr,
-          );
+          const { target, error: resolveError } = resolve(pending);
           if (!target) return toolResult(resolveError!);
+          // A mutable name may confirm an unambiguous sender, never resolve a collision.
+          if (sender?.record && sender.record.addr !== target.addr)
+            return toolResult('The specified recipient is not the original sender.');
           if (declining && !target.ask) return toolResult('Only a pending ask can be declined.');
           const original = pending.find((ask) => ask.id === target.id && ask.from.addr === target.addr);
           const asker = readRecord(root, target.addr);
@@ -1046,8 +1060,19 @@ export default function relay(pi: ExtensionAPI) {
             params.message || `(declined ask ${target.id})`,
             target.id,
             (letter, asks) => {
+              const selected = resolve(pendingAsks(root, senderAddr)).target;
+              if (
+                !selected ||
+                selected.id !== target.id ||
+                selected.addr !== target.addr ||
+                selected.ask !== target.ask
+              )
+                return false;
+              if (!target.ask) {
+                letter.ordinaryReply = true;
+                return;
+              }
               const current = readIncomingAsk(root, senderAddr, target.id);
-              if (!target.ask) return current?.from.addr === target.addr ? false : undefined;
               if (!current || !original || letterDigest(current) !== letterDigest(original)) return false;
               finish = prepareResponse(root, senderAddr, asks, current, letter);
               return () => finish!(false);
@@ -1062,7 +1087,8 @@ export default function relay(pi: ExtensionAPI) {
         }
         case 'cancel': {
           if (!params.messageId) return toolResult("cancel requires 'messageId'.");
-          const askId = resolveOutAskId(root, self.addr, params.messageId, true);
+          const reference = params.messageId;
+          const askId = resolveOutAskId(root, self.addr, reference, true);
           if (!askId) return toolResult(`No outstanding ask matches '${params.messageId}'.`);
           const out = readHistoryAsk(root, self.addr, askId);
           if (!out || out.result) return toolResult(`No outstanding ask matches '${params.messageId}'.`);
@@ -1071,6 +1097,7 @@ export default function relay(pi: ExtensionAPI) {
           // Recheck under the reply lock. Only an intent precedes publication;
           // after a crash the queue or exact acknowledgement decides its fate.
           const outstanding = () => {
+            if (resolveOutAskId(root, senderAddr, reference, true, true) !== out.askId) return;
             const current = recoverOutgoingAsk(root, senderAddr, out.askId);
             return current?.toAddr === out.toAddr &&
               current.ts === out.ts &&
@@ -1093,7 +1120,11 @@ export default function relay(pi: ExtensionAPI) {
               return true;
             });
             if (!cancelled) return toolResult('The question is no longer outstanding.');
-            return toolResult(`Cancelled ask ${out.askId} locally; target no longer registered.`);
+            return toolResult(`Cancelled ask ${out.askId} locally; target no longer registered.`, {
+              askId: out.askId,
+              state: 'cancelled',
+              target: out.toAddr,
+            });
           }
           let prepared: OutAsk;
           const sent = await sendLetter(
@@ -1267,11 +1298,16 @@ export default function relay(pi: ExtensionAPI) {
 }
 
 /** Find an outgoing ask id by exact id or unique prefix (for cancel ergonomics). */
-function resolveOutAskId(root: string, addr: string, idOrPrefix: string, outstandingOnly = false): string | undefined {
+function resolveOutAskId(
+  root: string,
+  addr: string,
+  idOrPrefix: string,
+  outstandingOnly = false,
+  locked = false,
+): string | undefined {
+  const read = locked ? recoverOutgoingAsk : readHistoryAsk;
   const ids = outgoingAskIds(root, addr);
   if (ids.includes(idOrPrefix)) return idOrPrefix;
-  const matches = ids.filter(
-    (id) => id.startsWith(idOrPrefix) && (!outstandingOnly || !readHistoryAsk(root, addr, id)?.result),
-  );
+  const matches = ids.filter((id) => id.startsWith(idOrPrefix) && (!outstandingOnly || !read(root, addr, id)?.result));
   return matches.length === 1 ? matches[0] : undefined;
 }

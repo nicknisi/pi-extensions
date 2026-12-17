@@ -9,7 +9,9 @@ import {
   clearAsk,
   deposit,
   letterDigest,
+  prepareOutgoingAsk,
   prepareResponse,
+  requeueClaimedLetter,
   readOutgoingAsk,
   recoverOutgoingAsk,
   sweepAcknowledgements,
@@ -238,6 +240,35 @@ function interrupted(phase: 'queued' | 'claimed' | 'acked' | 'legacy') {
   return { root, cancel, sender, recover, acks, token };
 }
 
+it('recovers publication across a full claim and retry between queue probes without proving delivery', async () => {
+  const { root, sender, cancel, recover, token, acks } = interrupted('queued');
+  const open = RelayDirectoryHandle.prototype.openDirectory;
+  const race = vi.spyOn(RelayDirectoryHandle.prototype, 'openDirectory').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+    create,
+  ) {
+    if (name !== `${addr}.inbox`) return open.call(this, name, create);
+    race.mockRestore();
+    const claim = claimInbox(root, addr)!;
+    const empty = open.call(this, name, create);
+    expect(empty!.readFile(token)).toBeNull();
+    // Replace the probed inbox so its pinned descriptor still observes absence.
+    deposit(root, addr, letter('other'));
+    claimInbox(root, addr);
+    expect(requeueClaimedLetter(root, addr, claim.claimToken, token)).toBe(true);
+    return empty;
+  });
+  try {
+    expect(recover()?.result?.state).toBe('cancelled');
+  } finally {
+    race.mockRestore();
+  }
+  expect(readOutgoingAsk(root, sender, cancel.replyTo)?.withdrawing).toBeUndefined();
+  expect(fs.readdirSync(acks)).toEqual([`${letterDigest(cancel)}.published`]);
+  expect(await awaitReceipt(root, addr, cancel, 0)).toBe('queued');
+});
+
 it('core rolls back an unpublished withdrawal on read', () => {
   const { root, sender, cancel, token } = interrupted('queued');
   fs.unlinkSync(path.join(root, `${addr}.inbox`, token));
@@ -292,6 +323,24 @@ it.each(['queued', 'acked'] as const)('core reconciles %s withdrawal even after 
   expect(core.readOutgoingAsk(root, sender, cancel.replyTo)?.result?.state).toBe('cancelled');
 });
 
+it('rechecks an expired registration after acquiring the retirement lock', () => {
+  const { root, cancel } = interrupted('queued');
+  const lock = RelayDirectoryHandle.prototype.lockExclusive;
+  const race = vi.spyOn(RelayDirectoryHandle.prototype, 'lockExclusive').mockImplementationOnce(function (
+    this: RelayDirectoryHandle,
+  ) {
+    writeRecord(root, { ...readRecord(root, addr)!, offline: false, pid: process.pid, lastSeenAt: Date.now() });
+    lock.call(this);
+  });
+  try {
+    sweep(root);
+  } finally {
+    race.mockRestore();
+  }
+  expect(readRecord(root, addr)?.offline).toBe(false);
+  expect(claimInbox(root, addr)?.fileTokens).toEqual([`${cancel.ts}-${cancel.id}.json`]);
+});
+
 it('does not interpret transient history enumeration failure as empty during sweep', () => {
   const root = fixture();
   const record = core.register(root, { cwd: '/receiver', sessionId: 'receiver', name: 'receiver' });
@@ -332,6 +381,29 @@ it.each(['out-prepared', 'out-committed'])('sweep protects first registration in
   deposit(root, target, ask);
   sweep(root, Date.now(), () => false);
   expect(core.readOutgoingAsk(root, record.addr, ask.id)?.askId).toBe(ask.id);
+});
+
+it('retains only the exact aged legacy ACK for an interrupted prepared ask until restart', () => {
+  const root = fixture();
+  const ask = { ...letter('question', 42), kind: 'ask' as const };
+  const sender = ask.from.addr;
+  const out = { askId: ask.id, ts: ask.ts, body: ask.body, toAddr: addr, askDigest: letterDigest(ask) };
+  withAskLock(root, sender, (asks) => {
+    prepareOutgoingAsk(root, sender, asks, out, new Map());
+    deposit(root, addr, ask);
+  });
+  const token = `${ask.ts}-${ask.id}.json`;
+  fs.unlinkSync(path.join(root, `${addr}.inbox`, token));
+  const acks = path.join(root, `${addr}.acks`);
+  fs.mkdirSync(acks);
+  for (const fileName of [token, '43-question.json']) {
+    fs.writeFileSync(path.join(acks, fileName), JSON.stringify({ fileName, digest: out.askDigest, acknowledgedAt: 1 }));
+  }
+  sweep(root);
+  expect(fs.readdirSync(acks)).toEqual([token]);
+  expect(core.readOutgoingAsk(root, sender, ask.id)).toEqual(out);
+  sweep(root);
+  expect(fs.existsSync(acks)).toBe(false);
 });
 
 it('accepts the old cancellation digest only for a matching legacy receipt', async () => {

@@ -18,6 +18,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { expireQueue, isAskHistoryFile, sweepAcknowledgements } from './mailbox.js';
 import {
   assertPathSegment,
@@ -433,21 +434,43 @@ export function sweep(root: string, now: number = Date.now(), sessionExists?: (s
     const expired = offline && now - record.lastSeenAt >= SWEEP_MAIL_KEEP_MS;
     const retainedAcknowledgements = sweepAcknowledgements(root, record.addr, now, SWEEP_MAIL_KEEP_MS, expired);
     if (!offline) continue;
-    const hasMail =
+    const hasMail = () =>
       hasMailFiles(root, `${record.addr}.inbox`) ||
       hasMailFiles(root, `${record.addr}.asks`) ||
       claimsHaveJson(root, record.addr);
     // Recent proof keeps a resumable record around, but never past expiry —
     // otherwise one unreadable ack would pin a dead session (and its alias) forever.
     if (retainedAcknowledgements > 0 && !expired) continue;
-    if (hasMail && !expired) continue;
+    if (!expired && hasMail()) continue;
     if (!expired && (sessionExists?.(record.sessionId) ?? true)) continue;
     const relay = openRelayRoot(root);
     if (relay !== null) {
+      let asks: RelayDirectoryHandle | null = null;
       try {
+        // Even the first admission must serialize with retirement. Never run
+        // recovery here: a busy or resumed session owns its transitions.
+        asks = relay.openDirectory(`${record.addr}.asks`, true)!;
+        try {
+          asks.lockExclusive();
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'EAGAIN' || code === 'EWOULDBLOCK') continue;
+          throw error;
+        }
+        if (!expired && (hasMail() || hasMailFiles(root, `${record.addr}.acks`))) continue;
+        const stillOffline = () =>
+          isDeepStrictEqual(readRecord(root, record.addr), record) && presenceOf(record, now) === 'offline';
+        if (!stillOffline()) continue;
         expireQueue(root, record.addr, relay, relay, `${record.addr}.inbox`);
         removeClaims(root, relay, record.addr);
-        relay.removeDirectory(`${record.addr}.asks`);
+        // Queue archival can take time, and heartbeats do not take the ask lock.
+        if (!stillOffline()) continue;
+        for (const entry of asks.readDirectory()) {
+          if (!entry.isFile())
+            throw new RelayFilesystemError(`Refusing symlink or non-file in ask history: ${entry.name}`);
+          asks.unlinkFile(entry.name);
+        }
+        if (!relay.removeEmptyDirectory(`${record.addr}.asks`) || !stillOffline()) continue;
         try {
           relay.unlinkFile(`${record.addr}.json`);
         } catch (error) {
@@ -455,6 +478,7 @@ export function sweep(root: string, now: number = Date.now(), sessionExists?: (s
           // deletion remains best-effort for ordinary I/O failures
         }
       } finally {
+        asks?.close();
         relay.close();
       }
     }

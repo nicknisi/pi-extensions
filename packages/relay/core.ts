@@ -115,6 +115,11 @@ function assertLetter(letter: Letter): void {
     (typeof letter.askDigest !== 'string' || !/^[a-f0-9]{64}$/.test(letter.askDigest))
   )
     throw new TypeError('Invalid relay ask digest');
+  if (
+    letter.ordinaryReply !== undefined &&
+    (letter.ordinaryReply !== true || letter.kind !== 'reply' || !letter.replyTo || letter.askDigest !== undefined)
+  )
+    throw new TypeError('Invalid ordinary relay reply');
   if (letter.replyTo !== undefined || letter.kind === 'decline') {
     if (typeof letter.replyTo !== 'string') throw new TypeError('Invalid relay replyTo');
     assertAskId(letter.replyTo);

@@ -31,6 +31,7 @@ import {
   trackOutgoingAsk,
   unreadCount,
   watchInbox,
+  withAskLock,
   type Letter,
 } from './mailbox.js';
 import { BACKLOG_CAP, OutboundPolicy, inboundAccepts } from './policy.js';
@@ -192,6 +193,37 @@ describe('registry', () => {
         .sort(),
     ).toEqual([resumable.addr, withMail.addr].sort());
     expect(unreadCount(root, withMail.addr)).toBe(1); // mail intact
+  });
+
+  it('defers expiry while the ask publisher holds the session lock', () => {
+    const root = tmpRoot();
+    const dead = record({ offline: true, lastSeenAt: 1 });
+    writeRecord(root, dead);
+    withAskLock(root, dead.addr, () => {
+      trackOutgoingAsk(root, dead.addr, { askId: 'q', toAddr: 'peer', ts: 1, body: '?' });
+      sweep(root);
+      expect(readRecord(root, dead.addr)).toEqual(dead);
+      expect(readOutgoingAsk(root, dead.addr, 'q')).not.toBeNull();
+    });
+    sweep(root);
+    expect(readRecord(root, dead.addr)).toBeNull();
+    expect(readOutgoingAsk(root, dead.addr, 'q')).toBeNull();
+  });
+
+  it.each(['resume', 'ask'])('rechecks cleanup eligibility after a concurrent %s', (race) => {
+    const root = tmpRoot();
+    const dead = record({ offline: true });
+    writeRecord(root, dead);
+    sweep(root, Date.now(), () => {
+      if (race === 'resume') writeRecord(root, record());
+      else
+        withAskLock(root, dead.addr, () => {
+          trackOutgoingAsk(root, dead.addr, { askId: 'q', toAddr: 'peer', ts: 1, body: '?' });
+        });
+      return false;
+    });
+    expect(readRecord(root, dead.addr)).not.toBeNull();
+    if (race === 'ask') expect(readOutgoingAsk(root, dead.addr, 'q')).not.toBeNull();
   });
 
   it('sweep never touches a running session', () => {
