@@ -266,12 +266,13 @@ const STRIP_META = /export\s+const\s+meta\s*=/;
 // Static evaluation in an empty VM can disagree with the script. Only trust
 // literal metadata or a direct boolean input here, never evaluate script code
 // a second time with real arguments to guess an unresolved policy.
-function pendingPolicy(script: string, args: unknown, metadata?: ScriptMeta): ReplayPolicy {
+function pendingPolicy(script: string, args: unknown): ReplayPolicy {
   const declaration = STRIP_META.exec(script);
   if (!declaration) return 'unknown';
   const body = script.slice(declaration.index + declaration[0].length);
-  // Descriptive metadata is open ended, including e.g. arrays of tags.
-  if (metadata && !('requiresJournal' in metadata) && !body.includes('requiresJournal')) return false;
+  // A matching descriptive call may be replayed provisionally. A spread
+  // or computed key still cannot dispatch new work until metadata resolves.
+  if (!body.includes('requiresJournal')) return 'pending';
   const open = /^\s*\{/.exec(body);
   if (!open) return 'unknown';
   const property =
@@ -411,7 +412,7 @@ export async function runScript(opts: RunScriptOptions): Promise<RunScriptResult
       ...(agentOpts.worktree === true ? { worktree: true } : {}),
     };
     // Replay lookup must run before the first await so it happens in start order.
-    const key = opts.replay ? agentKey(spawnOpts) : '';
+    let key = '';
     let attempt: AbortController | undefined;
     let stopped = false;
     let restartRequested = false;
@@ -438,10 +439,11 @@ export async function runScript(opts: RunScriptOptions): Promise<RunScriptResult
     // Even a refused replay is an attempted call for required evidence.
     let cached: EngineSpawnOk | undefined;
     try {
+      if (opts.replay) key = agentKey(spawnOpts);
       cached = opts.replay?.take(
         seq,
         key,
-        compiled.metaPending ? pendingPolicy(script, args, compiled.meta) : compiled.meta?.requiresJournal === true,
+        compiled.metaPending ? pendingPolicy(script, args) : compiled.meta?.requiresJournal === true,
       );
     } catch (error) {
       state.status = 'failed';

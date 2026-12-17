@@ -213,6 +213,104 @@ return await agent('x');`,
     expect(restarted.agents[0]?.status).toBe('cached');
   });
 
+  it('rejects a required journal when a caught agent-key error skips sequence zero', async () => {
+    const run = startRun(new Map(), {
+      root: tmpRoot(),
+      cwd: '.',
+      label: 'missing',
+      args: {},
+      spawn: () => recordingSpawn([]),
+      script: `export const meta={requiresJournal:true};
+const schema={};schema.circular=schema;
+try{await agent('missing',{schema});}catch{}
+return await agent('second');`,
+    });
+    await run.done;
+    expect(run.status).toBe('failed');
+    expect(run.summary).toMatch(/journal/);
+  });
+
+  it('does not reuse a matching call when saved metadata points to another directory', async () => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'move',
+      args: 1,
+      cwd: tmpRoot(),
+      script: "return await agent('read project');",
+      spawn: () => recordingSpawn(calls),
+    };
+    const run = startRun(new Map(), opts);
+    await run.done;
+    const file = path.join(run.dir, 'run.json');
+    const cwd = tmpRoot();
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), cwd }));
+    await startRun(new Map(), { ...opts, relaunch: run.id, cwd }).done;
+    expect(calls).toEqual(['read project', 'read project']);
+  });
+
+  it('recovers a truncated lock marker only for a dead process', async () => {
+    const opts = {
+      root: tmpRoot(),
+      label: 'stale',
+      args: 1,
+      cwd: '.',
+      script: "return 'ok';",
+      spawn: () => recordingSpawn([]),
+    };
+    const run = startRun(new Map(), opts);
+    await run.done;
+    const lock = run.dir + '.lock';
+    fs.mkdirSync(lock);
+    const marker = path.join(lock, process.pid + '-' + run.attemptId);
+    fs.writeFileSync(marker, '{');
+    const retry = () => startRun(new Map(), { ...opts, relaunch: run.id });
+    expect(retry).toThrow();
+    fs.renameSync(marker, path.join(lock, '999999999-' + run.attemptId));
+    const next = retry();
+    await next.done;
+    expect(next.status).toBe('completed');
+  });
+
+  it.each(['journal.jsonl', 'journal.sha256'])('preserves a parallel result after a torn %s append', async (broken) => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'torn',
+      args: 1,
+      cwd: '.',
+      script: "return await parallel([()=>agent('slow'),()=>agent('fast')]);",
+      spawn: () => recordingSpawn(calls),
+    };
+    const append = fs.appendFileSync;
+    let injected = false;
+    const fault = vi.spyOn(fs, 'appendFileSync').mockImplementation((file, data, flags) => {
+      if (!injected && String(file).endsWith(broken)) {
+        injected = true;
+        append(file, String(data).slice(0, 4), flags);
+        throw Error('partial');
+      }
+      append(file, data, flags);
+    });
+    const first = startRun(new Map(), {
+      ...opts,
+      spawn:
+        () =>
+        async ({ prompt }) => {
+          if (prompt === 'slow') await new Promise((r) => setTimeout(r, 25));
+          return ok(prompt);
+        },
+    });
+    try {
+      await first.done;
+    } finally {
+      fault.mockRestore();
+    }
+    expect(injected).toBe(true);
+    await startRun(new Map(), { ...opts, relaunch: first.id }).done;
+    expect(calls).toEqual(['fast']);
+  });
+
   it('releases a pre-aborted foreground writer without starting the script', async () => {
     const opts = { root: tmpRoot(), label: 'cancelled', cwd: '.', args: {}, spawn: () => recordingSpawn([]) };
     const run = startRun(new Map(), {
@@ -421,6 +519,8 @@ export const meta={requiresJournal: typeof args !== 'undefined'};return {evidenc
 
   it.each([
     ["{ name: 'late' }", '', 'completed'],
+    ['{ name: first }', '', 'completed'],
+    ['{ ...args }', 'await agent(first);', 'failed'],
     ['{ name: `demo` }', '', 'completed'],
     ["{ name: 'demo', tags: ['review'] }", '', 'completed'],
     ["{ name: 'late', version: 1 }", '', 'completed'],

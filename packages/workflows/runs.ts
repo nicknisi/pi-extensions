@@ -245,7 +245,7 @@ function claimWriter(dir: string): () => void {
       const marker = markers[0];
       const pid = marker?.match(/^(\d+)-[\da-f-]{36}$/)?.[1];
       if (marker) {
-        const content = pid && fs.readFileSync(path.join(lock, marker), 'utf8');
+        const content = pid && pidAlive(Number(pid)) && fs.readFileSync(path.join(lock, marker), 'utf8');
         const identity = content ? (JSON.parse(content) as HostIdentity) : undefined;
         if (markers.length !== 1 || !pid || ownerAlive(Number(pid), identity)) {
           throw new Error(`Workflow ${path.basename(dir)} is already running.`);
@@ -449,7 +449,7 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
     .update(JSON.stringify({ replayId, args: opts.args, cwd: opts.cwd }))
     .digest('hex');
   const hashRow = (row: string, scope = inputs) =>
-    scope + ':' + createHash('sha256').update(scope).update(row).digest('hex');
+    scope + ':' + createHash('sha256').update(JSON.stringify(opts.cwd)).update(scope).update(row).digest('hex');
   let unverifiedFrom = Infinity;
   const hashes = readHashes(checksumFile);
   const prior: JournalEntry[] = [];
@@ -494,12 +494,13 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
       const hash = hashRow(row);
       if (entry.seq >= replayLength) {
         fs.appendFileSync(journalFile, separator + row + '\n');
+        fs.appendFileSync(checksumFile, `${separator}${entry.seq} ${hash}\n`);
         separator = '';
-        fs.appendFileSync(checksumFile, `${entry.seq} ${hash}\n`);
       }
       journalHashes.set(entry.seq, hash);
     } catch {
-      // Static metadata can disagree with the runtime declaration after an await.
+      // A failed append can leave either file without its row terminator.
+      separator = '\n';
       journalFailed = true;
     }
     changed();
@@ -535,8 +536,10 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
       journalHashes.size !== run.agents.length ||
       journal.length !== journalHashes.size ||
       journal.some(
-        (row) =>
-          journalHashes.get(row.seq) !== saved.get(row.seq) || saved.get(row.seq) !== hashRow(JSON.stringify(row)),
+        (row, index) =>
+          row.seq !== index ||
+          journalHashes.get(row.seq) !== saved.get(row.seq) ||
+          saved.get(row.seq) !== hashRow(JSON.stringify(row)),
       )
     ) {
       throw new Error('Missing required workflow journal evidence.');
