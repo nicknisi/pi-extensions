@@ -366,6 +366,8 @@ interface LaunchRequest {
   args: unknown;
   label: string;
   relaunch?: string | undefined;
+  expectedAttempt?: string | null;
+  automatic?: boolean;
   /** Working directory for the run; defaults to the session's. A relaunch keeps the original run's. */
   cwd?: string | undefined;
 }
@@ -406,6 +408,7 @@ function resolveRunRequest(
       args: req.args !== undefined ? req.args : stored.args,
       label: stored.label,
       relaunch: id,
+      expectedAttempt: stored.attemptId ?? null,
       ...runCwd,
     };
   }
@@ -479,7 +482,8 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
           return;
         }
         const run = launch(ctx, req, { onSettled: (r) => deliver(r, false) });
-        ctx.ui.notify(`Started workflow ${run.id} (${name}). Watch it with /workflows.`, 'info');
+        if ('error' in run) ctx.ui.notify(run.error, 'error');
+        else ctx.ui.notify(`Started workflow ${run.id} (${name}). Watch it with /workflows.`, 'info');
       },
     });
   }
@@ -490,7 +494,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
   /** Ask for a name and location (unless given), then save a run's script as a workflow command. */
   async function saveRun(ctx: ExtensionContext, id: string, presetName?: string): Promise<void> {
     const run = findWorkflowRun(runs, id);
-    const stored = readStoredRun(workflowRunsRoot(), run?.id ?? id);
+    const stored = readStoredRun(workflowRunsRoot(), run?.id ?? id, run?.attemptId);
     if (!stored) {
       ctx.ui.notify(`No workflow run '${id}' to save.`, 'error');
       return;
@@ -628,12 +632,21 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
         ctx.ui.notify(runCwd.error, 'warning');
         continue;
       }
-      launch(
+      const run = launch(
         ctx,
-        { script: stored.script, args: stored.args, label: stored.label, relaunch: id, ...runCwd },
+        {
+          script: stored.script,
+          args: stored.args,
+          label: stored.label,
+          relaunch: id,
+          expectedAttempt: stored.attemptId ?? null,
+          automatic: true,
+          ...runCwd,
+        },
         { onSettled: (run) => deliver(run, false, true) },
       );
-      relaunched++;
+      if ('error' in run) ctx.ui.notify(run.error, 'warning');
+      else relaunched++;
     }
     if (relaunched > 0) {
       ctx.ui.notify(
@@ -655,25 +668,32 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
     ctx: ExtensionContext,
     req: LaunchRequest,
     opts: { timeoutMs?: number | undefined; signal?: AbortSignal | undefined; onSettled?: (run: WorkflowRun) => void },
-  ): WorkflowRun {
+  ): WorkflowRun | { error: string } {
     const ownerSession = ctx.sessionManager.getSessionFile();
     const cwd = req.cwd ?? ctx.cwd;
-    const run = startRun(runs, {
-      root: workflowRunsRoot(),
-      script: req.script,
-      args: req.args,
-      label: req.label,
-      cwd,
-      relaunch: req.relaunch,
-      ownerSession,
-      stallMs: workflowStallMs(),
-      timeoutMs: opts.timeoutMs,
-      signal: opts.signal,
-      spawn: (runSignal) =>
-        makeSpawnFn(cancellables, runtime, cwd, ownerSession, runSignal, createPrefixStagger(workflowStaggerMs())),
-      ...(ctx.hasUI ? { ui: ctx.ui } : {}),
-      onChange: footer,
-    });
+    let run: WorkflowRun;
+    try {
+      run = startRun(runs, {
+        root: workflowRunsRoot(),
+        script: req.script,
+        args: req.args,
+        label: req.label,
+        cwd,
+        relaunch: req.relaunch,
+        expectedAttempt: req.expectedAttempt,
+        automatic: req.automatic,
+        ownerSession,
+        stallMs: workflowStallMs(),
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+        spawn: (runSignal) =>
+          makeSpawnFn(cancellables, runtime, cwd, ownerSession, runSignal, createPrefixStagger(workflowStaggerMs())),
+        ...(ctx.hasUI ? { ui: ctx.ui } : {}),
+        onChange: footer,
+      });
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) };
+    }
     footer();
     void run.done.then(() => {
       footer();
@@ -845,6 +865,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
         timeoutMs: params.timeoutMs,
         ...(background ? { onSettled: (r: WorkflowRun) => deliver(r, true) } : { signal: signal ?? undefined }),
       });
+      if ('error' in run) return text(run.error);
       if (background) {
         const replay = req.relaunch ? ' Completed agents from the earlier run replay from its journal.' : '';
         return text(
@@ -912,7 +933,8 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
           return;
         }
         const run = launch(ctx, req, { onSettled: (r) => deliver(r, false) });
-        ctx.ui.notify(`Started workflow ${run.id} (${run.label}). Watch it with /workflows.`, 'info');
+        if ('error' in run) ctx.ui.notify(run.error, 'error');
+        else ctx.ui.notify(`Started workflow ${run.id} (${run.label}). Watch it with /workflows.`, 'info');
         return;
       }
       if (sub === 'save') {

@@ -56,6 +56,15 @@ describe('createReplay', () => {
     expect(replay.take(2, 'k2')).toBeUndefined(); // after a divergence everything re-runs
   });
 
+  it('invalidates at the first skipped lookup, not the next matching call', () => {
+    const prior = [0, 1, 2].map((seq) => ({ seq, key: `k${seq}`, result: ok(`r${seq}`) }));
+    const invalidated: number[] = [];
+    const replay = createReplay(prior, undefined, (seq) => invalidated.push(seq));
+    replay.take(0, 'k0');
+    expect(replay.take(2, 'k2')).toBeUndefined();
+    expect(invalidated).toEqual([1]);
+  });
+
   it('re-runs a failed agent and everything after it', () => {
     const failed: EngineSpawnResult = { ok: false, kind: 'crashed', error: 'x', text: '', usage };
     const replay = createReplay([
@@ -171,7 +180,7 @@ return await agent('x');`,
     expect(restarted.agents[0]?.status).toBe('cached');
   });
 
-  it('keeps completed legacy calls on an unchanged relaunch', async () => {
+  it.each(['', '// harmless edit\n'])('keeps completed legacy calls on relaunch with %j', async (edit) => {
     const root = tmpRoot();
     const old = startRun(new Map(), {
       root,
@@ -193,7 +202,7 @@ return await agent('x');`,
     const again = startRun(new Map(), {
       root,
       relaunch: old.id,
-      script: SCRIPT,
+      script: edit + SCRIPT,
       args: {},
       cwd: '/tmp',
       label: 'demo',
@@ -202,6 +211,161 @@ return await agent('x');`,
     await again.done;
     expect(again.status).toBe('completed');
     expect(calls).toEqual([]);
+    const required = startRun(new Map(), {
+      root,
+      relaunch: old.id,
+      args: {},
+      cwd: '/tmp',
+      label: 'review',
+      spawn: () => recordingSpawn(calls),
+      script: `export const meta = { requiresJournal: true }; return await agent('list files');`,
+    });
+    await required.done;
+    expect(required.status).toBe('completed');
+    expect(calls).toEqual(['list files']);
+  });
+
+  it.each(['key', 'row', 'input'])('cannot resurrect a stale suffix after repairing a changed %s', async (change) => {
+    const calls: string[] = [];
+    const opts = { root: tmpRoot(), label: 'test', cwd: '/tmp', args: 1, spawn: () => recordingSpawn(calls) };
+    const tail = `return await agent('same');`;
+    const first = startRun(new Map(), { ...opts, script: `await agent('first'); ${tail}` });
+    await first.done;
+    if (change === 'row') {
+      const [row, second] = readJournal(first.dir);
+      fs.writeFileSync(
+        path.join(first.dir, 'journal.jsonl'),
+        `${JSON.stringify({ ...row, result: ok('bad') })}\n${JSON.stringify(second)}\n`,
+      );
+    }
+    const head = `await agent('${change === 'key' ? 'edited' : 'first'}');`;
+    const retry = { ...opts, args: change === 'input' ? 2 : 1, relaunch: first.id };
+    calls.length = 0;
+    await startRun(new Map(), { ...retry, script: `${head} throw Error('stop');` }).done;
+    expect(calls).toHaveLength(1);
+    calls.length = 0;
+    await startRun(new Map(), { ...retry, script: head + tail }).done;
+    expect(calls).toEqual(['same']);
+  });
+
+  it('invalidates before dispatch even when the divergent call never settles', async () => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'test',
+      cwd: '/tmp',
+      args: 1,
+      spawn: () => recordingSpawn(calls),
+      script: `await agent('side effect');`,
+    };
+    const first = startRun(new Map(), opts);
+    await first.done;
+    calls.length = 0;
+    const retry = startRun(new Map(), { ...opts, relaunch: first.id, script: `await agent('hang replacement');` });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(calls).toEqual(['hang replacement']);
+    retry.controller.abort();
+    await retry.done;
+    await startRun(new Map(), { ...opts, relaunch: first.id }).done;
+    expect(calls).toEqual(['hang replacement', 'side effect']);
+  });
+
+  it('does not reuse old results when switching inputs back after a syntax error', async () => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'test',
+      cwd: '/tmp',
+      args: 1,
+      script: `await agent('same');`,
+      spawn: () => recordingSpawn(calls),
+    };
+    const first = startRun(new Map(), opts);
+    await first.done;
+    await startRun(new Map(), { ...opts, relaunch: first.id, script: '(', args: 2 }).done;
+    await startRun(new Map(), { ...opts, relaunch: first.id, script: '(' }).done;
+    await startRun(new Map(), { ...opts, relaunch: first.id }).done;
+    expect(calls).toEqual(['same', 'same']);
+  });
+
+  it('appends a fresh result after torn journal and checksum tails', async () => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'test',
+      cwd: '/tmp',
+      args: 1,
+      script: `export const meta = { requiresJournal: true }; await agent('one');`,
+      spawn: () => recordingSpawn(calls),
+    };
+    const first = startRun(new Map(), opts);
+    await first.done;
+    fs.appendFileSync(path.join(first.dir, 'journal.jsonl'), '{"seq":1');
+    fs.appendFileSync(path.join(first.dir, 'journal.sha256'), '1 ');
+    const retry = { ...opts, relaunch: first.id, script: opts.script + `await agent('two');` };
+    await startRun(new Map(), retry).done;
+    const last = startRun(new Map(), retry);
+    await last.done;
+    expect(last.status).toBe('completed');
+    expect(calls).toEqual(['one', 'two']);
+  });
+
+  it('keeps published checkpoints usable across a crash before replay starts', async () => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'test',
+      cwd: '/tmp',
+      args: 1,
+      script: SCRIPT,
+      spawn: () => recordingSpawn(calls),
+    };
+    const first = startRun(new Map(), opts);
+    await first.done;
+    const files = ['journal.sha256', 'journal.jsonl'].map((name) => path.join(first.dir, name));
+    const original = files.map((file) => fs.readFileSync(file));
+    const retry = { ...opts, relaunch: first.id };
+    await startRun(new Map(), { ...retry, script: 'throw Error("before replay")' }).done;
+    expect(files.map((file) => fs.readFileSync(file))).toEqual(original);
+    calls.length = 0;
+    const file = path.join(first.dir, 'run.json');
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ ...stored, script: SCRIPT, status: 'running', hostPid: 999999999, ownerSession: 'session' }),
+    );
+    const lock = `${first.dir}.lock`;
+    fs.mkdirSync(lock);
+    const marker = (pid: number) => path.join(lock, `${pid}-${first.attemptId}`);
+    fs.writeFileSync(marker(process.ppid), '');
+    const resume = { ...retry, automatic: true, ownerSession: 'session', expectedAttempt: stored.attemptId };
+    expect(() => startRun(new Map(), resume)).toThrow(/already running/);
+    fs.renameSync(marker(process.ppid), marker(999999999));
+    await startRun(new Map(), resume).done;
+    expect(calls).toEqual([]);
+    // A second scanner can arrive after the first resumed run already finished.
+    expect(() => startRun(new Map(), resume)).toThrow(/changed/);
+    const latest = readStoredRun(opts.root, first.id)!;
+    expect(() => startRun(new Map(), { ...resume, expectedAttempt: latest.attemptId })).toThrow(/changed/);
+  });
+
+  it('rejects a second writer without replacing the running attempt', async () => {
+    const opts = {
+      root: tmpRoot(),
+      label: 'test',
+      cwd: '/tmp',
+      args: 1,
+      script: `await agent('hang')`,
+      spawn: () => recordingSpawn([]),
+    };
+    const first = startRun(new Map(), opts);
+    try {
+      expect(() => startRun(new Map(), { ...opts, relaunch: first.id })).toThrow(/already running/);
+      expect(readStoredRun(opts.root, first.id)?.attemptId).toBe(first.attemptId);
+    } finally {
+      first.controller.abort();
+      await first.done;
+    }
   });
 
   it('reads legacy script.js until the first successful replacement publication', async () => {
@@ -228,6 +392,37 @@ return await agent('x');`,
     fs.rmdirSync(blocker);
     await startRun(new Map(), opts).done;
     expect(readStoredRun(root, id)).toMatchObject({ script: opts.script, args: 2 });
+  });
+
+  it('does not repair deleted checksums or dispatch siblings if prefix invalidation fails', async () => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'test',
+      cwd: '/tmp',
+      args: 1,
+      spawn: () => recordingSpawn(calls),
+      script: `export const meta = { requiresJournal: true }; await agent('one');`,
+    };
+    const first = startRun(new Map(), { ...opts, script: opts.script + `await agent('old');` });
+    await first.done;
+    calls.length = 0;
+    const retry = startRun(new Map(), {
+      ...opts,
+      relaunch: first.id,
+      script: opts.script + `await checkpoint(); return await parallel([() => agent('edit'), () => agent('other')]);`,
+      ui: {
+        confirm: async () => {
+          fs.rmSync(path.join(first.dir, 'journal.sha256'));
+          return true;
+        },
+        select: async () => undefined,
+      },
+    });
+    await retry.done;
+    expect(retry.status).toBe('failed');
+    expect(retry.summary).toMatch(/journal/);
+    expect(calls).toEqual([]);
   });
 
   it('rejects a valid replacement journal row with the same sequence and key', async () => {

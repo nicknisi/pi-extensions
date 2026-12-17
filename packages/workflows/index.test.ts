@@ -73,6 +73,7 @@ function loadExtension(options?: WorkflowsOptions) {
   return {
     messages,
     tool: tools.get('workflow')!,
+    wf: commands.get('wf') as { handler: Handler },
     async emit(event: string, ctx: unknown): Promise<void> {
       for (const handler of handlers.get(event) ?? []) await handler({ type: event }, ctx);
     },
@@ -203,6 +204,9 @@ describe('session_shutdown → session_start relaunch', () => {
     });
     expect(failed.details.status).toBe('failed');
     fs.rmdirSync(blocker);
+    await first.wf.handler(`save ${relaunch} unpublished`, ctx);
+    expect(ctx.notes.at(-1)).toContain('to save');
+    expect(fs.existsSync(path.join(process.env.PI_CODING_AGENT_DIR!, 'workflows', 'unpublished.js'))).toBe(false);
     expect((await run(first, { relaunch })).content[0]!.text).toContain('No saved workflow attempt');
     expect((await run(other, { relaunch, args: 'newer' })).details.status).toBe('completed');
     expect((await run(first, { relaunch })).content[0]!.text).toContain('newer');

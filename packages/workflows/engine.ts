@@ -203,15 +203,27 @@ export interface Replay {
   record(entry: JournalEntry): void;
 }
 
-export function createReplay(prior: JournalEntry[], record: (entry: JournalEntry) => void = () => {}): Replay {
+export function createReplay(
+  prior: JournalEntry[],
+  record: (entry: JournalEntry) => void = () => {},
+  invalidate?: (seq: number) => void,
+): Replay {
   const bySeq = new Map(prior.map((e) => [e.seq, e]));
-  let diverged = false;
+  let mode: 'matching' | 'blocked' | 'fresh' = 'matching';
+  let matched = 0;
   return {
     take(seq, key) {
-      if (diverged) return undefined;
+      if (mode === 'blocked') throw new Error('Could not invalidate workflow replay');
+      if (mode === 'fresh') return undefined;
       const entry = bySeq.get(seq);
-      if (entry?.key === key && entry.result.ok) return entry.result;
-      diverged = true;
+      if (seq === matched && entry?.key === key && entry.result.ok) {
+        matched++;
+        return entry.result;
+      }
+      // Invalidate before dispatch. A failure must also block parallel siblings.
+      mode = 'blocked';
+      invalidate?.(matched);
+      mode = 'fresh';
       return undefined;
     },
     record,
