@@ -145,6 +145,14 @@ async function waitFor<T>(get: () => T | undefined, ms = 2000): Promise<T> {
   }
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 function controlledRuntime() {
   const started: SpawnOptions[] = [];
   const pending = new Map<string, () => void>();
@@ -167,7 +175,21 @@ function controlledRuntime() {
     namespace: 'subagents',
     spawnDetached: spawn,
     spawn: (opts) => spawn(opts).done,
-    resumeDetached: (run) => spawn(run.resume!, run.runId),
+    resumeDetached: (run, extra) => ({
+      runId: run.runId,
+      done: (extra?.beforeLaunch?.() ?? Promise.resolve()).then(
+        () => spawn(run.resume!, run.runId).done,
+        (error): SpawnResult => ({
+          ok: false,
+          runId: run.runId,
+          kind: 'crashed',
+          error: String(error),
+          text: '',
+          durationMs: 0,
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        }),
+      ),
+    }),
     listRuns: () => [],
     activeCount: () => 0,
   });
@@ -444,6 +466,23 @@ describe('handoff commands', () => {
     expect(seen).toHaveLength(count);
   });
 
+  it('does not open a stale overlay after the session changes during preflight', async () => {
+    const ext = loadExtension();
+    fs.writeFileSync(saveRun('slow', { worktree: { path: '/wt' } }), 'preview');
+    const ctx = fakeCtx({ cwd: tmp(), hasUI: true });
+    const custom = vi.fn();
+    Object.assign(ctx.ui, { custom });
+    const preflight = deferred<Awaited<ReturnType<ExtensionAPI['exec']>>>();
+    ext.exec.mockReturnValue(preflight.promise);
+    const command = ext.command('patches', '', ctx);
+    await waitFor(() => ext.exec.mock.calls[0]);
+    await ext.emit('session_shutdown', {}, ctx);
+    await ext.emit('session_start', {}, fakeCtx({ cwd: tmp(), hasUI: false }));
+    preflight.resolve({ code: 0, stdout: '', stderr: '', killed: false, truncated: false });
+    await command;
+    expect(custom).not.toHaveBeenCalled();
+  });
+
   it('lets Escape dismiss a queued patch without applying it when the writer releases', async () => {
     const cwd = tmp();
     fs.writeFileSync(saveRun('blocked', { worktree: { path: '/wt' } }), 'preview');
@@ -671,6 +710,31 @@ describe('checkout scheduling', () => {
       await ext.emit('session_shutdown', {}, ctx);
       expect(readRunArtifacts(root, { resumeOwner: ctx.sessionManager!.getSessionFile()! })).toEqual([]);
     } finally {
+      await ext.emit('session_shutdown', {}, ctx);
+      await unblock();
+    }
+  });
+
+  it('does not advertise or cancel a checkout reservation claimed by a different runtime', async () => {
+    const ext = loadExtension();
+    const { ctx, unblock } = queuedPair();
+    const artifactsDir = path.join(subagentsRoot, 'runs');
+    const owner = shared.createSubagentRuntime({ namespace: 'subagents', artifactsDir });
+    const stop = new AbortController();
+    const held = deferred<void>();
+    const run = readRunArtifacts(artifactsDir).find((r) => r.runId === 'writer')!;
+    const { done } = owner.resumeDetached(run, { signal: stop.signal, beforeLaunch: () => held.promise });
+    try {
+      await ext.emit('session_start', {}, ctx);
+      expect(ctx.notes.join(' ')).toContain('Resuming 1 subagent run ');
+      expect((await ext.cancel('writer', ctx)).content[0]?.text).toContain('not cancellable');
+      expect((await ext.fleet({ action: 'list' }, ctx)).details.runs).not.toContainEqual(
+        expect.objectContaining({ runId: 'writer', status: 'queued' }),
+      );
+    } finally {
+      stop.abort();
+      held.resolve();
+      await done;
       await ext.emit('session_shutdown', {}, ctx);
       await unblock();
     }

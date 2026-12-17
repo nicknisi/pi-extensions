@@ -311,6 +311,17 @@ done
     git(repo, 'apply', '--check', patch);
   });
 
+  it('does not turn absent skip-worktree files into deletions or hide present changes', () => {
+    git(wt.path, 'update-index', '--skip-worktree', 'a');
+    fs.unlinkSync(path.join(wt.path, 'a'));
+    write('b', 'added\n');
+    expect(captureHandoff(wt, patch)).toMatchObject({ changedFiles: 1, patchPath: patch });
+    expect(fs.readFileSync(patch, 'utf8')).not.toContain('deleted file');
+    write('a');
+    expect(captureHandoff(wt, patch)).toMatchObject({ changedFiles: 2, patchPath: patch });
+    expect(git(wt.path, 'ls-files', '-v', 'a')).toBe('S a');
+  });
+
   it('refuses an index-only path even when another change exports', async () => {
     write('other');
     expect(captureHandoff(wt, patch).changedFiles).toBe(1);

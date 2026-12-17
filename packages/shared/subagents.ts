@@ -340,6 +340,11 @@ export interface RunRecord {
   interrupted?: boolean | undefined;
 }
 
+type ResumeOptions = Pick<SpawnOptions, 'signal' | 'onUsage' | 'onResponseStart'> & {
+  /** Invoked synchronously after claiming and validating the run. Wait for checkout admission here. */
+  beforeLaunch?: () => Promise<void>;
+};
+
 export interface SubagentRuntime {
   readonly namespace: string;
   spawn(options: SpawnOptions): Promise<SpawnResult>;
@@ -350,10 +355,7 @@ export interface SubagentRuntime {
    * session transcript (and worktree) and ask the child to finish. A run
    * interrupted before its first reply restarts from its prompt.
    */
-  resumeDetached(
-    run: RunRecord,
-    extra?: Pick<SpawnOptions, 'signal' | 'onUsage' | 'onResponseStart'>,
-  ): { runId: string; done: Promise<SpawnResult> };
+  resumeDetached(run: RunRecord, extra?: ResumeOptions): { runId: string; done: Promise<SpawnResult> };
   /** Snapshot of recent runs, newest first. */
   listRuns(): RunRecord[];
   /** Currently executing (not queued) spawns. */
@@ -1267,7 +1269,7 @@ export function createSubagentRuntime(options: {
 
   function resumeDetached(
     run: RunRecord,
-    extra: Pick<SpawnOptions, 'signal' | 'onUsage' | 'onResponseStart'> = {},
+    { beforeLaunch, ...extra }: ResumeOptions = {},
   ): { runId: string; done: Promise<SpawnResult> } {
     const { runId } = run;
     const resume = async (): Promise<SpawnResult> => {
@@ -1292,13 +1294,27 @@ export function createSubagentRuntime(options: {
           current.ownerSession !== run.ownerSession ||
           current.sessionFile !== run.sessionFile ||
           current.startedAt !== run.startedAt ||
-          !current.resume
+          !current.resume ||
+          current.resume.cwd !== run.resume.cwd ||
+          current.resume.worktree !== run.resume.worktree ||
+          JSON.stringify(current.resume.tools) !== JSON.stringify(run.resume.tools) ||
+          ('freshVerifier' in current.resume && current.resume.freshVerifier) !==
+            ('freshVerifier' in run.resume && run.resume.freshVerifier)
         ) {
           throw new Error('Child already resumed or saved run changed');
         }
         // Settle a cancelled checkout reservation under the same lease, without an SDK launch.
         if (extra.signal?.aborted) return cancelWaiting(current, extra.signal);
         if (!authorized(current.resume)) throw new Error('Child resume is no longer authorized');
+        if (beforeLaunch) {
+          try {
+            await beforeLaunch();
+          } catch (error) {
+            if (!extra.signal?.aborted) throw error;
+          }
+          if (extra.signal?.aborted) return cancelWaiting(current, extra.signal);
+          if (!authorized(current.resume)) throw new Error('Child resume is no longer authorized');
+        }
         // Session-start callers deliberately strip stale per-run extension paths.
         if (run.resume.extensionPaths === undefined) delete current.resume.extensionPaths;
         return await spawnChild(runId, { ...current.resume, ...extra }, current);
@@ -2007,12 +2023,21 @@ export function createSubagentRuntime(options: {
     // _prepareRun can otherwise compact saved context before the contract check.
     const restoreCompaction = staged && session.autoCompactionEnabled;
     if (restoreCompaction) session.setAutoCompactionEnabled(false);
+    const checkAdmission = () => {
+      if (!allowed()) return 'Child launch is no longer authorized';
+      if (record.worktree && !verifyWorktree(record.worktree))
+        return 'Child isolated checkout identity or Git registration changed.';
+    };
     const beforeToolCall = session.agent.beforeToolCall;
     session.agent.beforeToolCall = async (context, signal) => {
+      rejected ??= checkAdmission();
+      if (rejected) return { block: true, reason: rejected };
       // Never execute against a stale restart-from-prompt or earlier turn receipt.
       if (persistedResumable.has(record) && (record.awaitingFirstReply || record.storage?.report !== 'saved'))
         return { block: true, reason: 'Cannot persist child reply before tool execution' };
-      return beforeToolCall?.(context, signal);
+      const decision = await beforeToolCall?.(context, signal);
+      rejected ??= checkAdmission();
+      return rejected ? { block: true, reason: rejected } : decision;
     };
     const prepare = session.agent.prepareRequest;
     let firstRequest = true;
@@ -2021,14 +2046,8 @@ export function createSubagentRuntime(options: {
       if (rejected) throw new Error(rejected);
       const prepared = await prepare?.(request, signal);
       checkAbort(signal);
-      if (!allowed()) {
-        rejected = 'Child launch is no longer authorized';
-        throw new Error(rejected);
-      }
-      if (record.worktree && !verifyWorktree(record.worktree)) {
-        rejected = 'Child isolated checkout identity or Git registration changed.';
-        throw new Error(rejected);
-      }
+      rejected = checkAdmission();
+      if (rejected) throw new Error(rejected);
       if (
         opts.builtinReadersOnly &&
         session
@@ -2061,8 +2080,14 @@ export function createSubagentRuntime(options: {
           try {
             if (persistedResumable.has(record) && record.storage?.report !== 'saved')
               throw new Error('Cannot persist durable child admission');
-            staged?.accept(sessionManager, record.transcriptSha256!);
-            staged = undefined;
+            if (staged) {
+              record.transcriptSha256 = staged.accept(sessionManager, record.transcriptSha256!);
+              staged = undefined;
+              refreshTranscript(record);
+              persist(record);
+              if (record.storage?.transcript !== 'saved' || (artifactsDir && record.storage?.report !== 'saved'))
+                throw new Error('Cannot persist resumed transcript checkpoint');
+            }
           } catch (error) {
             if (resumed) {
               record.interrupted = true;
@@ -2258,7 +2283,12 @@ export function createSubagentRuntime(options: {
       }
       record.storage.transcript = record.transcriptSha256 ? 'saved' : 'unavailable';
       if (staged) refreshTranscript(record);
-      if (record.storage.transcript !== 'saved' && interrupted && (!firstRequest || resumeFile)) {
+      if (interrupted && record.awaitingFirstReply && !resumeFile && executedTools.size === 0) {
+        // There is no completed reply or side effect to continue from.
+        record.sessionFile = undefined;
+        record.transcriptSha256 = undefined;
+        record.storage.transcript = 'unavailable';
+      } else if (record.storage.transcript !== 'saved' && interrupted && (!firstRequest || resumeFile)) {
         // An incomplete transcript cannot tell us which tools already ran.
         record.resume = undefined;
         interrupted = false;
@@ -2303,6 +2333,7 @@ export function createSubagentRuntime(options: {
         durationMs,
       });
     }
+    if (!promptError && stateError && text) promptError = new Error(stateError);
     if (promptError) {
       return finish({
         ok: false,

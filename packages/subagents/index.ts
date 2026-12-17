@@ -71,7 +71,7 @@ import { backgroundNotice, MAX_TASK_OUTPUT_CHARS, runEvidence } from './backgrou
 import { mergeFleet, scopeFleetRuns, type FleetScope } from './fleet.js';
 import { createCachedArtifactReader } from './artifact-cache.js';
 import { DEFAULT_TOOLS, findLastDispatch, planDispatch, wantsTreeMutation } from './dispatch-plan.js';
-import { acquireVerifier, checkout, withWriters } from './checkout-barrier.js';
+import { acquireVerifier, acquireWriter, checkout, withWriters } from './checkout-barrier.js';
 import {
   buildHunkPatch,
   loadPatchState,
@@ -1310,7 +1310,7 @@ class PatchesOverlay implements Component, Focusable {
 
 /** Live runId → AbortController, so the fleet tool can cancel in-flight runs. */
 const cancellables = new Map<string, AbortController>();
-// Resumes waiting for checkout admission are not in runtime.listRuns yet.
+// Keep claimed resumes discoverable even while waiting outside runtime.listRuns.
 const reservations = new Map<string, RunArtifact>();
 /** In-flight runs, so session_shutdown can wait for them to record themselves interrupted. */
 const inFlight = new Set<Promise<SpawnResult>>();
@@ -1320,35 +1320,28 @@ function spawnCancellable(
   opts: SpawnOptions,
   toolSignal: AbortSignal | undefined,
 ): Promise<SpawnResult> {
-  return startCancellable((signal) => runtime.spawnDetached({ ...opts, signal }), toolSignal);
-}
-
-function startCancellable(
-  start: (signal: AbortSignal) => { runId: string; done: Promise<SpawnResult> },
-  toolSignal?: AbortSignal,
-): Promise<SpawnResult> {
-  // Always spawn detached so we can register the controller under the runId
-  // BEFORE the run starts; callers just await done.
   const controller = new AbortController();
   const onToolAbort = () => controller.abort();
   if (toolSignal) {
     if (toolSignal.aborted) controller.abort();
     else toolSignal.addEventListener('abort', onToolAbort, { once: true });
   }
-  let started: ReturnType<typeof start>;
   try {
-    started = start(controller.signal);
+    const { runId, done } = runtime.spawnDetached({ ...opts, signal: controller.signal });
+    return trackCancellable(runId, done, controller, () => toolSignal?.removeEventListener('abort', onToolAbort));
   } catch (error) {
     toolSignal?.removeEventListener('abort', onToolAbort);
     throw error;
   }
-  const { runId, done } = started;
+}
+
+function trackCancellable(runId: string, done: Promise<SpawnResult>, controller: AbortController, dispose: () => void) {
   cancellables.set(runId, controller);
   inFlight.add(done);
   const cleanup = () => {
     if (cancellables.get(runId) === controller) cancellables.delete(runId);
     inFlight.delete(done);
-    toolSignal?.removeEventListener('abort', onToolAbort);
+    dispose();
   };
   void done.then(cleanup, cleanup);
   // Attach the runId so callers can report it without racing the registry.
@@ -1379,8 +1372,8 @@ function openFleetOverlay(
       const fresh = collectFleet(runtime.listRuns() as RunArtifact[], runId);
       const run = fresh.find((r) => r.runId === runId);
       ctx.ui.notify(
-        run && (run.status === 'running' || run.status === 'queued')
-          ? `Run ${runId.slice(0, 8)} isn't cancellable from here (it belongs to a different host process).`
+        run && (run.interrupted || run.status === 'running' || run.status === 'queued')
+          ? `Run ${runId.slice(0, 8)} isn't cancellable from here (this host does not own it).`
           : `Run ${runId.slice(0, 8)} already finished.`,
         'warning',
       );
@@ -1696,6 +1689,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     widgetUi = ctx.ui;
     // Admit interrupted writers before any fresh readers from this same batch.
     const fresh = (run: RunArtifact) => (run.resume as ManagedOptions | undefined)?.freshVerifier === true;
+    let claimed = 0;
     for (const run of interrupted.sort((a, b) => Number(fresh(a)) - Number(fresh(b)))) {
       // Drop any legacy per-run extensionPaths from disk so host extensions always resolve fresh.
       let resumable = run;
@@ -1703,56 +1697,45 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         const { extensionPaths: _, ...resume } = run.resume;
         resumable = { ...run, resume };
       }
-      const resume = async (signal: AbortSignal) => {
-        const stopped = (error: string): SpawnResult => ({
-          ok: false,
-          runId: run.runId,
-          kind: 'aborted',
-          error,
-          text: '',
-          durationMs: 0,
-          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-        });
-        let started = false;
-        const start = async () => {
+      const controller = new AbortController();
+      const { signal } = controller;
+      let release: (() => void) | undefined;
+      const { done } = runtime.resumeDetached(resumable, {
+        signal,
+        async beforeLaunch() {
+          // Called synchronously under the durable lease, preserving discovery order.
+          reservations.set(run.runId, run);
+          const opts = resumable.resume!;
+          if (!opts.worktree) {
+            const cwd = opts.cwd ?? process.cwd();
+            // Missing tools on a legacy resume mean SDK defaults, not our read-only list.
+            if (!opts.tools || wantsTreeMutation(opts)) release = await acquireWriter(cwd, signal);
+            else if (fresh(run)) release = await acquireVerifier(cwd, signal);
+          }
           signal.throwIfAborted();
-          if (!authorizeLaunch(resumable.resume)) {
+          if (!authorizeLaunch(opts)) {
             const message = `Cannot resume ${run.runId.slice(0, 8)}: original project profile is not trusted.`;
             ctx.ui.notify(message, 'warning');
-            return stopped(message);
+            throw new Error(message);
           }
-          started = true;
-          reservations.delete(run.runId);
-          return runtime.resumeDetached(resumable, { signal }).done;
-        };
-        const opts = resumable.resume;
-        if (!opts || opts.worktree) return start();
-        const cwd = opts.cwd ?? ctx.cwd;
-        reservations.set(run.runId, run);
-        try {
-          // Missing tools on a legacy resume mean SDK defaults, not our read-only list.
-          if (!opts.tools || wantsTreeMutation(opts)) return await withWriters(cwd, signal, async () => {}, start);
-          if (!fresh(run)) return start();
-          const release = await acquireVerifier(cwd, signal);
-          try {
-            return await start();
-          } finally {
-            release();
-          }
-        } catch (error) {
-          if (started || !signal.aborted) throw error;
-          // Only explicit cancellation consumes the durable claim. Exit leaves it retryable.
-          if (signal.reason === HOST_EXIT) return stopped('Host exited before resume');
-          return runtime.resumeDetached(resumable, { signal }).done;
-        } finally {
-          reservations.delete(run.runId);
-        }
-      };
-      const done = startCancellable((signal) => ({ runId: run.runId, done: resume(signal) }));
+        },
+      });
+      if (reservations.get(run.runId) !== run) {
+        void done.then((result) => {
+          if (!result.ok) ctx.ui.notify(result.error, 'warning');
+        });
+        continue;
+      }
+      claimed++;
+      trackCancellable(run.runId, done, controller, () => {
+        reservations.delete(run.runId);
+        release?.();
+      });
       watchBackground(pi, run.runId, run.agent ?? short(run.promptPreview, 40), done, true);
     }
+    if (!claimed) return;
     ctx.ui.notify(
-      `Resuming ${interrupted.length} subagent run${interrupted.length === 1 ? '' : 's'} interrupted when pi last exited`,
+      `Resuming ${claimed} subagent run${claimed === 1 ? '' : 's'} interrupted when pi last exited`,
       'info',
     );
   });
@@ -2190,8 +2173,8 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         const controller = cancellables.get(run.runId);
         if (!controller) {
           return toolResult(
-            run.status === 'running' || run.status === 'queued'
-              ? `Run ${run.runId.slice(0, 8)} is not cancellable from here — it belongs to a different host process (it will be reaped if that process died) or was not launched with cancel support.`
+            run.interrupted || run.status === 'running' || run.status === 'queued'
+              ? `Run ${run.runId.slice(0, 8)} is not cancellable from here. This host has no active cancellation handle for it.`
               : `Run ${run.runId.slice(0, 8)} already finished (${run.status}).`,
           );
         }
@@ -2321,9 +2304,11 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
   pi.registerCommand('patches', {
     description: 'Staging area for worktree-subagent patches: pre-flight, apply, apply a hunk, or discard',
     handler: async (_args, ctx) => {
+      const { signal } = lifetime;
       // Git silently skips paths outside its invocation directory.
       const root = checkout(ctx.cwd);
       let pending = await collectPatches(pi, root, loadPatchState(patchesStateDir()));
+      if (signal.aborted) return;
       // Re-read after the (slow) pre-flight: another pi process may have decided some meanwhile.
       const state = loadPatchState(patchesStateDir());
       pending = pending.filter((p) => !state.decisions[p.patchPath] && !state.decisions[p.decisionKey]);
@@ -2355,7 +2340,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
             tui,
             pi,
             root,
-            lifetime.signal,
+            signal,
             (m, t) => ctx.ui.notify(m, t),
             () => done(undefined),
           );

@@ -14,6 +14,7 @@ import * as worktree from './worktree.js';
 import { claimRun } from './child-resume.js';
 import {
   ARTIFACT_RETENTION_MS,
+  createSubagentRuntime,
   pidAlive,
   readRunArtifacts,
   createSharedSlots,
@@ -122,31 +123,77 @@ describe('sweepRunArtifacts', () => {
     expect(readRunArtifacts(root, { recovery: false, resumeOwner: 'owner' }).map((r) => r.runId)).toEqual([runId]);
   });
 
-  it('excludes a second process and the sweeper, then reclaims a crashed owner', () => {
-    const root = tmpRoot();
-    const file = writeArtifact(root, 'subagents', { runId: 'lease', endedAt: 1 });
+  function contend(file: string) {
     const url = new URL('./child-resume.ts', import.meta.url).href;
-    const contend = () =>
-      execFileSync(
-        process.execPath,
-        [
-          '--input-type=module',
-          '-e',
-          `
+    return execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `
       import { claimRun } from ${JSON.stringify(url)};
       try {
         claimRun(${JSON.stringify(file)}, pid => {try {process.kill(pid, 0);return true;}catch {return false;}});
         process.stdout.write('claimed');
       } catch {process.stdout.write('busy');}
     `,
-        ],
-        { encoding: 'utf8' },
-      );
+      ],
+      { encoding: 'utf8' },
+    );
+  }
+
+  it('holds the run lease across checkout admission and settles cancellation before releasing it', async () => {
+    const artifactsDir = tmpRoot();
+    const runtime = createSubagentRuntime({ namespace: 'subagents', artifactsDir });
+    const file = writeArtifact(artifactsDir, 'subagents', {
+      runId: 'waiting',
+      status: 'aborted',
+      interrupted: true,
+      resume: { prompt: 'write', tools: ['edit'] },
+    });
+    const stop = new AbortController();
+    const { done } = runtime.resumeDetached(readRunArtifacts(artifactsDir)[0]!, {
+      signal: stop.signal,
+      beforeLaunch: () =>
+        new Promise((_, reject) => stop.signal.addEventListener('abort', () => reject(stop.signal.reason))),
+    });
+    try {
+      expect(contend(file)).toBe('busy');
+    } finally {
+      stop.abort();
+    }
+    expect(await done).toMatchObject({ ok: false, kind: 'aborted' });
+    expect(readRunArtifacts(artifactsDir)[0]?.interrupted).toBeFalsy();
+    expect(contend(file)).toBe('claimed');
+  });
+
+  it.each([{ tools: ['edit'] }, { cwd: '/elsewhere' }, { worktree: true }, { freshVerifier: true }])(
+    'rejects a change to scheduling options before checkout admission: %j',
+    async (change) => {
+      const artifactsDir = tmpRoot();
+      const runtime = createSubagentRuntime({ namespace: 'subagents', artifactsDir });
+      const resume = { prompt: 'check', tools: ['read'], cwd: artifactsDir };
+      writeArtifact(artifactsDir, 'subagents', { runId: 'changed', status: 'aborted', interrupted: true, resume });
+      const snapshot = readRunArtifacts(artifactsDir)[0]!;
+      writeArtifact(artifactsDir, 'subagents', { ...snapshot, resume: { ...resume, ...change } });
+      const beforeLaunch = vi.fn(async () => {});
+      expect(await runtime.resumeDetached(snapshot, { beforeLaunch }).done).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('saved run changed'),
+      });
+      expect(beforeLaunch).not.toHaveBeenCalled();
+      expect(readRunArtifacts(artifactsDir)[0]?.interrupted).toBe(true);
+    },
+  );
+
+  it('excludes a second process and the sweeper, then reclaims a crashed owner', () => {
+    const root = tmpRoot();
+    const file = writeArtifact(root, 'subagents', { runId: 'lease', endedAt: 1 });
     const release = claimRun(file, pidAlive);
-    expect(contend()).toBe('busy');
+    expect(contend(file)).toBe('busy');
     expect(sweepRunArtifacts(root).deleted).toBe(0);
     release();
-    expect(contend()).toBe('claimed');
+    expect(contend(file)).toBe('claimed');
     expect(sweepRunArtifacts(root).deleted).toBe(1);
   });
 

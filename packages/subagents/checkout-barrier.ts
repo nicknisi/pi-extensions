@@ -55,6 +55,16 @@ export async function withWriters<T>(
   before: () => Promise<void>,
   write: () => Promise<T>,
 ): Promise<T> {
+  const release = await acquireWriter(cwd, signal, before);
+  try {
+    signal.throwIfAborted();
+    return await write();
+  } finally {
+    release();
+  }
+}
+
+export async function acquireWriter(cwd: string, signal: AbortSignal, before?: () => Promise<void>) {
   const key = checkout(cwd);
   const lane = lanes.get(key);
   // Snapshot *all* predecessors: cancellation of a queued writer must not let
@@ -65,15 +75,16 @@ export async function withWriters<T>(
     signal.throwIfAborted();
     signal.addEventListener('abort', release, { once: true });
     try {
-      await before();
+      if (before) await before();
       await waitFor(blockers, signal);
     } finally {
       signal.removeEventListener('abort', release);
     }
     signal.throwIfAborted();
-    return await write();
-  } finally {
+    return release;
+  } catch (error) {
     release();
+    throw error;
   }
 }
 

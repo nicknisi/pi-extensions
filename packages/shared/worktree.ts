@@ -325,9 +325,17 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     // Keep the index's tracked set (including force-added ignored files), but not
     // stat caches, assume-unchanged or skip-worktree bits that can hide edits.
     const index = run(root, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
+    const sparse: string[] = [];
     let tree = 'HEAD';
     if (fs.existsSync(index)) {
       fs.copyFileSync(index, env.GIT_INDEX_FILE);
+      // A skip-worktree bit permits absence, not ignoring a present edit.
+      for (const entry of local('ls-files', '-t', '-z').split('\0')) {
+        if (!entry.startsWith('S ')) continue;
+        const file = entry.slice(2);
+        if (file.includes('\ufffd')) throw new Error('Cannot verify sparse Git path encoding');
+        if (!fs.lstatSync(path.join(root, file), { throwIfNoEntry: false })) sparse.push(file);
+      }
       // Resolve conflict stages from the working files only in our disposable index.
       const conflicts = new Set<string>();
       for (const entry of local('ls-files', '--unmerged', '-z').split('\0')) {
@@ -338,6 +346,7 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
       fs.unlinkSync(env.GIT_INDEX_FILE);
     }
     local('read-tree', tree);
+    if (sparse.length) local('--literal-pathspecs', 'update-index', '--skip-worktree', '--', ...sparse);
     local('add', '-A', '--', '.');
     // Compare against the pinned base, not the child's index: a builder can
     // stage an embedded repository whose objects still live only in this checkout.

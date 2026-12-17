@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as worktrees from './worktree.js';
 import { claimRun, stageTranscript, transcriptCheckpoint } from './child-resume.js';
 import * as fs from 'node:fs';
@@ -33,6 +34,55 @@ describe('child recovery files', () => {
     expect(() => claimRun(file, () => true)).toThrow(/owns/);
     release();
     expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  it('never overwrites a native append at transcript publication', () => {
+    const file = path.join(dir, 'original');
+    const header = { type: 'session', id: 'child' };
+    const line = (entry: unknown) => JSON.stringify(entry) + '\n';
+    const prior = line(header) + line({ id: 'first' });
+    fs.writeFileSync(file, prior);
+    const staged = stageTranscript(file, vi.fn());
+    fs.appendFileSync(staged.file, line({ id: 'continue' }));
+    let active = staged.file,
+      injected = false;
+    const manager = {
+      getSessionFile: () => active,
+      setSessionFile: (name: string) => {
+        active = name;
+      },
+      getHeader: () => header,
+      getEntries: () =>
+        fs
+          .readFileSync(active, 'utf8')
+          .trim()
+          .split('\n')
+          .slice(1)
+          .map((s) => JSON.parse(s)),
+    };
+    const rename = fs.renameSync,
+      append = fs.appendFileSync;
+    function concurrent() {
+      if (!injected) append(file, line({ id: 'native' }));
+      injected = true;
+    }
+    vi.spyOn(fs, 'renameSync').mockImplementation((src, dest) => {
+      if (dest === file) concurrent();
+      rename(src, dest);
+    });
+    vi.spyOn(fs, 'appendFileSync').mockImplementation((dest, data, options) => {
+      if (dest === file || typeof dest === 'number') concurrent();
+      append(dest, data, options);
+    });
+    try {
+      expect(() => staged.accept(manager as never, createHash('sha256').update(prior).digest('hex'))).toThrow(
+        /transcript/i,
+      );
+    } finally {
+      staged.discard();
+    }
+    expect(injected).toBe(true);
+    expect(fs.readFileSync(file, 'utf8')).toContain(line({ id: 'native' }));
   });
 
   it('removes the pending copy when its initial stat fails', () => {
@@ -100,7 +150,13 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
     };
     return {
       session: {
-        agent: { state: {} },
+        agent: {
+          state: {
+            get errorMessage() {
+              return messages.at(-1)?.errorMessage;
+            },
+          },
+        },
         messages,
         subscribe(listener: (event: any) => void) {
           listeners.push(listener);
@@ -160,6 +216,25 @@ describe('subagent runtime robustness', () => {
   afterEach(() => {
     if (saved.depth !== undefined) process.env.PI_SUBAGENT_DEPTH = saved.depth;
     if (saved.child !== undefined) process.env.PI_SUBAGENT_CHILD = saved.child;
+  });
+
+  it('does not offer earlier progress as a successful result after a provider failure', async () => {
+    harness.turns.push(async (_emit, reply, _abort, push) => {
+      reply('Editing now');
+      push({
+        role: 'assistant',
+        content: [],
+        stopReason: 'error',
+        errorMessage: 'provider offline',
+        usage: { input: 0, output: 0 },
+      });
+    });
+    const runtime = createSubagentRuntime({ namespace: 'later-error' });
+    expect(await runtime.spawn({ prompt: 'build', tools: [] })).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('provider offline'),
+    });
+    expect(runtime.listRuns()[0]?.status).toBe('failed');
   });
 
   it("aborts a silent child with kind 'stalled'", async () => {

@@ -1526,6 +1526,60 @@ describe('durable runs', () => {
     expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
   });
 
+  it('blocks a tool call when trust is lost during inference', async () => {
+    const { registry, model } = await parentRegistry();
+    let trusted = true;
+    stub.hold = async () => {
+      trusted = false;
+    };
+    const runtime = createSubagentRuntime({
+      namespace: 'revoked-before-tool',
+      parent: () => ({ modelRegistry: registry, model }),
+      authorizeLaunch: () => trusted,
+    });
+    const result = await runtime.spawn({ prompt: 'write child.txt', tools: ['write'], cwd: repo });
+    expect(stub.requests).toHaveLength(1);
+    expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
+    expect(result.ok).toBe(false);
+  });
+
+  it('records the accepted continuation checkpoint before a resumed inference', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const opts = { namespace: 'next-turn', artifactsDir, parent: () => ({ modelRegistry: registry, model }) };
+    const runtime = createSubagentRuntime(opts);
+    const stop = new AbortController();
+    await runtime.spawn({
+      prompt: 'first',
+      tools: [],
+      cwd: repo,
+      parentSession: path.join(repo, 'parent'),
+      signal: stop.signal,
+      onUsage: () => stop.abort(HOST_EXIT),
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    stub.hold = () => gate;
+    const job = runtime.resumeDetached(readRunArtifacts(artifactsDir)[0]!);
+    try {
+      await vi.waitFor(() => expect(stub.requests).toHaveLength(2));
+      const running = readRunArtifacts(artifactsDir)[0]!;
+      const copy = path.join(agentDir, 'dead');
+      fs.mkdirSync(path.join(copy, running.namespace), { recursive: true });
+      fs.writeFileSync(
+        path.join(copy, running.namespace, running.runId + '.json'),
+        JSON.stringify({ ...running, hostPid: 999999999 }),
+      );
+      expect(sweepRunArtifacts(copy).reaped).toBe(1);
+      expect(readRunArtifacts(copy)[0]).toMatchObject({ interrupted: true, storage: { transcript: 'saved' } });
+    } finally {
+      release();
+      await job.done;
+    }
+  });
+
   it('restarts from the prompt after a hard crash during the first inference', async () => {
     const { registry, model } = await parentRegistry();
     const artifactsDir = path.join(agentDir, 'runs');
@@ -1781,7 +1835,7 @@ describe('durable runs', () => {
       namespace: 'deadline',
       artifactsDir: path.join(agentDir, 'runs'),
       parent: () => ({ modelRegistry: registry, model }),
-      resolveVerification: () => 'sleep 3; touch too-late',
+      resolveVerification: () => 'touch started; sleep 3; touch too-late',
     });
     const result = await runtime.spawn({
       prompt: 'write',
@@ -1794,6 +1848,8 @@ describe('durable runs', () => {
     const run = runtime.listRuns()[0]!;
     if (run.worktree) worktrees.push(run.worktree.path);
     expect(result).toMatchObject({ ok: false, verification: { outcome: 'timed-out', verdict: 'unverified' } });
+    expect(fs.existsSync(path.join(run.worktree!.path, 'started'))).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 3100));
     expect(fs.existsSync(path.join(run.worktree!.path, 'too-late'))).toBe(false);
   });
 
