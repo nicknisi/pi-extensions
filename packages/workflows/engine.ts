@@ -272,7 +272,7 @@ function pendingPolicy(script: string, args: unknown): ReplayPolicy {
   const open = /^\s*\{/.exec(body);
   if (!open) return 'unknown';
   const property =
-    /\s*['"]?([\w$]+)['"]?\s*:\s*(true|false|null|-?\d+(?:\.\d+)?|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|args\.([\w$]+))\s*(,?)/y;
+    /\s*['"]?([\w$]+)['"]?\s*:\s*(true|false|null|-?\d+(?:\.\d+)?|`(?:[^`$\\]|\\.)*`|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|args\.([\w$]+))\s*(,?)/y;
   let offset = open[0].length;
   let policy: ReplayPolicy = false;
   for (;;) {

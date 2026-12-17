@@ -380,6 +380,7 @@ export const meta={requiresJournal: typeof args !== 'undefined'};return {evidenc
 
   it.each([
     ["{ name: 'late' }", '', 'completed'],
+    ['{ name: `demo` }', '', 'completed'],
     ["{ name: 'late', version: 1 }", '', 'completed'],
     ['{ requiresJournal: args.required }', 'args.required = false;', 'completed'],
     ['{ requiresJournal: false }', '', 'completed'],
@@ -412,11 +413,60 @@ export const meta={requiresJournal: typeof args !== 'undefined'};return {evidenc
     expect(calls).toEqual(status === 'failed' ? [] : ['unchecked']);
   });
 
+  it.each(['comment', 'before agent', 'negative seq', 'newline'])(
+    'reuses matching ordinary calls after changed args: %s',
+    async (mode) => {
+      const calls: string[] = [];
+      const opts = {
+        root: tmpRoot(),
+        label: 'edit',
+        cwd: '.',
+        args: { verify: false, task: 'edit' },
+        script: 'await agent(args.task);',
+        spawn: () => recordingSpawn(calls),
+      };
+      const first = startRun(new Map(), opts);
+      await first.done;
+      if (mode === 'negative seq')
+        fs.appendFileSync(
+          path.join(first.dir, 'journal.jsonl'),
+          JSON.stringify({ seq: -1, key: 'oops', result: ok('wrong') }) + '\n',
+        );
+      if (mode === 'newline') {
+        const file = path.join(first.dir, 'journal.sha256');
+        fs.truncateSync(file, fs.statSync(file).size - 1);
+      }
+      const next = {
+        ...opts,
+        relaunch: first.id,
+        args: { ...opts.args, verify: true },
+        script: mode === 'comment' ? '// edit\n' + opts.script : opts.script,
+      };
+      if (mode === 'before agent') {
+        const stopped = startRun(new Map(), { ...next, script: "throw Error('stop');" + opts.script });
+        await stopped.done;
+        expect(stopped.status).toBe('failed');
+      }
+      for (let i = 0; i < 2; i++) {
+        const retry = startRun(new Map(), next);
+        await retry.done;
+        expect(retry.status).toBe('completed');
+        expect(retry.agents[0]?.status).toBe('cached');
+      }
+      expect(calls).toEqual(['edit']);
+      const changed = startRun(new Map(), { ...next, args: { task: 'new' } });
+      await changed.done;
+      expect(calls).toEqual(['edit', 'new']);
+    },
+  );
+
   it.each(['key', 'row', 'input'])('cannot resurrect a stale suffix after repairing a changed %s', async (change) => {
     const calls: string[] = [];
     const opts = { root: tmpRoot(), label: 'test', cwd: '/tmp', args: 1, spawn: () => recordingSpawn(calls) };
     const tail = `return await agent('same');`;
-    const first = startRun(new Map(), { ...opts, script: `await agent('first'); ${tail}` });
+    // Required evidence is input-specific, even if a prompt happens to be identical.
+    const policy = change === 'input' ? 'export const meta = {requiresJournal:true};' : '';
+    const first = startRun(new Map(), { ...opts, script: `${policy}await agent('first'); ${tail}` });
     await first.done;
     if (change === 'row') {
       const [row, second] = readJournal(first.dir);
@@ -425,7 +475,7 @@ export const meta={requiresJournal: typeof args !== 'undefined'};return {evidenc
         `${JSON.stringify({ ...row, result: ok('bad') })}\n${JSON.stringify(second)}\n`,
       );
     }
-    const head = `await agent('${change === 'key' ? 'edited' : 'first'}');`;
+    const head = `${policy}await agent('${change === 'key' ? 'edited' : 'first'}');`;
     const retry = { ...opts, args: change === 'input' ? 2 : 1, relaunch: first.id };
     calls.length = 0;
     await startRun(new Map(), { ...retry, script: `${head} throw Error('stop');` }).done;
@@ -457,14 +507,14 @@ export const meta={requiresJournal: typeof args !== 'undefined'};return {evidenc
     expect(calls).toEqual(['hang replacement', 'side effect']);
   });
 
-  it('does not reuse old results when switching inputs back after a syntax error', async () => {
+  it('does not reuse old required evidence when switching inputs back after a syntax error', async () => {
     const calls: string[] = [];
     const opts = {
       root: tmpRoot(),
       label: 'test',
       cwd: '/tmp',
       args: 1,
-      script: `await agent('same');`,
+      script: `export const meta={requiresJournal:true};await agent('same');`,
       spawn: () => recordingSpawn(calls),
     };
     const first = startRun(new Map(), opts);

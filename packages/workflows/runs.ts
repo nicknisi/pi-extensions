@@ -164,7 +164,8 @@ function parseJournal(raw: string): JournalEntry[] {
     if (!line.trim()) continue;
     try {
       const entry = JSON.parse(line) as JournalEntry;
-      if (typeof entry.seq === 'number' && typeof entry.key === 'string' && entry.result) bySeq.set(entry.seq, entry);
+      if (Number.isSafeInteger(entry.seq) && entry.seq >= 0 && typeof entry.key === 'string' && entry.result)
+        bySeq.set(entry.seq, entry);
     } catch {
       // a torn last line from a crash — ignore it
     }
@@ -176,7 +177,7 @@ function readHashes(file: string): Map<number, string> {
   const hashes = new Map<number, string>();
   for (const line of journalText(file).split('\n')) {
     const [seq, hash] = line.split(' ');
-    if (hash) hashes.set(Number(seq), hash);
+    if (seq && /^(0|[1-9]\d*)$/.test(seq) && hash) hashes.set(Number(seq), hash);
   }
   return hashes;
 }
@@ -442,34 +443,33 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
   const checksumFile = path.join(dir, 'journal.sha256');
   const sameDirectory = previous && (!previous.cwd || previous.cwd === opts.cwd);
   const sameInput = sameDirectory && JSON.stringify(previous.args) === JSON.stringify(opts.args);
-  // Keep matching calls in an unchanged ordinary script, but never treat
-  // evidence from different arguments as a verified review of these inputs.
-  const rebind =
-    sameDirectory && !sameInput && previous.script === opts.script && previous.meta?.requiresJournal !== true;
-  const priorId = previous?.replayId ?? previous?.attemptId ?? attemptId;
-  const replayId = sameInput ? priorId : attemptId;
-  const digestFor = (id: string, args: unknown) => {
-    const inputs = createHash('sha256')
-      .update(JSON.stringify({ args, cwd: opts.cwd }))
-      .digest('hex');
-    return (row: string) => createHash('sha256').update(id).update(inputs).update(row).digest('hex');
-  };
-  const hashRow = digestFor(replayId, opts.args);
-  const priorHash = rebind ? digestFor(priorId, previous.args) : hashRow;
+  // Bind proof to the original inputs without discarding ordinary calls on
+  // an unrelated argument edit. Only a divergent call invalidates its suffix.
+  const reuse = sameDirectory && (sameInput || previous.meta?.requiresJournal !== true);
+  const replayId = reuse ? (previous.replayId ?? previous.attemptId ?? attemptId) : attemptId;
+  const inputs = createHash('sha256')
+    .update(JSON.stringify({ args: opts.args, cwd: opts.cwd }))
+    .digest('hex');
+  const hashRow = (row: string, scope = inputs) =>
+    scope + ':' + createHash('sha256').update(replayId).update(scope).update(row).digest('hex');
+  let legacy = false;
   const hashes = readHashes(checksumFile);
   const prior: JournalEntry[] = [];
   const raw = journalText(journalFile);
   let separator = raw && !raw.endsWith('\n') ? '\n' : '';
-  if (sameInput || rebind) {
+  if (reuse) {
     const rows = parseJournal(raw).sort((a, b) => a.seq - b.seq);
-    const allowLegacy =
-      (!previous.attemptId && previous.meta?.requiresJournal !== true) || hashes.get(0)?.startsWith('legacy:');
     for (const row of rows) {
       if (row.seq !== prior.length || row.result.ok !== true) break;
-      const hash = priorHash(JSON.stringify(row));
-      if (!previous.attemptId && allowLegacy) hashes.set(row.seq, `legacy:${hash}`);
+      const data = JSON.stringify(row);
+      if (!previous.attemptId && previous.meta?.requiresJournal !== true)
+        hashes.set(row.seq, 'legacy:' + hashRow(data));
       const saved = hashes.get(row.seq);
-      if (saved !== hash && !(allowLegacy && saved === `legacy:${hash}`)) break;
+      if (!saved) break;
+      const signature = saved.replace(/^legacy:/, '');
+      const scope = signature.slice(0, 64);
+      if (!/^[a-f0-9]{64}$/.test(scope) || hashRow(data, scope) !== signature) break;
+      if (saved !== signature || scope !== inputs) legacy = true;
       prior.push(row);
     }
   }
@@ -498,11 +498,6 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
         fs.appendFileSync(journalFile, separator + row + '\n');
         separator = '';
         fs.appendFileSync(checksumFile, `${entry.seq} ${hash}\n`);
-      } else if (rebind) {
-        // Bind only rows actually replayed, never an unvisited suffix.
-        const inherited = 'legacy:' + hash;
-        fs.appendFileSync(checksumFile, `${entry.seq} ${inherited}\n`);
-        hashes.set(entry.seq, inherited);
       }
       journalHashes.set(entry.seq, hash);
     } catch {
@@ -550,7 +545,6 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
     }
     return journal;
   }
-  const legacy = rebind || hashes.get(0)?.startsWith('legacy:');
   return { replayId, replay: createReplay(prior, record, invalidate, legacy), evidence };
 }
 
