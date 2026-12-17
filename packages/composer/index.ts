@@ -149,7 +149,7 @@ export default function composer(pi: ExtensionAPI) {
     let text: string | undefined;
     if (list === 'verbs') {
       const verb = randomVerb();
-      text = verb.endsWith('...') || verb.endsWith('…') ? verb : `${verb}...`;
+      text = verb.endsWith('...') ? verb : `${verb}...`;
     } else if (Array.isArray(list) && list.length) {
       text = list[Math.floor(Math.random() * list.length)];
     }
