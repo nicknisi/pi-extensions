@@ -97,8 +97,16 @@ export function selectPendingPatches(
     if (decisions[file.patchPath]) continue;
     const namespace = path.basename(path.dirname(file.patchPath));
     const run = runs.get(`${namespace}/${file.runId}`);
-    if (!run || run.status !== 'completed' || run.interrupted || !Number.isFinite(run.startedAt)) continue;
+    if (
+      !run ||
+      run.status !== 'completed' ||
+      run.interrupted ||
+      run.verificationPending ||
+      !Number.isFinite(run.startedAt)
+    )
+      continue;
     if (typeof run.worktree?.path !== 'string' || !run.worktree.path) continue;
+    if (run.worktree.changedFiles === 0) continue;
     if (run.worktree.patchPath !== undefined && run.worktree.patchPath !== file.patchPath) continue;
     // Legacy runs have no storage record. A new, incomplete record is not legacy.
     const { storage, verification } = run;

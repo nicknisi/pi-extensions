@@ -26,6 +26,8 @@ describe('selectPendingPatches', () => {
   it('does not offer an interrupted, pre-check or unavailable export for integration', () => {
     for (const state of [
       { interrupted: true },
+      { verificationPending: true, storage: { report: 'saved', transcript: 'saved', patch: 'saved' } as const },
+      { worktree: { path: '/wt', changedFiles: 0 } },
       ...(['running', 'queued', 'aborted', 'failed'] as const).map((status) => ({ status })),
       { namespace: 'other' },
       { worktree: undefined },

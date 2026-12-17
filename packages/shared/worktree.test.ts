@@ -83,6 +83,18 @@ describe('pinned worktree capture', () => {
     },
   );
 
+  it('keeps ignored edits written by a failing setup hook', () => {
+    const hooks = path.join(dir, 'failing-hooks');
+    fs.mkdirSync(hooks);
+    git(repo, 'config', 'core.hooksPath', hooks);
+    fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), '\nkeep\n');
+    fs.writeFileSync(path.join(hooks, 'post-checkout'), '#!/bin/sh\necho progress > keep\nexit 1\n', { mode: 0o700 });
+    const result = addWorktree(repo, 'dirty', { legacyPathLookup: false });
+    const target = path.join(path.dirname(wt.path), 'dirty');
+    expect(result).toMatchObject({ error: expect.any(String), retainedPath: target });
+    expect(fs.readFileSync(path.join(target, 'keep'), 'utf8')).toBe('progress\n');
+  });
+
   it('cleans a registered checkout even when post-checkout returns a failure', () => {
     const hooks = path.join(dir, 'failing-hooks');
     fs.mkdirSync(hooks);
@@ -251,6 +263,17 @@ done
     git(repo, 'apply', '--check', patch);
   });
 
+  it('verifies unrelated edits when working files undo an already committed change', async () => {
+    write('a', 'committed\n');
+    git(wt.path, 'commit', '-qam', 'change');
+    write('a', 'initial\n');
+    write('b', 'keep\n');
+    const result = await captureVerifiedHandoff(wt, patch, { command: 'test -s b', authorized });
+    expect(result).toMatchObject({ changedFiles: 1, verification: { verdict: 'same-patch' } });
+    expect(fs.readFileSync(patch, 'utf8')).toContain('+keep');
+    expect(git(wt.path, 'show', ':a')).toBe('committed');
+  });
+
   it('combines commits, staged, dirty, large untracked and binary files without touching the index', () => {
     write('a');
     git(wt.path, 'commit', '-qam', 'commit');
@@ -396,6 +419,22 @@ describe('check evidence', () => {
       verification.inputSha256,
     );
     expect(fs.readFileSync(patch, 'utf8')).toContain('+changed');
+  });
+
+  it('does not open the checkout again when authorization expires during verification', async () => {
+    write('a', 'original edit\n');
+    const result = await captureVerifiedHandoff(
+      wt,
+      patch,
+      { command: 'echo changed > a; touch revoked', authorized },
+      () => !fs.existsSync(path.join(wt.path, 'revoked')),
+    );
+    expect(result).toMatchObject({
+      patchPath: null,
+      verification: { verdict: 'unverified', recoveryPath: expect.any(String) },
+    });
+    expect(fs.readFileSync(patch, 'utf8')).toContain('+original edit');
+    expect(fs.readFileSync(result.verification.recoveryPath!, 'utf8')).toContain('+original edit');
   });
 
   it('skips empty or unauthorized commands, and rechecks grants after success', async () => {

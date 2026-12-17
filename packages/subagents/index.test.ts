@@ -55,6 +55,7 @@ function loadExtension(options?: SubagentsOptions, builtins: string[] = []) {
   const commands = new Map<string, { handler: Handler }>();
   const messages: Array<{ customType?: string; content?: string }> = [];
   const entries: Array<{ customType: string; data: unknown }> = [];
+  const skills: { name: string; source: 'skill'; sourceInfo: { path: string; scope: string } }[] = [];
   let active: string[] = [...builtins];
   const pi = {
     exec: vi.fn<ExtensionAPI['exec']>(),
@@ -63,7 +64,7 @@ function loadExtension(options?: SubagentsOptions, builtins: string[] = []) {
     registerCommand: (name: string, command: { handler: Handler }) => commands.set(name, command),
     registerShortcut: () => {},
     registerMessageRenderer: () => {},
-    getCommands: () => [],
+    getCommands: () => skills,
     getActiveTools: () => active,
     setActiveTools: (names: string[]) => (active = names),
     getAllTools: () => [...tools.values(), ...builtins.map((name) => ({ name, sourceInfo: { source: 'builtin' } }))],
@@ -74,6 +75,7 @@ function loadExtension(options?: SubagentsOptions, builtins: string[] = []) {
   return {
     messages,
     entries,
+    skills,
     exec: pi.exec,
     command: (name: string, args: string, ctx: unknown) => commands.get(name)!.handler(args, ctx),
     fleet: (params: Record<string, unknown>, ctx: unknown) =>
@@ -217,6 +219,53 @@ describe('profile trust and admission', () => {
     });
     runtime.finish('verify');
     await allowed;
+  });
+
+  it.each(['project', 'checkout', 'user'])('tracks %s skills independently of a user profile', async (source) => {
+    const cwd = tmp();
+    const dir = path.join(process.env.PI_CODING_AGENT_DIR!, 'agents');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'reviewer.md'), '---\ndescription: reviewer\nskills: audit\n---\nreview');
+    const file = path.join(source === 'checkout' ? cwd : tmp(), 'SKILL.md');
+    fs.writeFileSync(file, 'audit');
+    const runtime = controlledRuntime();
+    const ext = loadExtension();
+    ext.skills.push({
+      name: 'skill:audit',
+      source: 'skill',
+      sourceInfo: { path: file, scope: source === 'project' ? 'project' : 'user' },
+    });
+    let trusted = true;
+    const ctx = { ...fakeCtx({ cwd, hasUI: true }), isProjectTrusted: () => trusted };
+    try {
+      await ext.emit('session_start', {}, ctx);
+      const call = ext.dispatch.execute(
+        'review',
+        { tasks: [{ task: 'inspect', profile: 'reviewer' }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const opts = await runtime.until('inspect');
+      runtime.finish('inspect');
+      await call;
+      expect(opts).toMatchObject({ skillPaths: [file], projectProfile: source !== 'user' });
+      const authorize = vi.mocked(shared.createSubagentRuntime).mock.calls.at(-1)![0]!.authorizeLaunch!;
+      trusted = false;
+      expect(authorize(opts)).toBe(source === 'user');
+      if (source === 'user') {
+        const target = path.join(cwd, 'retargeted.md');
+        fs.writeFileSync(target, 'changed');
+        fs.unlinkSync(file);
+        fs.symlinkSync(target, file);
+        expect(authorize(opts)).toBe(false);
+      }
+      await ext.emit('input', { text: '&reviewer blocked', source: 'user' }, ctx);
+      expect(runtime.started).toHaveLength(1);
+      expect(ctx.notes.join(' ')).toContain('not trusted');
+    } finally {
+      await ext.emit('session_shutdown', {}, ctx);
+    }
   });
 
   it('filters before catalog, strict lookup and soft inline lookup, then rechecks trust and tools on /again', async () => {
@@ -569,6 +618,28 @@ describe('checkout scheduling', () => {
     }
   });
 
+  it('keeps one cancellable reservation when two instances reopen the same session', async () => {
+    const first = loadExtension();
+    const second = loadExtension();
+    const { ctx, unblock } = queuedPair();
+    try {
+      await first.emit('session_start', {}, ctx);
+      await second.emit('session_start', {}, ctx);
+      expect(ctx.notes.filter((note) => note.includes('Resuming'))).toHaveLength(1);
+      expect((await second.cancel('writer', ctx)).content[0]?.text).toContain('Cancelled');
+      await waitFor(() => first.messages[0]);
+      expect(second.messages).toHaveLength(0);
+      await first.emit('session_shutdown', {}, ctx);
+      const saved = readRunArtifacts(path.join(subagentsRoot, 'runs'));
+      expect(saved.find((r) => r.runId === 'writer')).toMatchObject({ status: 'aborted' });
+      expect(saved.find((r) => r.runId === 'writer')?.interrupted).toBeFalsy();
+      expect(saved.find((r) => r.runId === 'verifier')?.interrupted).toBe(true);
+    } finally {
+      await second.emit('session_shutdown', {}, ctx);
+      await unblock();
+    }
+  });
+
   it('retries both queued roles after host exit but durably cancels both before the next restart', async () => {
     const ext = loadExtension();
     const { ctx, unblock } = queuedPair();
@@ -666,17 +737,25 @@ describe('checkout scheduling', () => {
     const ext = loadExtension();
     const ctx = { ...fakeCtx({ cwd, sessionFile, hasUI: true }), isProjectTrusted: () => false };
     const fields = { interrupted: true, status: 'aborted', ownerSession: sessionFile };
+    const unknownSkill = path.join(tmp(), 'SKILL.md');
+    fs.writeFileSync(unknownSkill, 'unknown origin');
     for (const [prompt, opts] of Object.entries({
       legacy: { agent: 'reviewer' },
       promptOnly: { systemPrompt: 'persona' },
       skills: { skillPaths: ['/untrusted'] },
+      oldUser: { projectProfile: false, skillPaths: [unknownSkill] },
       user: { agent: 'reviewer', systemPrompt: 'persona', projectProfile: false },
     })) {
       saveRun(prompt, { ...fields, resume: { prompt, cwd, tools: ['read'], parentSession: sessionFile, ...opts } });
     }
     try {
       await ext.emit('session_start', {}, ctx);
-      await runtime.until('user');
+      expect(await runtime.until('user')).toMatchObject({ builtinReadersOnly: true });
+      // Shared re-reads the original options after acquiring the durable lease.
+      const reread = { prompt: 'user', cwd, tools: ['read'], projectProfile: false };
+      const authorize = vi.mocked(shared.createSubagentRuntime).mock.calls.at(-1)![0]!.authorizeLaunch!;
+      expect(authorize(reread)).toBe(true);
+      expect(reread).toMatchObject({ builtinReadersOnly: true });
       const live = vi.mocked(shared.createSubagentRuntime).mock.results.at(-1)!.value;
       live.listRuns = () => [
         {
@@ -693,6 +772,22 @@ describe('checkout scheduling', () => {
       expect(ctx.notes.join(' ')).toContain('not trusted');
     } finally {
       for (const s of runtime.started) runtime.finish(s.prompt);
+      await ext.emit('session_shutdown', {}, ctx);
+    }
+  });
+
+  it('requests owner-specific resume discovery independently of the bounded fleet history', async () => {
+    const read = vi.spyOn(shared, 'readRunArtifacts');
+    const ext = loadExtension();
+    const sessionFile = path.join(tmp(), 'parent.jsonl');
+    const ctx = fakeCtx({ cwd: tmp(), sessionFile, hasUI: true });
+    try {
+      await ext.emit('session_start', {}, ctx);
+      expect(read).toHaveBeenCalledWith(path.join(subagentsRoot, 'runs'), {
+        recovery: false,
+        resumeOwner: sessionFile,
+      });
+    } finally {
       await ext.emit('session_shutdown', {}, ctx);
     }
   });

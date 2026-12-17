@@ -36,7 +36,6 @@ import {
   captureHandoff,
   captureVerifiedHandoff,
   findRepoRoot,
-  removeWorktree,
   verifyWorktree,
   removeCleanWorktree,
   matchesFileDigest,
@@ -624,7 +623,10 @@ function recoveryFiles(dir: string, files: fs.Dirent[]) {
  * visible here, which is what a fleet view needs given pi's per-extension
  * module isolation. Defensive against partial/garbage files.
  */
-export function readRunArtifacts(rootDir: string, { recovery = true }: { recovery?: boolean } = {}): RunArtifact[] {
+export function readRunArtifacts(
+  rootDir: string,
+  { recovery = true, resumeOwner }: { recovery?: boolean; resumeOwner?: string } = {},
+): RunArtifact[] {
   const out: RunArtifact[] = [];
   let namespaces: fs.Dirent[];
   try {
@@ -642,9 +644,9 @@ export function readRunArtifacts(rootDir: string, { recovery = true }: { recover
     } catch {
       continue;
     }
-    const backups = recoveryFiles(dir, files);
+    const backups = recovery ? recoveryFiles(dir, files) : undefined;
     for (const file of files) {
-      if (read >= MAX_ARTIFACT_FILES_READ) return out;
+      if (resumeOwner === undefined && read >= MAX_ARTIFACT_FILES_READ) return out;
       if (!file.isFile() || !file.name.endsWith('.json')) continue;
       read++;
       try {
@@ -657,6 +659,16 @@ export function readRunArtifacts(rootDir: string, { recovery = true }: { recover
           typeof parsed.status === 'string' &&
           typeof parsed.promptPreview === 'string'
         ) {
+          if (
+            resumeOwner !== undefined &&
+            (parsed.ownerSession !== resumeOwner ||
+              parsed.interrupted !== true ||
+              !parsed.resume ||
+              typeof parsed.resume.prompt !== 'string' ||
+              parsed.verificationPending ||
+              parsed.status !== 'aborted')
+          )
+            continue;
           delete parsed.recoveryPatches;
           if (!recovery) {
             if (parsed.verification?.recoveryPath) delete parsed.verification.recoveryPath;
@@ -664,14 +676,14 @@ export function readRunArtifacts(rootDir: string, { recovery = true }: { recover
             continue;
           }
           const patch = path.join(dir, parsed.runId + '.patch');
-          const paths = (backups.get(file.name) ?? []).filter((f) =>
+          const paths = (backups?.get(file.name) ?? []).filter((f) =>
             matchesFileDigest(f, f.slice(patch.length + 1, -'.input'.length)),
           );
           const input = parsed.verification?.inputSha256;
           if (input && !parsed.verification.exportSha256 && matchesFileDigest(patch, input)) paths.push(patch);
           else if (
-            parsed.storage?.patch === 'saved' &&
-            parsed.status === 'aborted' &&
+            ((parsed.storage?.patch === 'saved' && parsed.status === 'aborted') ||
+              (parsed.storage?.patch === 'unavailable' && parsed.worktree?.patchPath === patch)) &&
             fs.lstatSync(patch, { throwIfNoEntry: false })?.isFile()
           )
             paths.push(patch);
@@ -777,7 +789,7 @@ export function sweepRunArtifacts(
                 'Host exited during verification. Check for running processes and recover the checkout manually.';
             } else if (
               record.resume &&
-              (record.contract || record.sessionFile) &&
+              (record.contract || record.sessionFile || record.transcriptSha256) &&
               (!record.sessionFile ||
                 !record.transcriptSha256 ||
                 !matchesFileDigest(record.sessionFile, record.transcriptSha256))
@@ -788,6 +800,7 @@ export function sweepRunArtifacts(
               record.error = 'Host exited without a verified transcript checkpoint. Recover the run manually.';
             } else if (record.resume) {
               record.interrupted = true;
+              if (record.storage && record.sessionFile) record.storage.transcript = 'saved';
               record.error += ' It resumes when its session reopens.';
             } else if (record.worktree?.path) {
               // No prior proof of export or current project trust. Even Git status
@@ -1131,7 +1144,10 @@ export function createSubagentRuntime(options: {
   /** Fail a run and persist it, so its artifact never stays 'queued'/'running' on disk. */
   function failRun(record: RunRecord, result: SpawnFailure): SpawnResult {
     markFailed(record, result);
-    if (record.interrupted) record.status = 'aborted';
+    if (record.interrupted) {
+      record.status = 'aborted';
+      refreshTranscript(record);
+    }
     persist(record);
     return { ...result, ...(record.storage && { storage: record.storage }) };
   }
@@ -1143,12 +1159,48 @@ export function createSubagentRuntime(options: {
     if (runs.length > MAX_RETAINED_RUNS) runs.length = MAX_RETAINED_RUNS;
   }
 
+  const requiresAuthorization = options.authorizeLaunch !== undefined;
   function authorized(opts: SpawnOptions) {
     try {
-      return !options.authorizeLaunch || options.authorizeLaunch(opts) === true;
+      return options.authorizeLaunch === undefined ? !requiresAuthorization : options.authorizeLaunch(opts) === true;
     } catch {
       return false;
     }
+  }
+
+  function resolveCheck(opts: SpawnOptions) {
+    if (!opts.verification || !opts.worktree || !opts.tools?.includes('bash') || !artifactsDir) return;
+    try {
+      const command = options.resolveVerification?.(opts.verification, opts.cwd ?? process.cwd());
+      return typeof command === 'string' && command.trim() ? command : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function refreshTranscript(record: RunRecord) {
+    if (record.storage && (record.sessionFile || record.transcriptSha256 || record.contract)) {
+      record.storage.transcript =
+        record.sessionFile && record.transcriptSha256 && matchesFileDigest(record.sessionFile, record.transcriptSha256)
+          ? 'saved'
+          : 'unavailable';
+    }
+  }
+
+  function capturePartial(record: RunRecord, allowed: boolean) {
+    const wt = record.worktree;
+    if (!wt || !record.storage) return;
+    record.storage.patch = 'unavailable';
+    record.verification = undefined;
+    if (!allowed || !artifactsDir || !wt.identity || !wt.baseCommit) return;
+    const handoff = captureHandoff(
+      { path: wt.path, identity: wt.identity, baseCommit: wt.baseCommit },
+      path.join(artifactsDir, namespace, `${record.runId}.patch`),
+    );
+    if (handoff.error) return;
+    wt.patchPath = handoff.patchPath ?? undefined;
+    wt.changedFiles = handoff.changedFiles;
+    record.storage.patch = handoff.patchPath ? 'saved' : 'empty';
   }
 
   function spawn(opts: SpawnOptions): Promise<SpawnResult> {
@@ -1169,21 +1221,18 @@ export function createSubagentRuntime(options: {
     record.error = stopped.error;
     // Cancellation wins over launch authorization. Never open an untrusted
     // checkout, but preserve any new edits in a still-authorized one.
-    const wt = record.worktree;
-    if (!interrupted && artifactsDir && wt?.identity && wt.baseCommit && record.resume && authorized(record.resume)) {
-      const handoff = captureHandoff(
-        { path: wt.path, identity: wt.identity, baseCommit: wt.baseCommit },
-        path.join(artifactsDir, namespace, `${record.runId}.patch`),
-      );
-      wt.patchPath = handoff.patchPath ?? undefined;
-      wt.changedFiles = handoff.error ? undefined : handoff.changedFiles;
-      record.verification = undefined;
-      if (record.storage) record.storage.patch = handoff.error ? 'unavailable' : handoff.patchPath ? 'saved' : 'empty';
-    }
     record.storage ??= {
       report: artifactsDir ? 'unavailable' : 'disabled',
-      transcript: record.sessionFile ? 'saved' : 'disabled',
+      transcript: record.resume?.parentSession ? 'unavailable' : 'disabled',
     };
+    refreshTranscript(record);
+    if (!interrupted && record.worktree) {
+      const spec = record.resume;
+      capturePartial(
+        record,
+        spec?.worktree === true && authorized(spec) && (!spec.verification || !!resolveCheck(spec)),
+      );
+    }
     persist(record);
     rememberRun(record);
     return { ...stopped, ...(record.storage && { storage: record.storage }) };
@@ -1251,19 +1300,8 @@ export function createSubagentRuntime(options: {
         startedAt,
       );
     }
-    if (resumed?.sessionFile && !fs.existsSync(resumed.sessionFile)) {
-      return fail(runId, 'crashed', 'Cannot resume: saved transcript is missing.', startedAt);
-    }
     const verification = opts.verification;
-    const resolveCheck = () => {
-      if (!verification || !opts.worktree || !opts.tools?.includes('bash') || !artifactsDir) return;
-      try {
-        return options.resolveVerification?.(verification, opts.cwd ?? process.cwd());
-      } catch {
-        return undefined;
-      }
-    };
-    const command = resolveCheck();
+    const command = resolveCheck(opts);
     let record: RunRecord;
     if (resumed) {
       // The lease excludes other writers. Keep the previous receipt retryable until admission.
@@ -1301,6 +1339,18 @@ export function createSubagentRuntime(options: {
       transcript: resumed?.sessionFile ? 'saved' : opts.parentSession ? 'unavailable' : 'disabled',
       ...(resumed?.storage?.patch && { patch: resumed.storage.patch }),
     };
+    refreshTranscript(record);
+    if (
+      resumed &&
+      (record.sessionFile || record.contract || record.transcriptSha256) &&
+      record.storage.transcript !== 'saved'
+    ) {
+      rememberRun(record);
+      return failRun(
+        record,
+        fail(runId, 'crashed', 'Cannot resume: saved transcript is missing, changed or lacks a checkpoint.', startedAt),
+      );
+    }
     persist(record);
     const admissionFailed = resumed && artifactsDir && record.storage.report !== 'saved';
     rememberRun(admissionFailed ? resumed : record);
@@ -1314,7 +1364,8 @@ export function createSubagentRuntime(options: {
       return { ...result, storage: record.storage };
     }
 
-    if (verification !== undefined && (typeof command !== 'string' || !command.trim())) {
+    if (opts.signal?.aborted) return cancelWaiting(record, opts.signal);
+    if (verification !== undefined && !command) {
       return failRun(
         record,
         fail(
@@ -1396,7 +1447,7 @@ export function createSubagentRuntime(options: {
         resumed !== undefined,
         hostExtensionPaths,
         forkSnapshot,
-        command ? { command, authorized: () => resolveCheck() === command } : undefined,
+        command ? { command, authorized: () => authorized(opts) && resolveCheck(opts) === command } : undefined,
       );
     } finally {
       if (global) globalSlots.release();
@@ -1415,8 +1466,13 @@ export function createSubagentRuntime(options: {
     check?: { command: string; authorized: () => boolean },
   ): Promise<SpawnResult> {
     if (opts.signal?.aborted) return cancelWaiting(record, opts.signal);
-    if (!authorized(opts))
-      return failRun(record, fail(runId, 'crashed', 'Child launch is no longer authorized', startedAt));
+    // Once a gate closes, settlement must not reopen the checkout on a later probe.
+    let revoked = false;
+    const allowed = () => {
+      if (!revoked && !(check ? check.authorized() : authorized(opts))) revoked = true;
+      return !revoked;
+    };
+    if (!allowed()) return failRun(record, fail(runId, 'crashed', 'Child launch is no longer authorized', startedAt));
     // Before any worktree exists, so a failed import leaves nothing to clean up.
     let sdk: PiSdk;
     try {
@@ -1427,6 +1483,8 @@ export function createSubagentRuntime(options: {
         fail(runId, 'crashed', `Cannot load pi: ${err instanceof Error ? err.message : String(err)}`, startedAt),
       );
     }
+    if (opts.signal?.aborted) return cancelWaiting(record, opts.signal);
+    if (!allowed()) return failRun(record, fail(runId, 'crashed', 'Child launch is no longer authorized', startedAt));
     let cwd = opts.cwd ?? process.cwd();
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
@@ -1467,6 +1525,10 @@ export function createSubagentRuntime(options: {
       }
       const added = addWorktree(repoRoot, runId, { legacyPathLookup: false });
       if ('error' in added) {
+        if (added.retainedPath) {
+          record.worktree = { path: added.retainedPath, repoRoot };
+          if (record.storage) record.storage.patch = 'unavailable';
+        }
         return failRun(record, fail(runId, 'crashed', `worktree setup failed: ${added.error}`, startedAt));
       }
       record.worktree = { ...added, repoRoot };
@@ -1475,10 +1537,8 @@ export function createSubagentRuntime(options: {
       cwd = added.path;
     }
 
-    // Any setup failure from here on must not leak the worktree, a newly forked
-    // session file, or leave the record 'running' under this pid (the sweep only
-    // reaps dead hosts). A resumed run's worktree holds earlier work, so it is
-    // never removed here.
+    // Setup hooks may already have edited or replaced the checkout. Retain its
+    // receipt unless we positively identify and remove a clean, new checkout.
     let createdForkFile: string | undefined;
     const setupFailure = (error: string, kind: SpawnFailureKind = 'crashed'): SpawnResult => ({
       ...fail(runId, kind, error, startedAt),
@@ -1493,11 +1553,20 @@ export function createSubagentRuntime(options: {
         }
         createdForkFile = undefined;
       }
-      if (record.worktree && createdWorktree) {
-        removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
-        record.worktree = undefined;
+      refreshTranscript(record);
+      const hostExit = opts.signal?.aborted && opts.signal.reason === HOST_EXIT && record.resume;
+      if (record.worktree) {
+        capturePartial(record, allowed());
+        if (
+          createdWorktree &&
+          !hostExit &&
+          (!artifactsDir || record.storage?.patch === 'empty') &&
+          allowed() &&
+          removeCleanWorktree(record.worktree)
+        )
+          record.worktree = undefined;
       }
-      if (record.interrupted && (!opts.signal?.aborted || opts.signal.reason === HOST_EXIT)) {
+      if (hostExit || (record.interrupted && !opts.signal?.aborted)) {
         record.status = 'aborted';
         record.endedAt = Date.now();
         record.error = error;
@@ -1505,6 +1574,7 @@ export function createSubagentRuntime(options: {
       } else {
         record.interrupted = undefined;
         markFailed(record, fail(runId, 'crashed', error, startedAt));
+        if (opts.signal?.aborted) record.status = 'aborted';
       }
       persist(record);
     };
@@ -1556,7 +1626,12 @@ export function createSubagentRuntime(options: {
     let sessionManager: SessionManager;
     let session: Awaited<ReturnType<PiSdk['createAgentSession']>>['session'];
     try {
+      const guardSetup = () => {
+        opts.signal?.throwIfAborted();
+        if (!allowed()) throw new Error('Child launch is no longer authorized');
+      };
       const runtime = parent ? await parentModelRuntime(parent.modelRegistry) : await modelRuntime();
+      guardSetup();
 
       let model: ReturnType<PiSdk['resolveCliModel']>['model'];
       let thinkingLevel = opts.thinkingLevel;
@@ -1578,11 +1653,13 @@ export function createSubagentRuntime(options: {
       const agentDir = sdk.getAgentDir();
       const settingsManager = sdk.SettingsManager.inMemory();
       const hostResolved = await resolveExtensionSpecs(sdk, hostExtensionPaths, hostCwd, agentDir, settingsManager);
+      guardSetup();
       if (hostResolved.error) {
         cleanupFailedSetup(hostResolved.error);
         return setupFailure(hostResolved.error);
       }
       const spawnResolved = await resolveExtensionSpecs(sdk, opts.extensionPaths ?? [], cwd, agentDir, settingsManager);
+      guardSetup();
       if (spawnResolved.error) {
         cleanupFailedSetup(spawnResolved.error);
         return setupFailure(spawnResolved.error);
@@ -1607,6 +1684,7 @@ export function createSubagentRuntime(options: {
         ],
       });
       await loader.reload();
+      guardSetup();
       const loadError = extensionLoadError(
         typeof loader.getExtensions === 'function' ? loader.getExtensions() : undefined,
         extensionPaths,
@@ -1624,10 +1702,9 @@ export function createSubagentRuntime(options: {
             })
           : undefined;
       const useMemory = () => {
+        // Retain the admission gate until we supersede any durable queued receipt.
         memoryOnly = true;
         warnStorage('Child transcript directory unavailable; running in memory without automatic resume.');
-        if (!resumed) record.resume = undefined;
-        persist(record);
       };
       if (fresh) {
         try {
@@ -1755,7 +1832,7 @@ export function createSubagentRuntime(options: {
       const error = err instanceof Error ? err.message : String(err);
       staged?.discard();
       cleanupFailedSetup(error);
-      return setupFailure(error);
+      return setupFailure(error, opts.signal?.aborted ? 'aborted' : 'crashed');
     }
 
     let abortReason: string | undefined;
@@ -1871,6 +1948,7 @@ export function createSubagentRuntime(options: {
             record.usage = { ...liveUsage };
             // A tool can run before the SDK persists its call or result.
             record.transcriptSha256 = undefined;
+            if (record.storage && opts.parentSession) record.storage.transcript = 'unavailable';
             if (opts.parentSession !== undefined) record.sessionFile ??= sessionManager.getSessionFile();
             persist(record);
             try {
@@ -1906,7 +1984,7 @@ export function createSubagentRuntime(options: {
     session.agent.prepareRequest = (request, signal) => {
       checkAbort(signal);
       if (rejected) throw new Error(rejected);
-      if (firstRequest && !authorized(opts)) {
+      if (!allowed()) {
         rejected = 'Child launch is no longer authorized';
         throw new Error(rejected);
       }
@@ -1934,17 +2012,19 @@ export function createSubagentRuntime(options: {
           const priorSpec = record.resume;
           if (memoryOnly) record.resume = undefined;
           record.contract = contract;
+          if (record.storage && staged) record.storage.transcript = 'unavailable';
           record.interrupted = undefined;
           record.verification = undefined;
           persist(record);
           try {
-            if (resumed && artifactsDir && record.storage?.report !== 'saved')
-              throw new Error('Cannot persist resume admission');
-            staged?.accept(sessionManager);
+            if (artifactsDir && record.storage?.report !== 'saved')
+              throw new Error('Cannot persist durable child admission');
+            staged?.accept(sessionManager, record.transcriptSha256!);
             staged = undefined;
           } catch (error) {
             if (resumed) {
               record.interrupted = true;
+              record.contract = previous;
               record.verification = priorCheck;
               record.resume = priorSpec;
             }
@@ -1959,6 +2039,7 @@ export function createSubagentRuntime(options: {
       if (!firstRequest && record.resume && record.sessionFile) {
         // Record what should have flushed, not what happens to be on disk.
         record.transcriptSha256 = transcriptCheckpoint(sessionManager, previousEntries, ownMessages);
+        refreshTranscript(record);
         persist(record);
       }
       firstRequest = false;
@@ -1977,6 +2058,10 @@ export function createSubagentRuntime(options: {
       // session.abort() is a no-op on an idle session, so a child aborted
       // before it started (stopped while queued) must not prompt at all.
       if (abortReason === undefined) {
+        if (!allowed()) {
+          rejected = 'Child launch is no longer authorized';
+          throw new Error(rejected);
+        }
         prompted = true;
         await session.prompt(resumeFile ? RESUME_PROMPT : opts.prompt);
       }
@@ -2006,10 +2091,18 @@ export function createSubagentRuntime(options: {
     }
 
     await pendingAbort;
+    const dispose = () => {
+      try {
+        unsubscribe();
+        session.dispose();
+      } catch {
+        warnStorage('Child session disposal failed. Check retained resources.');
+      } finally {
+        staged?.discard();
+      }
+    };
     if (firstRequest && (rejected || (resumed && !abortReason))) {
-      unsubscribe();
-      session.dispose();
-      staged?.discard();
+      dispose();
       const error =
         rejected ??
         abortReason ??
@@ -2025,10 +2118,15 @@ export function createSubagentRuntime(options: {
     const structured =
       opts.outputSchema && text && !abortReason && !promptError ? structuredOutput(opts.outputSchema, text) : undefined;
     const canCheck =
-      check && !abortReason && !promptError && !stateError && text && structured?.ok !== false && builtinActive('bash');
-    unsubscribe();
-    session.dispose();
-    staged?.discard();
+      !firstRequest &&
+      check &&
+      !abortReason &&
+      !promptError &&
+      !stateError &&
+      text &&
+      structured?.ok !== false &&
+      builtinActive('bash');
+    dispose();
     // If a forked child never prompted (e.g. aborted before prompt()), drop the
     // untouched fork file so neither cancels nor pre-prompt interrupts leave an
     // unused copy of the parent (an interrupted run restarts from opts.prompt instead).
@@ -2044,7 +2142,8 @@ export function createSubagentRuntime(options: {
     if (record.worktree && record.storage) {
       const wt = record.worktree;
       record.storage.patch = 'unavailable';
-      if (artifactsDir && wt.baseCommit && wt.identity) {
+      record.verification = undefined;
+      if (artifactsDir && wt.baseCommit && wt.identity && allowed()) {
         const patchPath = path.join(artifactsDir, namespace, `${runId}.patch`);
         if (canCheck) {
           record.verificationPending = true;
@@ -2056,6 +2155,7 @@ export function createSubagentRuntime(options: {
           canCheck && check && record.storage.report === 'saved'
             ? { ...check, deadline, ...(opts.signal ? { signal: opts.signal } : {}) }
             : undefined,
+          allowed,
         );
         // A command can start jobs outside its own process group. A forced
         // stop is not proof that another writer can reuse this checkout.
@@ -2065,9 +2165,11 @@ export function createSubagentRuntime(options: {
         } else {
           record.verificationPending = undefined;
         }
-        wt.patchPath = handoff.patchPath ?? undefined;
-        wt.changedFiles = handoff.error ? undefined : handoff.changedFiles;
-        if (!handoff.error) record.storage.patch = handoff.patchPath ? 'saved' : 'empty';
+        if (!handoff.error) {
+          wt.patchPath = handoff.patchPath ?? undefined;
+          wt.changedFiles = handoff.changedFiles;
+          record.storage.patch = handoff.patchPath ? 'saved' : 'empty';
+        }
         if (opts.verification) {
           if (canCheck && Date.now() >= deadline && !opts.signal?.aborted) {
             abortReason = `Timed out after ${timeoutMs}ms`;
@@ -2090,8 +2192,8 @@ export function createSubagentRuntime(options: {
         opts.signal?.aborted &&
         !interrupted &&
         !record.verificationPending &&
-        authorized(opts) &&
-        (!artifactsDir || record.storage.patch !== 'unavailable') &&
+        allowed() &&
+        (!artifactsDir || record.storage.patch === 'empty') &&
         removeCleanWorktree(wt)
       ) {
         record.worktree = undefined;
@@ -2103,9 +2205,9 @@ export function createSubagentRuntime(options: {
     record.usage = usage;
     if (transcript.length > 0) record.transcript = [...transcript];
 
-    // Only advertise a session file pi actually flushed (it waits for the first reply).
-    const sessionFile = resumeFile ?? (opts.parentSession !== undefined ? sessionManager.getSessionFile() : undefined);
-    record.sessionFile = sessionFile && fs.existsSync(sessionFile) ? sessionFile : undefined;
+    // A missing saved path is evidence of lost history, not a fresh launch.
+    const sessionFile = opts.parentSession !== undefined ? sessionManager.getSessionFile() : undefined;
+    record.sessionFile = resumeFile ?? (sessionFile && fs.existsSync(sessionFile) ? sessionFile : undefined);
     if (record.storage && opts.parentSession) {
       if (!staged && prompted) {
         const expected = transcriptCheckpoint(sessionManager, previousEntries, ownMessages);
@@ -2113,7 +2215,8 @@ export function createSubagentRuntime(options: {
           expected && record.sessionFile && matchesFileDigest(record.sessionFile, expected) ? expected : undefined;
       }
       record.storage.transcript = record.transcriptSha256 ? 'saved' : 'unavailable';
-      if (!record.transcriptSha256 && interrupted && !firstRequest) {
+      if (staged) refreshTranscript(record);
+      if (record.storage.transcript !== 'saved' && interrupted && (!firstRequest || resumeFile)) {
         // An incomplete transcript cannot tell us which tools already ran.
         record.resume = undefined;
         interrupted = false;

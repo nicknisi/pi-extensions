@@ -146,6 +146,7 @@ interface TaskSpec {
   worktree?: boolean | undefined;
   fork?: boolean | undefined;
   projectProfile?: boolean;
+  projectSkills?: boolean;
   /** Resolved by profile merging — not part of the tool schema. */
   skillPaths?: string[] | undefined;
   replaceSystemPrompt?: boolean | undefined;
@@ -173,7 +174,7 @@ type DispatchDetails = {
 
 // The runtime copies serializable options into resume. Keep scheduling metadata
 // there without changing the shared SDK or inferring intent from a role label.
-type ManagedOptions = SpawnOptions & { freshVerifier?: boolean; projectProfile?: boolean };
+type ManagedOptions = SpawnOptions & { freshVerifier?: boolean; projectProfile?: boolean; projectSkills?: boolean };
 
 function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | undefined): ManagedOptions {
   const opts: ManagedOptions = {
@@ -186,7 +187,11 @@ function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | und
   if (spec.thinking) opts.thinkingLevel = spec.thinking;
   if (spec.systemPrompt) opts.systemPrompt = spec.systemPrompt;
   if (spec.replaceSystemPrompt) opts.replaceSystemPrompt = true;
-  if (spec.skillPaths && spec.skillPaths.length > 0) opts.skillPaths = spec.skillPaths;
+  if (spec.skillPaths?.length) {
+    opts.skillPaths = spec.skillPaths;
+    // Older projectProfile: false only attested to the profile file, not its skills.
+    opts.projectSkills = spec.projectSkills !== false;
+  }
   if (spec.worktree) opts.worktree = true;
   else if (!wantsTreeMutation(spec)) {
     opts.builtinReadersOnly = true;
@@ -203,15 +208,38 @@ function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | und
 // ── Profiles ─────────────────────────────────────────────────────────────────
 
 /** Skill name -> SKILL.md path, from the parent session's discovered catalog. */
-function skillRegistry(pi: ExtensionAPI): Map<string, string> {
-  const registry = new Map<string, string>();
+function skillRegistry(pi: ExtensionAPI) {
+  const paths = new Map<string, string>();
+  const projectPaths = new Set<string>();
   for (const cmd of pi.getCommands()) {
     if (cmd.source !== 'skill') continue;
     const name = cmd.name.startsWith('skill:') ? cmd.name.slice('skill:'.length) : cmd.name;
     const skillPath = cmd.sourceInfo?.path;
-    if (skillPath && !registry.has(name)) registry.set(name, skillPath);
+    if (!skillPath) continue;
+    if (!paths.has(name)) paths.set(name, skillPath);
+    if (cmd.sourceInfo.scope === 'project') projectPaths.add(skillPath);
   }
-  return registry;
+  return { paths, projectPaths };
+}
+
+// Relative profile entries and symlinks can also lead into the checkout.
+function projectSkill(file: string, cwd: string): boolean {
+  const inside = (root: string, target: string) => {
+    const rel = path.relative(root, target);
+    return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  };
+  if (!path.isAbsolute(file) || inside(cwd, file)) return true;
+  try {
+    return inside(checkout(cwd), fs.realpathSync(file));
+  } catch {
+    return true; // Cannot establish non-project provenance.
+  }
+}
+
+// Recheck the path at admission too: a user skill may have been retargeted while queued.
+function needsSkillTrust(spec: Pick<TaskSpec, 'skillPaths' | 'projectSkills'>, cwd: string | undefined) {
+  if (!spec.skillPaths?.length) return false;
+  return spec.projectSkills !== false || !cwd || spec.skillPaths.some((file) => projectSkill(file, cwd));
 }
 
 /**
@@ -228,7 +256,12 @@ type ProfileMerge =
   | { ok: false; error: string };
 
 /** Strict profile resolution + merge: unknown profile names fail loudly. */
-function mergeProfile(spec: TaskSpec, discovered: DiscoveredProfiles, registry: Map<string, string>): ProfileMerge {
+function mergeProfile(
+  spec: TaskSpec,
+  discovered: DiscoveredProfiles,
+  registry: ReturnType<typeof skillRegistry>,
+  cwd: string,
+): ProfileMerge {
   const profile = discovered.profiles.get(spec.profile!);
   if (!profile) {
     const known = [...discovered.profiles.keys()];
@@ -237,9 +270,11 @@ function mergeProfile(spec: TaskSpec, discovered: DiscoveredProfiles, registry: 
       discovered.errors.length > 0 ? ` Unloadable profile files: ${discovered.errors.join('; ')}` : '';
     return { ok: false, error: `unknown profile '${spec.profile}'. ${knownText}${parseErrors}` };
   }
-  const { skillPaths, missing } = resolveProfileSkills(profile, registry);
+  const { skillPaths, missing } = resolveProfileSkills(profile, registry.paths);
   const merged = applyProfile(spec, profile, skillPaths);
-  if (profile.scope === 'project') merged.projectProfile = true;
+  if (skillPaths.length)
+    merged.projectSkills = skillPaths.some((file) => registry.projectPaths.has(file) || projectSkill(file, cwd));
+  if (profile.scope === 'project' || merged.projectSkills) merged.projectProfile = true;
   return { ok: true, spec: merged, missingSkills: missing, profile };
 }
 
@@ -1296,7 +1331,7 @@ function startCancellable(
   cancellables.set(runId, controller);
   inFlight.add(done);
   const cleanup = () => {
-    cancellables.delete(runId);
+    if (cancellables.get(runId) === controller) cancellables.delete(runId);
     inFlight.delete(done);
     toolSignal?.removeEventListener('abort', onToolAbort);
   };
@@ -1422,6 +1457,10 @@ async function dispatchInline(
   runtime: SubagentRuntime,
   spec: TaskSpec,
 ): Promise<void> {
+  if ((spec.projectProfile || needsSkillTrust(spec, ctx.cwd)) && ctx.isProjectTrusted?.() !== true) {
+    ctx.ui.notify('Original project profile or skill is not trusted.', 'error');
+    return;
+  }
   // Inline syntax carries no shared-write consent, including on /again.
   const refusal = planDispatch([spec], new Map()).refused[0];
   if (refusal) {
@@ -1546,8 +1585,12 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     pi.getActiveTools().includes('bash') &&
     pi.getAllTools().some((t) => t.name === 'bash' && t.sourceInfo.source === 'builtin');
   const authorizeLaunch = (opts?: ManagedOptions) => {
+    if (!opts) return true;
+    // The runtime authorizes its own lease-protected disk copy, not just the
+    // scheduling snapshot. Upgrade legacy readers on both before first use.
+    if (!opts.worktree && Array.isArray(opts.tools) && !wantsTreeMutation(opts)) opts.builtinReadersOnly = true;
     // Legacy profiles were flattened into spawn options without recording their source.
-    if (!opts || opts.projectProfile === false) return true;
+    if (opts.projectProfile === false && !needsSkillTrust(opts, opts.cwd)) return true;
     if (opts.projectProfile === undefined && !opts.agent && !opts.systemPrompt && !opts.skillPaths?.length) return true;
     return parentCtx?.isProjectTrusted?.() === true && opts.cwd === parentCtx.cwd;
   };
@@ -1580,7 +1623,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       }
       return spec;
     }
-    const merged = mergeProfile({ ...spec, profile: spec.agent }, discovered, skillRegistry(pi));
+    const merged = mergeProfile({ ...spec, profile: spec.agent }, discovered, skillRegistry(pi), ctx.cwd);
     if (!merged.ok) return spec; // unreachable after the has() check; stay safe
     if (merged.missingSkills.length > 0 && ctx.hasUI) {
       ctx.ui.notify(`Profile '${spec.agent}': skipped unresolved skills ${merged.missingSkills.join(', ')}`, 'warning');
@@ -1611,14 +1654,24 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     // or reloading cut off, from their transcripts, as background runs.
     const sessionFile = statusParentSession;
     if (!sessionFile) return;
-    const interrupted = readRunArtifacts(artifactsRoot(), { recovery: false }).filter((run) => {
-      if (run.namespace !== runtime.namespace || !run.interrupted || run.ownerSession !== sessionFile) return false;
-      if (!authorizeLaunch(run.resume)) {
-        ctx.ui.notify(`Cannot resume ${run.runId.slice(0, 8)}: original project profile is not trusted.`, 'warning');
-        return false;
-      }
-      return true;
-    });
+    const interrupted = readRunArtifacts(artifactsRoot(), { recovery: false, resumeOwner: sessionFile }).filter(
+      (run) => {
+        if (
+          run.namespace !== runtime.namespace ||
+          !run.interrupted ||
+          run.ownerSession !== sessionFile ||
+          !run.resume ||
+          run.verificationPending ||
+          cancellables.has(run.runId)
+        )
+          return false;
+        if (!authorizeLaunch(run.resume)) {
+          ctx.ui.notify(`Cannot resume ${run.runId.slice(0, 8)}: original project profile is not trusted.`, 'warning');
+          return false;
+        }
+        return true;
+      },
+    );
     if (interrupted.length === 0) return;
     widgetUi = ctx.ui;
     // Admit interrupted writers before any fresh readers from this same batch.
@@ -1834,7 +1887,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
           const registry = skillRegistry(pi);
           specs = rawSpecs.map((raw) => {
             if (raw.profile === undefined) return raw;
-            const merged = mergeProfile(raw, discovered, registry);
+            const merged = mergeProfile(raw, discovered, registry, ctx.cwd);
             if (!merged.ok) {
               profileFailures.set(raw, merged.error);
               return raw;
@@ -1922,7 +1975,8 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
 
         const checkout = ctx.cwd;
         const stillTrusted = (spec: TaskSpec) => {
-          if (!spec.projectProfile || (ctx.cwd === checkout && ctx.isProjectTrusted?.() === true)) return true;
+          if (!spec.projectProfile && !needsSkillTrust(spec, checkout)) return true;
+          if (ctx.cwd === checkout && ctx.isProjectTrusted?.() === true) return true;
           const task = progress.get(spec)!;
           task.status = 'error';
           task.doneAt = Date.now();

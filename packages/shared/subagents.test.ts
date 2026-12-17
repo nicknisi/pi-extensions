@@ -95,6 +95,26 @@ describe('createSharedSlots', () => {
 });
 
 describe('sweepRunArtifacts', () => {
+  it('scans past the fleet limit only for interrupted runs belonging to a requested owner', () => {
+    const root = tmpRoot();
+    const ns = 'scan';
+    for (let i = 0; i < 505; i++) writeArtifact(root, ns, { runId: String(i) });
+    const files = fs.readdirSync(path.join(root, ns));
+    const runId = files.at(-1)!.slice(0, -5);
+    const interrupted = {
+      status: 'aborted',
+      interrupted: true,
+      ownerSession: 'owner',
+      resume: { prompt: 'resume' },
+    } as const;
+    writeArtifact(root, ns, { ...interrupted, runId });
+    writeArtifact(root, ns, { ...interrupted, runId: 'other', ownerSession: 'other' });
+    writeArtifact(root, ns, { ...interrupted, runId: 'pending', verificationPending: true });
+    writeArtifact(root, ns, { ...interrupted, runId: 'missing', resume: undefined });
+    expect(readRunArtifacts(root)).toHaveLength(500);
+    expect(readRunArtifacts(root, { recovery: false, resumeOwner: 'owner' }).map((r) => r.runId)).toEqual([runId]);
+  });
+
   it('excludes a second process and the sweeper, then reclaims a crashed owner', () => {
     const root = tmpRoot();
     const file = writeArtifact(root, 'subagents', { runId: 'lease', endedAt: 1 });

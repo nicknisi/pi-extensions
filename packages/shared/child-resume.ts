@@ -94,12 +94,16 @@ export function transcriptCheckpoint(
         replies.length
     )
       return;
-    const hash = createHash('sha256').update(JSON.stringify(header) + '\n');
-    for (const entry of entries) hash.update(JSON.stringify(entry) + '\n');
-    return hash.digest('hex');
+    return nativeDigest(header, entries);
   } catch {
     return undefined;
   }
+}
+
+function nativeDigest(header: unknown, entries: readonly unknown[]) {
+  const hash = createHash('sha256').update(JSON.stringify(header) + '\n');
+  for (const entry of entries) hash.update(JSON.stringify(entry) + '\n');
+  return hash.digest('hex');
 }
 
 // Pi appends the continuation input before preparing its first request. Stage
@@ -109,17 +113,69 @@ export function stageTranscript(original: string, warn: (message: string) => voi
   if (!stat.isFile() || stat.size === 0n || stat.nlink !== 1n) throw new Error('Invalid saved child transcript');
   const file = `${original}.${randomUUID()}.pending`;
   fs.copyFileSync(original, file, fs.constants.COPYFILE_EXCL);
+  const staged = fs.lstatSync(file, { bigint: true });
+  let rollback: (() => void) | undefined;
   return {
     file,
-    accept(manager: SessionManager) {
+    accept(manager: SessionManager, checkpoint: string) {
+      const pending = fs.lstatSync(file, { bigint: true });
+      if (!pending.isFile() || pending.nlink !== 1n || pending.dev !== staged.dev || pending.ino !== staged.ino)
+        throw new Error('Pending child transcript replaced during resume');
       const current = fs.lstatSync(original, { bigint: true });
-      if (current.dev !== stat.dev || current.ino !== stat.ino || current.ctimeNs !== stat.ctimeNs) {
+      if (current.dev !== stat.dev || current.ino !== stat.ino || current.ctimeNs !== stat.ctimeNs)
         throw new Error('Child transcript changed during resume');
+      const bytes = fs.readFileSync(file);
+      const prior = fs.readFileSync(original);
+      const expected = nativeDigest(manager.getHeader(), manager.getEntries());
+      if (
+        manager.getSessionFile() !== file ||
+        !bytes.subarray(0, prior.length).equals(prior) ||
+        createHash('sha256').update(prior).digest('hex') !== checkpoint ||
+        createHash('sha256').update(bytes).digest('hex') !== expected
+      )
+        throw new Error('Child transcript changed during resume');
+
+      // Publish only the verified bytes, never a path still writable by a preflight hook.
+      const next = `${original}.${randomUUID()}.next`;
+      const backup = `${original}.${randomUUID()}.backup`;
+      try {
+        fs.writeFileSync(next, bytes, { mode: 0o600, flag: 'wx' });
+        const published = fs.lstatSync(next, { bigint: true });
+        fs.writeFileSync(backup, prior, { mode: 0o600, flag: 'wx' });
+        const latest = fs.lstatSync(original, { bigint: true });
+        if (latest.dev !== stat.dev || latest.ino !== stat.ino || latest.ctimeNs !== stat.ctimeNs)
+          throw new Error('Child transcript changed during resume');
+        fs.renameSync(next, original);
+        // A failed switch can still point the SDK at original. Restore after disposal,
+        // once even the SDK's synthetic error reply can no longer append there.
+        rollback = () => {
+          const now = fs.lstatSync(original, { bigint: true });
+          if (now.dev !== published.dev || now.ino !== published.ino) throw new Error('Replaced transcript');
+          fs.renameSync(backup, original);
+        };
+        manager.setSessionFile(original);
+        if (
+          manager.getSessionFile() !== original ||
+          nativeDigest(manager.getHeader(), manager.getEntries()) !== expected
+        )
+          throw new Error('Child transcript switch failed');
+        rollback = undefined;
+      } finally {
+        try {
+          fs.rmSync(next, { force: true });
+          if (!rollback) fs.rmSync(backup, { force: true });
+        } catch {
+          warn(`Could not clean up child transcript temporary files: ${original}`);
+        }
       }
-      fs.renameSync(file, original);
-      manager.setSessionFile(original);
+      this.discard();
     },
     discard() {
+      try {
+        rollback?.();
+      } catch {
+        warn(`Could not restore child transcript. Recover the backup alongside ${original}`);
+      }
       try {
         fs.rmSync(file, { force: true });
       } catch {

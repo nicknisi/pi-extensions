@@ -129,7 +129,8 @@ export function verifyWorktree(wt: Partial<Worktree>): boolean {
       !wt.identity ||
       !wt.baseCommit ||
       !validCommit(wt.baseCommit) ||
-      stamp(wt.path) !== wt.identity.root
+      stamp(wt.path) !== wt.identity.root ||
+      stamp(path.join(wt.path, '.git')) !== wt.identity.gitFile
     )
       return false;
     const id = inspect(wt.path);
@@ -151,18 +152,7 @@ export function removeCleanWorktree(wt: Partial<Worktree> & { path: string; repo
   try {
     const local = (...args: string[]) => run(wt.path, ['-c', 'core.fsmonitor=false', ...args]);
     if (local('rev-parse', 'HEAD') !== wt.baseCommit) return false;
-    // Without exclude rules this includes ignored files.
-    if (local('ls-files', '--others', '--directory', '-z')) return false;
-    if (local('diff-index', '--cached', '--name-only', 'HEAD', '--')) return false;
-    // A clean filter can normalize away a real edit. Compare raw bytes with
-    // ordinary stage-0 blobs; retain symlinks, gitlinks and hidden entries.
-    for (const entry of local('ls-files', '--stage', '-v', '-z').split('\0')) {
-      if (!entry) continue;
-      const match = /^H 100(?:644|755) ([a-f0-9]+) 0\t(.+)$/s.exec(entry);
-      if (!match || entry.includes('\ufffd')) return false;
-      const file = path.join(wt.path, match[2]!);
-      if (!fs.lstatSync(file).isFile() || digest(file, match[1]) !== match[1]) return false;
-    }
+    if (!unchangedFiles(wt.path)) return false;
     if (
       !verifyWorktree(wt) ||
       local('rev-parse', 'HEAD') !== wt.baseCommit ||
@@ -174,6 +164,29 @@ export function removeCleanWorktree(wt: Partial<Worktree> & { path: string; repo
   } catch {
     return false;
   }
+}
+
+function unchangedFiles(root: string): boolean {
+  const local = (...args: string[]) => run(root, ['-c', 'core.fsmonitor=false', ...args]);
+  // Without exclude rules this includes ignored files.
+  if (local('ls-files', '--others', '--directory', '-z')) return false;
+  if (local('diff-index', '--cached', '--name-only', 'HEAD', '--')) return false;
+  // A clean filter can normalize away a real edit. Compare raw bytes with
+  // ordinary stage-0 blobs; retain symlinks, gitlinks and hidden entries.
+  for (const entry of local('ls-files', '--stage', '-v', '-z').split('\0')) {
+    if (!entry) continue;
+    const match = /^H 100(?:644|755) ([a-f0-9]+) 0\t(.+)$/s.exec(entry);
+    if (!match || entry.includes('\ufffd')) return false;
+    const file = path.join(root, match[2]!);
+    const stat = fs.lstatSync(file);
+    if (
+      !stat.isFile() ||
+      Boolean(stat.mode & 0o100) !== entry.startsWith('H 100755') ||
+      digest(file, match[1]) !== match[1]
+    )
+      return false;
+  }
+  return true;
 }
 
 // inspect may itself have failed. Require reciprocal links to this repo, and
@@ -192,7 +205,7 @@ export function addWorktree(
   repoRoot: string,
   runId: string,
   { legacyPathLookup = true }: { legacyPathLookup?: boolean } = {},
-): Worktree | { error: string } {
+): Worktree | { error: string; retainedPath?: string } {
   const root = subagentsDir('worktrees') ?? path.join(agentDir(), 'subagent-worktrees');
   try {
     if (!runId || path.basename(runId) !== runId || runId === '.' || runId === '..')
@@ -219,12 +232,20 @@ export function addWorktree(
         if (stamp(wtPath) === owned && stamp(commonDir) === common) {
           // A post-checkout hook can fail after Git registered the worktree.
           if (!fs.existsSync(path.join(checkout, '.git'))) fs.rmdirSync(wtPath);
-          else if (linkedTo(checkout, commonDir) && stamp(wtPath) === owned)
-            git(['worktree', 'remove', '--force', checkout], repoRoot);
+          else if (
+            linkedTo(checkout, commonDir) &&
+            run(checkout, ['rev-parse', 'HEAD^{tree}']) === run(repoRoot, ['rev-parse', `${baseCommit}^{tree}`]) &&
+            unchangedFiles(checkout) &&
+            stamp(wtPath) === owned &&
+            linkedTo(checkout, commonDir)
+          )
+            git(['-c', 'core.fsmonitor=false', 'worktree', 'remove', checkout], repoRoot);
         }
       } catch {
         // Preserve the original setup error if ownership is uncertain or cleanup fails.
       }
+      // Keep the original error shape for standalone callers.
+      if (!legacyPathLookup && fs.existsSync(wtPath)) return { error: errorMessage(err), retainedPath: wtPath };
       throw err;
     }
     const wt = { path: wtPath, baseCommit, identity };
@@ -352,18 +373,21 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     // A later working version wins for partially staged paths. A path that
     // returned to the base, however, would disappear from the patch entirely.
     if (tree !== 'HEAD') {
-      const staged = local(
-        'diff-tree',
-        '-r',
-        '--name-only',
-        '-z',
-        '--no-renames',
-        '--ignore-submodules=none',
-        base,
-        tree,
-        '--',
-      );
-      if (staged.split('\0').some((file) => file && !exported.has(file)))
+      const changesFrom = (ref: string) =>
+        local(
+          'diff-tree',
+          '-r',
+          '--name-only',
+          '-z',
+          '--no-renames',
+          '--ignore-submodules=none',
+          ref,
+          tree,
+          '--',
+        ).split('\0');
+      // Only paths differing from both HEAD and the launch base can be index-only.
+      const absent = new Set(changesFrom(base).filter((file) => file && !exported.has(file)));
+      if (absent.size && changesFrom('HEAD').some((file) => absent.has(file)))
         throw new Error('Index-only changes require manual recovery');
     }
     local(
@@ -570,10 +594,23 @@ export async function captureVerifiedHandoff(
   worktree: Worktree,
   patchPath: string,
   check?: HandoffCheck,
+  authorizeCapture: () => boolean = () => true,
 ): Promise<Handoff & { verification: Verification }> {
+  const canCapture = () => {
+    try {
+      return authorizeCapture() === true;
+    } catch {
+      return false;
+    }
+  };
   const wt = { path: worktree.path, baseCommit: worktree.baseCommit, identity: { ...worktree.identity } };
-  const input = captureHandoff(wt, patchPath);
   const verification: Verification = { baseCommit: wt.baseCommit, outcome: 'not-run', verdict: 'unverified' };
+  const denied = () => {
+    delete verification.exportSha256;
+    return { status: '', patchPath: null, changedFiles: 0, error: 'Checkout authorization lost', verification };
+  };
+  if (!canCapture()) return denied();
+  const input = captureHandoff(wt, patchPath);
   if (input.patchPath && input.patchSha256) verification.inputSha256 = verification.exportSha256 = input.patchSha256;
   const command = check?.command;
   const sha = input.patchSha256;
@@ -594,7 +631,7 @@ export async function captureVerifiedHandoff(
     let fresh: boolean;
     try {
       fresh = preserveInput(patchPath, backup, sha);
-      if (verifyWorktree(wt) && !check.signal?.aborted) {
+      if (canCapture() && verifyWorktree(wt) && !check.signal?.aborted) {
         Object.assign(verification, await runCheck(wt.path, command, check).catch(() => ({ outcome: 'failed' })));
       }
       // Revalidate before overwriting the mutable handoff or advertising recovery.
@@ -602,6 +639,10 @@ export async function captureVerifiedHandoff(
     } catch (err) {
       delete verification.exportSha256;
       return { status: '', patchPath: null, changedFiles: 0, error: errorMessage(err), verification };
+    }
+    if (!canCapture()) {
+      verification.recoveryPath = backup;
+      return denied();
     }
     const result = capture(wt, patchPath, verification);
     if (result.patchPath && result.patchSha256) verification.exportSha256 = result.patchSha256;
@@ -616,7 +657,7 @@ export async function captureVerifiedHandoff(
     }
     const stillAllowed = verification.outcome === 'passed' && authorized();
     if (check.signal?.aborted) verification.outcome = 'cancelled';
-    else if (stillAllowed && result.patchPath && verifyWorktree(wt)) {
+    else if (stillAllowed && result.patchPath && canCapture() && verifyWorktree(wt)) {
       verification.verdict = input.patchSha256 === result.patchSha256 ? 'same-patch' : 'recheck-required';
     }
     return { ...result, verification };

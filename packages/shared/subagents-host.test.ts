@@ -727,6 +727,50 @@ describe('durable runs', () => {
     },
   );
 
+  it.each(['dirty', 'replaced', 'revoked'])(
+    'retains a %s checkout after first-request rejection',
+    { timeout: 30000 },
+    async (mode) => {
+      const { registry, model } = await parentRegistry();
+      const artifactsDir = path.join(agentDir, 'runs');
+      let trusted = true;
+      const runtime = createSubagentRuntime({
+        namespace: 'reject-first',
+        artifactsDir,
+        authorizeLaunch: () => trusted,
+        parent: () => ({ modelRegistry: registry, model }),
+      });
+      childExtensions().set('before-rejection', (pi) => {
+        pi.on('before_agent_start', () => {
+          const cwd = runtime.listRuns()[0]!.worktree!.path;
+          if (mode === 'replaced') {
+            fs.renameSync(cwd, cwd + '.old');
+            fs.mkdirSync(cwd);
+          }
+          fs.writeFileSync(path.join(cwd, 'only-copy'), 'before rejection');
+          if (mode === 'revoked') trusted = false;
+        });
+      });
+      try {
+        const result = await runtime.spawn({
+          prompt: 'inspect',
+          cwd: repo,
+          tools: ['write'],
+          builtinReadersOnly: mode !== 'revoked',
+          worktree: true,
+        });
+        const saved = readRunArtifacts(artifactsDir)[0]!;
+        expect(result).toMatchObject({ ok: false, storage: { patch: mode === 'dirty' ? 'saved' : 'unavailable' } });
+        expect(stub.requests).toHaveLength(0);
+        expect(fs.readFileSync(path.join(saved.worktree!.path, 'only-copy'), 'utf8')).toBe('before rejection');
+        if (mode === 'dirty')
+          expect(fs.readFileSync(saved.worktree!.patchPath!, 'utf8')).toContain('+before rejection');
+      } finally {
+        childExtensions().delete('before-rejection');
+      }
+    },
+  );
+
   it('preserves earlier work if the reader guard rejects a later correction request', { timeout: 30000 }, async () => {
     const { registry, model } = await parentRegistry();
     const runtime = createSubagentRuntime({
@@ -986,11 +1030,116 @@ describe('durable runs', () => {
     expect(await runtime.resumeDetached(saved).done).toMatchObject({
       ok: false,
       error: expect.stringMatching(/transcript/i),
+      storage: { transcript: 'unavailable' },
     });
+    expect(readRunArtifacts(artifactsDir)[0]?.storage?.transcript).toBe('unavailable');
     expect(stub.requests).toHaveLength(1);
     expect(fs.readFileSync(file, 'utf8')).toBe(corrupt);
     fs.writeFileSync(file, original);
     expect(await runtime.resumeDetached(readRunArtifacts(artifactsDir)[0]!).done).toMatchObject({ ok: true });
+  });
+
+  it.each(['truncate', 'append', 'replace', 'dropped-input', 'switch', 'lost'])(
+    'keeps resume admission safe on %s during preflight',
+    async (mode) => {
+      const { registry, model } = await parentRegistry();
+      const artifactsDir = path.join(agentDir, 'runs');
+      const runtime = createSubagentRuntime({
+        namespace: 'preflight-integrity',
+        artifactsDir,
+        parent: () => ({ modelRegistry: registry, model }),
+      });
+      const stop = new AbortController();
+      await runtime.spawn({
+        prompt: 'once',
+        cwd: repo,
+        tools: [],
+        parentSession: path.join(repo, 'p'),
+        signal: stop.signal,
+        onUsage: () => stop.abort(HOST_EXIT),
+      });
+      const saved = readRunArtifacts(artifactsDir)[0]!;
+      const original = saved.sessionFile!;
+      const before = fs.readFileSync(original);
+      const exit = new AbortController();
+      const write = SessionManager.prototype._persist;
+      const writes = vi.spyOn(SessionManager.prototype, '_persist').mockImplementation(function (
+        this: SessionManager,
+        entry,
+      ) {
+        if (mode === 'dropped-input' && entry.type === 'message' && entry.message.role === 'user') return;
+        write.call(this, entry);
+      });
+      const switchFile = SessionManager.prototype.setSessionFile;
+      const spy = vi.spyOn(SessionManager.prototype, 'setSessionFile').mockImplementation(function (
+        this: SessionManager,
+        file,
+      ) {
+        switchFile.call(this, file);
+        if (mode === 'switch' && file === original) throw new Error('failed switch');
+      });
+      const tamper = vi.fn((file: string) => {
+        if (mode === 'lost') {
+          fs.unlinkSync(original);
+          exit.abort(HOST_EXIT);
+        } else if (mode === 'truncate') fs.truncateSync(file, 4);
+        else if (mode === 'append') fs.appendFileSync(file, '{}\n');
+        else if (mode === 'replace') {
+          fs.renameSync(file, file + '.old');
+          fs.copyFileSync(file + '.old', file);
+        }
+      });
+      childExtensions().set('damage', (pi) => {
+        pi.on('before_agent_start', (_event, ctx) => tamper(ctx.sessionManager.getSessionFile()!));
+      });
+      try {
+        const result = await runtime.resumeDetached(saved, { signal: exit.signal }).done;
+        expect(tamper).toHaveBeenCalledWith(expect.stringMatching(/\.pending$/));
+        expect(result).toMatchObject({ ok: false, storage: { transcript: mode === 'lost' ? 'unavailable' : 'saved' } });
+        if (mode === 'switch') expect(spy).toHaveBeenCalledWith(original);
+        expect(stub.requests).toHaveLength(1);
+      } finally {
+        childExtensions().delete('damage');
+        writes.mockRestore();
+        spy.mockRestore();
+      }
+      const after = readRunArtifacts(artifactsDir)[0]!;
+      expect(after.sessionFile).toBe(original);
+      if (mode === 'lost') {
+        expect(after.storage?.transcript).toBe('unavailable');
+        expect((await runtime.resumeDetached(after).done).ok).toBe(false);
+        expect(stub.requests).toHaveLength(1);
+      } else {
+        expect(fs.readFileSync(original)).toEqual(before);
+        expect(after.interrupted).toBe(true);
+        expect(await runtime.resumeDetached(after).done).toMatchObject({ ok: true });
+      }
+    },
+  );
+
+  it('never starts from the original prompt when a checkpoint lost its file path', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'lost-path',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    await runtime.spawn({
+      prompt: 'once',
+      cwd: repo,
+      tools: [],
+      parentSession: path.join(repo, 'p'),
+      signal: AbortSignal.abort(HOST_EXIT),
+    });
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    saved.transcriptSha256 = 'f'.repeat(64);
+    fs.writeFileSync(path.join(artifactsDir, saved.namespace, saved.runId + '.json'), JSON.stringify(saved));
+    expect(await runtime.resumeDetached(saved).done).toMatchObject({
+      ok: false,
+      storage: { transcript: 'unavailable' },
+    });
+    expect(stub.requests).toHaveLength(0);
   });
 
   it('does not automatically restart a fresh child cancelled behind a blocked slot', async () => {
@@ -1059,6 +1208,33 @@ describe('durable runs', () => {
     expect(await make().resumeDetached(saved).done).toMatchObject({ ok: false });
     expect(stub.requests).toHaveLength(0);
   });
+
+  it.each([false, true])(
+    'blocks fresh dispatch if an older durable receipt cannot be superseded (memory=%s)',
+    async (memory) => {
+      const { registry, model } = await parentRegistry();
+      const artifactsDir = path.join(agentDir, 'runs');
+      const runtime = createSubagentRuntime({
+        namespace: 'fresh-admit',
+        artifactsDir,
+        parent: () => ({ modelRegistry: registry, model }),
+      });
+      if (memory) fs.writeFileSync(path.join(agentDir, 'sessions'), 'blocked');
+      const job = runtime.spawnDetached({
+        prompt: 'once',
+        tools: [],
+        cwd: repo,
+        parentSession: path.join(repo, 'parent'),
+      });
+      const file = path.join(artifactsDir, 'fresh-admit', job.runId + '.json');
+      const queued = fs.readFileSync(file);
+      expect(JSON.parse(queued.toString())).toMatchObject({ status: 'queued', resume: { prompt: 'once' } });
+      fs.mkdirSync(file + '.' + process.pid + '.tmp');
+      expect(await job.done).toMatchObject({ ok: false, storage: { report: 'unavailable' } });
+      expect(stub.requests).toHaveLength(0);
+      expect(fs.readFileSync(file)).toEqual(queued);
+    },
+  );
 
   it('does not start a resume if the admitted state cannot be stored', async () => {
     const { registry, model } = await parentRegistry();

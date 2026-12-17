@@ -84,7 +84,7 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
   SettingsManager: { inMemory: vi.fn(() => ({})) },
 }));
 
-import { ModelRuntime, resolveCliModel } from '@earendil-works/pi-coding-agent';
+import { DefaultResourceLoader, ModelRuntime, resolveCliModel } from '@earendil-works/pi-coding-agent';
 import { childExtensions, createSubagentRuntime, readRunArtifacts } from './subagents.js';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -360,23 +360,23 @@ describe('subagent runtime robustness', () => {
     it('does not discard a new edit made between patch capture and cancellation cleanup', async () => {
       const controller = new AbortController();
       harness.turns.push(async (_emit, _reply, aborted) => {
-        fs.writeFileSync(path.join(harness.loaderOptions[0].cwd, 'initial'), 'captured');
         controller.abort();
         await aborted;
       });
       const original = worktrees.captureVerifiedHandoff;
       const late = vi.spyOn(worktrees, 'captureVerifiedHandoff').mockImplementation(async (wt, file, check) => {
         const result = await original(wt, file, check);
+        expect(result).toMatchObject({ patchPath: null, changedFiles: 0 });
         fs.writeFileSync(path.join(wt.path, 'late'), 'only copy');
         return result;
       });
       try {
         const runtime = createSubagentRuntime({ namespace: 'cancel-late', artifactsDir: path.join(root, 'runs') });
         const result = await runtime.spawn({ prompt: 'work', cwd: repo, worktree: true, signal: controller.signal });
-        expect(result).toMatchObject({ ok: false, kind: 'aborted', storage: { patch: 'saved' } });
+        expect(result).toMatchObject({ ok: false, kind: 'aborted', storage: { patch: 'empty' } });
         const wt = runtime.listRuns()[0]!.worktree!;
         expect(fs.readFileSync(path.join(wt.path, 'late'), 'utf8')).toBe('only copy');
-        expect(fs.readFileSync(wt.patchPath!, 'utf8')).not.toContain('only copy');
+        expect(wt.patchPath).toBeUndefined();
       } finally {
         late.mockRestore();
       }
@@ -384,15 +384,24 @@ describe('subagent runtime robustness', () => {
 
     it('removes a clean cancelled checkout even without artifact storage', async () => {
       const runtime = createSubagentRuntime({ namespace: 'no-artifacts' });
-      expect(
-        await runtime.spawn({ cwd: repo, worktree: true, prompt: 'cancel', signal: AbortSignal.abort() }),
-      ).toMatchObject({ kind: 'aborted' });
+      const clean = new AbortController();
+      harness.turns.push(async (_emit, _reply, aborted) => {
+        expect(fs.existsSync(path.join(harness.loaderOptions[0].cwd, '.git'))).toBe(true);
+        clean.abort();
+        await aborted;
+      });
+      expect(await runtime.spawn({ cwd: repo, worktree: true, prompt: 'cancel', signal: clean.signal })).toMatchObject({
+        kind: 'aborted',
+      });
+      expect(harness.prompts).toEqual(['cancel']);
       expect(leftoverWorktrees()).toEqual([]);
       harness.loaderOptions = [];
       editThenHang();
       const stop = new AbortController();
       const dirty = runtime.spawn({ cwd: repo, worktree: true, prompt: 'edit', signal: stop.signal });
-      await vi.waitFor(() => expect(runtime.listRuns()[0]?.worktree?.path).toBeDefined());
+      await vi.waitFor(() =>
+        expect(fs.existsSync(path.join(runtime.listRuns()[0]?.worktree?.path ?? '', 'work.txt'))).toBe(true),
+      );
       stop.abort();
       await dirty;
       expect(leftoverWorktrees()).toHaveLength(1);
@@ -460,6 +469,28 @@ describe('subagent runtime robustness', () => {
       expect(execFileSync('git', ['show', ':in-index'], { cwd, encoding: 'utf8' })).toBe('only copy');
     });
 
+    it('skips capture and cleanup when a running child loses authorization', async () => {
+      let trusted = true;
+      const controller = new AbortController();
+      harness.turns.push(async (_emit, _reply, aborted) => {
+        const cwd = harness.loaderOptions[0].cwd;
+        execFileSync('git', ['config', 'filter.trace.clean', 'touch ran; cat'], { cwd });
+        fs.writeFileSync(path.join(cwd, '.gitattributes'), 'work filter=trace');
+        fs.writeFileSync(path.join(cwd, 'work'), 'only copy');
+        trusted = false;
+        controller.abort();
+        await aborted;
+      });
+      const artifactsDir = path.join(root, 'runs');
+      const runtime = createSubagentRuntime({ namespace: 'revoked', artifactsDir, authorizeLaunch: () => trusted });
+      expect(
+        await runtime.spawn({ prompt: 'edit', cwd: repo, worktree: true, signal: controller.signal }),
+      ).toMatchObject({ kind: 'aborted', storage: { patch: 'unavailable' } });
+      const wt = readRunArtifacts(artifactsDir)[0]!.worktree!;
+      expect(fs.readFileSync(path.join(wt.path, 'work'), 'utf8')).toBe('only copy');
+      expect(fs.existsSync(path.join(wt.path, 'ran'))).toBe(false);
+    });
+
     it('removes the worktree and marks the run failed for an unknown model', async () => {
       vi.mocked(resolveCliModel).mockReturnValueOnce({ error: 'Unknown model: nope' } as never);
       const runtime = createSubagentRuntime({ namespace: 'wt-model', artifactsDir: path.join(root, 'runs') });
@@ -470,6 +501,35 @@ describe('subagent runtime robustness', () => {
       expect(run).toMatchObject({ status: 'failed', worktree: undefined });
       const artifact = JSON.parse(fs.readFileSync(path.join(root, 'runs', 'wt-model', `${run.runId}.json`), 'utf8'));
       expect(artifact.status).toBe('failed');
+    });
+
+    it.each(['crash', 'cancel', 'revoke'])('keeps setup edits on loader %s without prompting', async (mode) => {
+      const controller = new AbortController();
+      const artifactsDir = path.join(root, 'runs');
+      let trusted = true;
+      const runtime = createSubagentRuntime({ namespace: 'loader', artifactsDir, authorizeLaunch: () => trusted });
+      const reload = vi.spyOn(DefaultResourceLoader.prototype, 'reload').mockImplementationOnce(async () => {
+        const cwd = harness.loaderOptions[0].cwd;
+        fs.writeFileSync(path.join(cwd, 'partial'), 'setup edit');
+        if (mode === 'cancel') controller.abort();
+        else if (mode === 'revoke') trusted = false;
+        else throw new Error('broken setup');
+      });
+      try {
+        const result = await runtime.spawn({ cwd: repo, prompt: 'test', worktree: true, signal: controller.signal });
+        expect(result).toMatchObject({
+          ok: false,
+          kind: mode === 'cancel' ? 'aborted' : 'crashed',
+          storage: { patch: mode === 'revoke' ? 'unavailable' : 'saved' },
+        });
+        expect(harness.prompts).toEqual([]);
+        const saved = readRunArtifacts(artifactsDir)[0]!;
+        expect(saved.status).toBe(mode === 'cancel' ? 'aborted' : 'failed');
+        expect(fs.readFileSync(path.join(saved.worktree!.path, 'partial'), 'utf8')).toBe('setup edit');
+        if (mode !== 'revoke') expect(fs.readFileSync(saved.worktree!.patchPath!, 'utf8')).toContain('+setup edit');
+      } finally {
+        reload.mockRestore();
+      }
     });
 
     it('removes the worktree and marks the run failed when session setup throws', async () => {
