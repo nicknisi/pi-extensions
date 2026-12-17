@@ -187,7 +187,7 @@ describe('session_shutdown → session_start relaunch', () => {
     expect(msg.content).toContain(`ran in ${projectA}`);
   });
 
-  it('rejects stale inputs after failed publication but accepts the next saved attempt from another session', async () => {
+  it.each([true, false])('blocks stale inputs after publish failure (same session: %s)', async (replace) => {
     const first = loadExtension();
     const other = loadExtension();
     const ctx = fakeCtx({ hasUI: false, cwd: tmp() });
@@ -208,7 +208,15 @@ describe('session_shutdown → session_start relaunch', () => {
     expect(ctx.notes.at(-1)).toContain('to save');
     expect(fs.existsSync(path.join(process.env.PI_CODING_AGENT_DIR!, 'workflows', 'unpublished.js'))).toBe(false);
     expect((await run(first, { relaunch })).content[0]!.text).toContain('No saved workflow attempt');
-    expect((await run(other, { relaunch, args: 'newer' })).details.status).toBe('completed');
+    if (replace) {
+      const script = `return 'replacement ' + args;`;
+      for (const partial of [{ script }, { args: 'newer' }]) {
+        expect((await run(first, { relaunch, ...partial })).content[0]!.text).toContain('No saved workflow attempt');
+      }
+      expect((await run(first, { relaunch, script, args: 'newer' })).content[0]!.text).toContain('replacement newer');
+    } else {
+      expect((await run(other, { relaunch, args: 'newer' })).details.status).toBe('completed');
+    }
     expect((await run(first, { relaunch })).content[0]!.text).toContain('newer');
     await run(other, { relaunch, args: 'latest' });
     expect((await run(first, { relaunch })).content[0]!.text).toContain('latest');

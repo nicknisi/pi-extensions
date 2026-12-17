@@ -398,7 +398,8 @@ function resolveRunRequest(
     const id = findWorkflowRun(runs, req.relaunch)?.id ?? req.relaunch;
     if (runs.get(id)?.status === 'running') return { error: `Workflow ${id} is still running; stop it first.` };
     const stored = readStoredRun(workflowRunsRoot(), id);
-    if (!stored || runs.get(id)?.staleAttemptId === (stored.attemptId ?? null)) {
+    const replacing = req.script != null && req.args !== undefined;
+    if (!stored || (!replacing && runs.get(id)?.staleAttemptId === (stored.attemptId ?? null))) {
       return { error: `No saved workflow attempt matching '${req.relaunch}' to relaunch.` };
     }
     const runCwd = relaunchCwd(stored);

@@ -14,7 +14,6 @@ import { HOST_EXIT, pidAlive } from '@nicknisi/pi-shared';
 import {
   createReplay,
   createRunGate,
-  readStaticMeta,
   runScript,
   type AgentState,
   type EngineAskFn,
@@ -195,10 +194,15 @@ function claimWriter(dir: string): () => void {
       const markers = fs.readdirSync(lock);
       const marker = markers[0];
       const pid = marker?.match(/^(\d+)-[\da-f-]{36}$/)?.[1];
-      if (!marker || markers.length !== 1 || !pid || pidAlive(Number(pid))) {
-        throw new Error(`Workflow ${path.basename(dir)} is already running.`);
+      if (marker) {
+        if (markers.length !== 1 || !pid || pidAlive(Number(pid))) {
+          throw new Error(`Workflow ${path.basename(dir)} is already running.`);
+        }
+        fs.unlinkSync(path.join(lock, marker));
       }
-      fs.unlinkSync(path.join(lock, marker));
+      // Windows cannot rename over an empty directory. Never remove recursively:
+      // a competing claimant publishes its marker and directory together.
+      fs.rmdirSync(lock);
       fs.renameSync(temp, lock);
     }
   } catch (error) {
@@ -217,7 +221,10 @@ function claimWriter(dir: string): () => void {
 
 function interrupted(dir: string, stored: StoredRun, ownerSession: string): boolean {
   if (stored.ownerSession !== ownerSession) return false;
-  if (stored.attemptId && fs.existsSync(path.join(dir, `settled-${stored.attemptId}`))) return false;
+  if (stored.attemptId) {
+    if (fs.existsSync(path.join(dir, `settled-${stored.attemptId}`))) return false;
+    if (fs.existsSync(path.join(dir, `interrupted-${stored.attemptId}`))) return true;
+  }
   return (
     stored.interrupted === true ||
     (stored.status === 'running' && typeof stored.hostPid === 'number' && !pidAlive(stored.hostPid))
@@ -383,9 +390,7 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
   if (sameInput) {
     const rows = parseJournal(raw).sort((a, b) => a.seq - b.seq);
     const allowLegacy =
-      (!previous.attemptId || hashes.get(0)?.startsWith('legacy:')) &&
-      previous.meta?.requiresJournal !== true &&
-      readStaticMeta(opts.script)?.requiresJournal !== true;
+      (!previous.attemptId || hashes.get(0)?.startsWith('legacy:')) && previous.meta?.requiresJournal !== true;
     for (const row of rows) {
       if (row.seq !== prior.length || row.result.ok !== true) break;
       const hash = hashRow(JSON.stringify(row));
@@ -448,7 +453,7 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
   }
 
   function evidence(): JournalEntry[] {
-    // An append can recreate a missing journal. Verify all settled calls,
+    // An append can recreate a missing journal. Verify all started calls,
     // including replays, but not rows this attempt never reached.
     const saved = readHashes(checksumFile);
     const journal = readJournal(dir)
@@ -456,6 +461,7 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
       .sort((a, b) => a.seq - b.seq);
     if (
       journalFailed ||
+      journalHashes.size !== run.agents.length ||
       journal.length !== journalHashes.size ||
       journal.some(
         (row) =>
@@ -466,7 +472,8 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
     }
     return journal;
   }
-  return { replayId, replay: createReplay(prior, record, invalidate), evidence };
+  const legacy = hashes.get(0)?.startsWith('legacy:');
+  return { replayId, replay: createReplay(prior, record, invalidate, legacy), evidence };
 }
 
 function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, dir: string): WorkflowRun {
@@ -656,13 +663,12 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
       }
       run.endedAt = Date.now();
       if (!persist()) {
-        if (!run.interrupted) {
-          // A stale running record is still useful for explicit retries, but isn't a crash.
-          try {
-            fs.writeFileSync(path.join(dir, `settled-${attemptId}`), '');
-          } catch {
-            // Best effort if the entire directory is unwritable.
-          }
+        // A session reload can leave the host pid alive after HOST_EXIT.
+        const marker = run.interrupted ? 'interrupted' : 'settled';
+        try {
+          fs.writeFileSync(path.join(dir, `${marker}-${attemptId}`), '');
+        } catch {
+          // Best effort if the entire directory is unwritable.
         }
         if (run.meta?.requiresJournal === true && run.status === 'completed') {
           run.status = 'failed';

@@ -199,7 +199,7 @@ export interface JournalEntry {
  * the first mismatch, failure, or gap — and every agent after it — runs again.
  */
 export interface Replay {
-  take(seq: number, key: string): EngineSpawnOk | undefined;
+  take(seq: number, key: string, requireVerified?: boolean): EngineSpawnOk | undefined;
   record(entry: JournalEntry): void;
 }
 
@@ -207,15 +207,17 @@ export function createReplay(
   prior: JournalEntry[],
   record: (entry: JournalEntry) => void = () => {},
   invalidate?: (seq: number) => void,
+  legacy = false,
 ): Replay {
   const bySeq = new Map(prior.map((e) => [e.seq, e]));
   let mode: 'matching' | 'blocked' | 'fresh' = 'matching';
   let matched = 0;
   return {
-    take(seq, key) {
+    take(seq, key, requireVerified) {
+      if (legacy && requireVerified && matched) throw new Error('Unchecked legacy workflow journal');
       if (mode === 'blocked') throw new Error('Could not invalidate workflow replay');
       if (mode === 'fresh') return undefined;
-      const entry = bySeq.get(seq);
+      const entry = legacy && requireVerified ? undefined : bySeq.get(seq);
       if (seq === matched && entry?.key === key && entry.result.ok) {
         matched++;
         return entry.result;
@@ -362,7 +364,8 @@ export async function runScript(opts: RunScriptOptions): Promise<RunScriptResult
     };
     // Replay lookup must run before the first await so it happens in start order.
     const key = opts.replay ? agentKey(spawnOpts) : '';
-    const cached = opts.replay?.take(seq, key);
+    // A dynamic declaration may run after an await, even after this call.
+    const cached = opts.replay?.take(seq, key, compiled.metaPending || compiled.meta?.requiresJournal === true);
 
     let attempt: AbortController | undefined;
     let stopped = false;
@@ -522,6 +525,8 @@ export type CompiledFn = (
 export interface CompiledScript {
   /** The script's `meta` export: its static initializer, or the value a run of `fn` assigned. */
   meta: ScriptMeta | undefined;
+  /** A declared initializer has not yet supplied its runtime value. */
+  readonly metaPending: boolean;
   /** Invoke to run the script; spawn-backed globals must be supplied. */
   fn: CompiledFn;
 }
@@ -567,10 +572,15 @@ export function compileScript(script: string): CompiledScript {
 
   // `meta` is a getter so a caller that runs `fn` sees the real run's meta
   // (e.g. meta derived from `args`, which the static read cannot evaluate).
-  return Object.defineProperty({ fn }, 'meta', {
-    get: () => metaHolder.value ?? staticMeta,
-    enumerable: true,
-  }) as CompiledScript;
+  return {
+    fn,
+    get meta() {
+      return metaHolder.value ?? staticMeta;
+    },
+    get metaPending() {
+      return stripped !== script && metaHolder.value === undefined;
+    },
+  };
 }
 
 /** Longest meta initializer we try to parse, and the evaluation time cap. */

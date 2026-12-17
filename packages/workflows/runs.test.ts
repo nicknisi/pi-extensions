@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { HOST_EXIT } from '@nicknisi/pi-shared';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createReplay, type EngineSpawnFn, type EngineSpawnResult } from './engine.js';
 import {
   findInterruptedRuns,
@@ -13,6 +13,18 @@ import {
   sweepWorkflowRuns,
   type WorkflowRuns,
 } from './runs.js';
+
+// Windows refuses to rename a directory over even an empty directory.
+vi.mock('node:fs', async (load) => {
+  const real = await load<typeof fs>();
+  return {
+    ...real,
+    renameSync(from: fs.PathLike, to: fs.PathLike) {
+      if (String(to).endsWith('.lock') && real.existsSync(to)) throw new Error('Destination exists');
+      real.renameSync(from, to);
+    },
+  };
+});
 
 const roots: string[] = [];
 function tmpRoot(): string {
@@ -129,6 +141,27 @@ return await agent('evidence');`,
     },
   );
 
+  it('fails required evidence when a caught spawn rejection leaves a missing call', async () => {
+    const run = startRun(new Map(), {
+      root: tmpRoot(),
+      label: 'missing',
+      cwd: '.',
+      args: {},
+      script: `export const meta = { requiresJournal: true };
+        try { await agent('missing'); } catch {}
+        return await agent('present');`,
+      spawn:
+        () =>
+        async ({ prompt }) => {
+          if (prompt === 'missing') throw new Error('spawn rejected');
+          return ok(prompt);
+        },
+    });
+    await run.done;
+    expect(run.status).toBe('failed');
+    expect(run.summary).toMatch(/journal/);
+  });
+
   it('uses runtime opt-out even when the static initializer requires a journal', async () => {
     const run = startRun(new Map(), {
       root: tmpRoot(),
@@ -223,6 +256,37 @@ return await agent('x');`,
     await required.done;
     expect(required.status).toBe('completed');
     expect(calls).toEqual(['list files']);
+  });
+
+  it.each([
+    { required: true, pending: false },
+    { required: true, pending: true },
+    { required: false, pending: false },
+  ])('checks runtime journal policy before legacy replay: %o', async ({ required, pending }) => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'legacy',
+      cwd: '.',
+      args: { required },
+      script: `return await agent('first');`,
+      spawn: () => recordingSpawn(calls),
+    };
+    const first = startRun(new Map(), { ...opts, spawn: () => async () => ok('unchecked') });
+    await first.done;
+    fs.writeFileSync(path.join(first.dir, 'run.json'), JSON.stringify({ id: first.id, args: opts.args }));
+    fs.writeFileSync(path.join(first.dir, 'script.js'), opts.script);
+    fs.rmSync(path.join(first.dir, 'journal.sha256'));
+    const next = startRun(new Map(), {
+      ...opts,
+      relaunch: first.id,
+      script: `const early = ${pending} && await agent('first');
+        await Promise.resolve(); export const meta = { requiresJournal: args.required };
+        return await agent(early || await agent('first'));`,
+    });
+    await next.done;
+    expect(calls).toEqual(required ? ['first', 'did first'] : ['unchecked']);
+    expect(next.status).toBe('completed');
   });
 
   it.each(['key', 'row', 'input'])('cannot resurrect a stale suffix after repairing a changed %s', async (change) => {
@@ -347,6 +411,21 @@ return await agent('x');`,
     expect(() => startRun(new Map(), resume)).toThrow(/changed/);
     const latest = readStoredRun(opts.root, first.id)!;
     expect(() => startRun(new Map(), { ...resume, expectedAttempt: latest.attemptId })).toThrow(/changed/);
+  });
+
+  it('recovers an empty lock left after a dead marker was removed', async () => {
+    const opts = {
+      root: tmpRoot(),
+      label: 'test',
+      cwd: '.',
+      args: {},
+      script: 'return 1;',
+      spawn: () => recordingSpawn([]),
+    };
+    const first = startRun(new Map(), opts);
+    await first.done;
+    fs.mkdirSync(`${first.dir}.lock`);
+    await startRun(new Map(), { ...opts, relaunch: first.id }).done;
   });
 
   it('rejects a second writer without replacing the running attempt', async () => {
@@ -782,6 +861,31 @@ describe('interrupted runs', () => {
     expect(findInterruptedRuns(root, OWNER)).toEqual([]);
     again.controller.abort();
     await again.done;
+  });
+
+  it('recovers HOST_EXIT in the same process after a failed final metadata write', async () => {
+    const root = tmpRoot();
+    const run = start(root, new Map(), []);
+    const blocker = path.join(run.dir, `run.json.${process.pid}.tmp`);
+    fs.mkdirSync(blocker);
+    run.controller.abort(HOST_EXIT);
+    await run.done;
+    fs.rmdirSync(blocker);
+    expect(findInterruptedRuns(root, OWNER)).toEqual([run.id]);
+    const resumed = startRun(new Map(), {
+      root,
+      label: 'resume',
+      cwd: '.',
+      args: {},
+      script: 'return 1;',
+      spawn: () => recordingSpawn([]),
+      relaunch: run.id,
+      ownerSession: OWNER,
+      automatic: true,
+      expectedAttempt: run.attemptId,
+    });
+    await resumed.done;
+    expect(findInterruptedRuns(root, OWNER)).toEqual([]);
   });
 
   it('a plain stop is not interrupted', async () => {
