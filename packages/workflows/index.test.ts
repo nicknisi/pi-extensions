@@ -186,6 +186,30 @@ describe('session_shutdown → session_start relaunch', () => {
     expect(msg.content).toContain(`ran in ${projectA}`);
   });
 
+  it('rejects stale inputs after failed publication but accepts the next saved attempt from another session', async () => {
+    const first = loadExtension();
+    const other = loadExtension();
+    const ctx = fakeCtx({ hasUI: false, cwd: tmp() });
+    const run = (ext: ReturnType<typeof loadExtension>, params: Record<string, unknown>) =>
+      ext.tool.execute('t', { action: 'run', ...params }, undefined, undefined, ctx);
+    const initial = await run(first, { script: 'return args;', args: 'old' });
+    const relaunch = initial.details.id as string;
+    const blocker = path.join(subagentsRoot, 'workflow-runs', relaunch, `run.json.${process.pid}.tmp`);
+    fs.mkdirSync(blocker);
+    const failed = await run(first, {
+      relaunch,
+      script: 'export const meta = { requiresJournal: true }; return args;',
+      args: 'unpublished',
+    });
+    expect(failed.details.status).toBe('failed');
+    fs.rmdirSync(blocker);
+    expect((await run(first, { relaunch })).content[0]!.text).toContain('No saved workflow attempt');
+    expect((await run(other, { relaunch, args: 'newer' })).details.status).toBe('completed');
+    expect((await run(first, { relaunch })).content[0]!.text).toContain('newer');
+    await run(other, { relaunch, args: 'latest' });
+    expect((await run(first, { relaunch })).content[0]!.text).toContain('latest');
+  });
+
   it('refuses to relaunch a run whose directory is gone', async () => {
     const projectA = tmp();
     const ext = loadExtension();

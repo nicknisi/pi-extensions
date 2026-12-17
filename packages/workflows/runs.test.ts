@@ -120,6 +120,27 @@ return await agent('evidence');`,
     },
   );
 
+  it('uses runtime opt-out even when the static initializer requires a journal', async () => {
+    const run = startRun(new Map(), {
+      root: tmpRoot(),
+      label: 'dynamic',
+      cwd: '/tmp',
+      args: {},
+      script: `await Promise.resolve();
+export const meta = { requiresJournal: typeof args === 'undefined' };
+return await agent('x');`,
+      spawn: () => async () => {
+        const file = path.join(run.dir, 'journal.jsonl');
+        fs.rmSync(file);
+        fs.mkdirSync(file);
+        return ok('done');
+      },
+    });
+    await run.done;
+    expect(run.status).toBe('completed');
+    expect(run.summary).toBe('done');
+  });
+
   it('does not suggest relaunch with a previous attempt’s arguments after all metadata writes fail', async () => {
     const root = tmpRoot();
     const opts = {
@@ -132,11 +153,81 @@ return await agent('evidence');`,
     const old = startRun(new Map(), { ...opts, args: { draft: 'old' } });
     await old.done;
     fs.mkdirSync(path.join(old.dir, `run.json.${process.pid}.tmp`));
-    const next = startRun(new Map(), { ...opts, relaunch: old.id, args: { draft: 'replacement' } });
+    const next = startRun(new Map(), {
+      ...opts,
+      relaunch: old.id,
+      args: { draft: 'replacement' },
+      script: `export const meta = { requiresJournal: true }; return await agent('new ' + args.draft);`,
+    });
     await next.done;
     expect(next.status).toBe('failed');
     expect(readStoredRun(root, next.id)?.args).toEqual({ draft: 'old' });
     expect(formatRunResult(next)).not.toContain('Relaunch with');
+    fs.rmdirSync(path.join(old.dir, `run.json.${process.pid}.tmp`));
+    const saved = readStoredRun(root, old.id)!;
+    const restarted = startRun(new Map(), { ...opts, script: saved.script, args: saved.args, relaunch: old.id });
+    await restarted.done;
+    expect(restarted.summary).toBe('did old');
+    expect(restarted.agents[0]?.status).toBe('cached');
+  });
+
+  it('keeps completed legacy calls on an unchanged relaunch', async () => {
+    const root = tmpRoot();
+    const old = startRun(new Map(), {
+      root,
+      script: SCRIPT,
+      args: {},
+      cwd: '/tmp',
+      label: 'demo',
+      spawn: () => recordingSpawn([]),
+    });
+    await old.done;
+    const file = path.join(old.dir, 'run.json');
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    delete stored.attemptId;
+    delete stored.script;
+    fs.writeFileSync(file, JSON.stringify(stored));
+    fs.writeFileSync(path.join(old.dir, 'script.js'), SCRIPT);
+    fs.rmSync(path.join(old.dir, 'journal.sha256'));
+    const calls: string[] = [];
+    const again = startRun(new Map(), {
+      root,
+      relaunch: old.id,
+      script: SCRIPT,
+      args: {},
+      cwd: '/tmp',
+      label: 'demo',
+      spawn: () => recordingSpawn(calls),
+    });
+    await again.done;
+    expect(again.status).toBe('completed');
+    expect(calls).toEqual([]);
+  });
+
+  it('reads legacy script.js until the first successful replacement publication', async () => {
+    const root = tmpRoot();
+    const id = 'wf-abcdef12';
+    const dir = path.join(root, id);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'script.js'), 'return args;');
+    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ id, args: 'old', status: 'failed' }));
+    expect(readStoredRun(root, id)).toMatchObject({ script: 'return args;', args: 'old' });
+    const opts = {
+      root,
+      relaunch: id,
+      script: 'return args + 1;',
+      args: 2,
+      label: 'edited',
+      cwd: '/tmp',
+      spawn: () => recordingSpawn([]),
+    };
+    const blocker = path.join(dir, `run.json.${process.pid}.tmp`);
+    fs.mkdirSync(blocker);
+    await startRun(new Map(), opts).done;
+    expect(readStoredRun(root, id)).toMatchObject({ script: 'return args;', args: 'old' });
+    fs.rmdirSync(blocker);
+    await startRun(new Map(), opts).done;
+    expect(readStoredRun(root, id)).toMatchObject({ script: opts.script, args: 2 });
   });
 
   it('rejects a valid replacement journal row with the same sequence and key', async () => {
@@ -163,6 +254,53 @@ return await agent('evidence');`,
     expect(readJournal(run.dir).map((r) => r.result.text)).toEqual(['replacement', 'two']);
     expect(run.status).toBe('failed');
     expect(run.summary).toMatch(/journal/);
+    const root = path.dirname(run.dir);
+    const { script } = readStoredRun(root, run.id)!;
+    const prompts: string[] = [];
+    const retry = startRun(new Map(), {
+      root,
+      script,
+      args: {},
+      cwd: '/tmp',
+      label: 'draft',
+      relaunch: run.id,
+      spawn: () => recordingSpawn(prompts),
+    });
+    await retry.done;
+    expect(prompts).toEqual(['one', 'two']);
+    expect(retry.status).toBe('completed');
+  });
+
+  it.each(['journal', 'args'])('does not reuse a successful approval after changing saved %s', async (change) => {
+    const root = tmpRoot();
+    const opts = {
+      root,
+      script: `export const meta = { requiresJournal: true }; return await agent('review');`,
+      args: 'original',
+      cwd: '/tmp',
+      label: 'review',
+    };
+    const first = startRun(new Map(), { ...opts, spawn: () => async () => ok('approved') });
+    await first.done;
+    if (change === 'journal') {
+      const [row] = readJournal(first.dir);
+      fs.writeFileSync(
+        path.join(first.dir, 'journal.jsonl'),
+        JSON.stringify({ ...row, result: ok('substitution') }) + '\n',
+      );
+    } else {
+      const file = path.join(first.dir, 'run.json');
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), args: 'replacement' }));
+    }
+    const saved = readStoredRun(root, first.id)!;
+    const retry = startRun(new Map(), {
+      ...opts,
+      args: saved.args,
+      relaunch: first.id,
+      spawn: () => async () => ok('fresh review'),
+    });
+    await retry.done;
+    expect(retry.summary).toBe('fresh review');
   });
 
   it('keeps the original nested inputs when a script mutates args', async () => {
@@ -191,6 +329,7 @@ return {evidenceFile:null};`,
     const run = startRun(new Map(), {
       root,
       label: 'evidence',
+      ownerSession: 'owner',
       cwd: '/tmp',
       args: {},
       script: `export const meta = { requiresJournal: true };
@@ -205,6 +344,22 @@ return await agent('draft');`,
     expect(run.summary).toMatch(/metadata/);
     expect(readStoredRun(root, run.id)).toBeDefined();
     expect(formatRunResult(run)).toContain(`relaunch=${run.id}`);
+    const file = path.join(run.dir, 'run.json');
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), hostPid: 999999999 }));
+    expect(findInterruptedRuns(root, 'owner')).toEqual([]);
+    fs.rmdirSync(path.join(run.dir, `run.json.${process.pid}.tmp`));
+    const saved = readStoredRun(root, run.id)!;
+    const retry = startRun(new Map(), {
+      root,
+      label: saved.label,
+      cwd: '/tmp',
+      args: saved.args,
+      script: saved.script,
+      relaunch: run.id,
+      spawn: () => recordingSpawn([]),
+    });
+    await retry.done;
+    expect(retry.summary).toBe('done');
   });
 
   it('relaunch replays completed agents and re-runs only failed ones and those after them', async () => {

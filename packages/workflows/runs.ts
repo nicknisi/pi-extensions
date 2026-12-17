@@ -2,7 +2,7 @@
  * Workflow runs: ids, background execution, the per-session registry the
  * progress view reads, and the on-disk journal that makes a run relaunchable.
  *
- * Layout: <root>/<wf-id>/{script.js, run.json, journal.jsonl}. The journal
+ * Layout: <root>/<wf-id>/{run.json, journal.jsonl, journal.sha256}. The journal
  * holds one line per settled agent (start order, replay key, result); a
  * relaunch replays it through engine.createReplay.
  */
@@ -29,6 +29,8 @@ export type WorkflowStatus = 'running' | 'completed' | 'failed' | 'stopped';
 export interface WorkflowRun {
   id: string;
   attemptId: string;
+  /** The specific saved attempt left behind by a failed publication (null for legacy runs). */
+  staleAttemptId?: string | null;
   label: string;
   status: WorkflowStatus;
   meta?: ScriptMeta | undefined;
@@ -55,6 +57,7 @@ export type WorkflowRuns = Map<string, WorkflowRun>;
 interface StoredRun {
   id: string;
   attemptId?: string;
+  script?: string;
   label: string;
   args?: unknown;
   /** Directory the run's agents work in; a relaunch runs there too. Absent in runs saved before 0.7.5. */
@@ -126,7 +129,7 @@ export function readStoredRun(
     const dir = path.join(root, id);
     const stored = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8')) as StoredRun;
     if (attemptId && stored.attemptId !== attemptId) return undefined;
-    return { ...stored, script: fs.readFileSync(path.join(dir, 'script.js'), 'utf8') };
+    return { ...stored, script: stored.script ?? fs.readFileSync(path.join(dir, 'script.js'), 'utf8') };
   } catch {
     return undefined;
   }
@@ -153,6 +156,20 @@ export function readJournal(dir: string): JournalEntry[] {
   return [...bySeq.values()];
 }
 
+/** Keep checksums independent of the result file. Never bless a replacement by hashing it anew on replay. */
+function verifiedJournal(dir: string, hashRow: (row: string) => string): JournalEntry[] {
+  const hashes = new Map<number, string>();
+  try {
+    for (const line of fs.readFileSync(path.join(dir, 'journal.sha256'), 'utf8').split('\n')) {
+      const [seq, hash] = line.split(' ');
+      if (hash) hashes.set(Number(seq), hash);
+    }
+  } catch {
+    return [];
+  }
+  return readJournal(dir).filter((row) => hashes.get(row.seq) === hashRow(JSON.stringify(row)));
+}
+
 /**
  * Ids of runs `ownerSession` owns that pi cut off: stopped with HOST_EXIT, or
  * still `running` under a host pid that is gone (a crash). Relaunching them
@@ -175,6 +192,7 @@ export function findInterruptedRuns(root: string, ownerSession: string): string[
       continue;
     }
     if (stored.ownerSession !== ownerSession) continue;
+    if (stored.attemptId && fs.existsSync(path.join(root, name, `settled-${stored.attemptId}`))) continue;
     const crashed =
       stored.status === 'running' &&
       typeof stored.hostPid === 'number' &&
@@ -277,16 +295,33 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
   const id = opts.relaunch ?? newRunId();
   const dir = path.join(opts.root, id);
   fs.mkdirSync(dir, { recursive: true });
-  const prior = opts.relaunch ? readJournal(dir) : [];
+  const previous = opts.relaunch ? readStoredRun(opts.root, id) : undefined;
+  const attemptId = randomUUID();
   const journalFile = path.join(dir, 'journal.jsonl');
-  // A script may declare requiresJournal only after its first await.
+  const checksumFile = path.join(dir, 'journal.sha256');
+  // Edited scripts may replay matching calls, but not across different inputs or directories.
+  const inputs = createHash('sha256')
+    .update(JSON.stringify({ args: inputArgs, cwd: opts.cwd }))
+    .digest('hex');
+  const hashFor = (attempt: string) => (row: string) =>
+    createHash('sha256').update(attempt).update(inputs).update(row).digest('hex');
+  // Legacy workflows can have side effects. Don't repeat a completed call
+  // during an upgrade, or import unchecked rows into a new review.
+  let prior: JournalEntry[] = [];
+  if (previous?.attemptId) prior = verifiedJournal(dir, hashFor(previous.attemptId));
+  else if (
+    previous &&
+    previous.script === opts.script &&
+    previous.meta?.requiresJournal !== true &&
+    (!previous.cwd || previous.cwd === opts.cwd) &&
+    JSON.stringify(previous.args) === JSON.stringify(inputArgs)
+  ) {
+    prior = readJournal(dir);
+  }
+  const hashRow = hashFor(attemptId);
   const journalHashes = new Map<number, string>();
-  const hashRow = (row: string) => createHash('sha256').update(row).digest('hex');
   let journalFailed = false;
-  fs.writeFileSync(path.join(dir, 'script.js'), opts.script);
-  // Keep the prior entries: a relaunch that fails or stops early must not
-  // lose the saved results it never reached. Later lines for a seq win.
-  fs.writeFileSync(journalFile, prior.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+  let published = false;
 
   const controller = new AbortController();
   const gate = createRunGate();
@@ -307,7 +342,7 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
 
   const run: WorkflowRun = {
     id,
-    attemptId: randomUUID(),
+    attemptId,
     label: opts.label,
     status: 'running',
     gate,
@@ -330,6 +365,7 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
     const stored: StoredRun = {
       id,
       attemptId: run.attemptId,
+      script: opts.script,
       label: run.label,
       args: inputArgs,
       cwd: opts.cwd,
@@ -344,10 +380,24 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
     };
     try {
       writeJson(path.join(dir, 'run.json'), stored);
-      return true;
     } catch {
       return false;
     }
+    if (!published) {
+      published = true;
+      // Don't replace the previous journal until the new script and args are published.
+      // Keep verified rows even if this attempt stops before reaching them.
+      try {
+        fs.writeFileSync(journalFile, prior.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+        fs.writeFileSync(
+          checksumFile,
+          prior.map((entry) => `${entry.seq} ${hashRow(JSON.stringify(entry))}\n`).join(''),
+        );
+      } catch {
+        journalFailed = true;
+      }
+    }
+    return true;
   };
   persist();
   runs.set(id, run);
@@ -396,11 +446,14 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
         if (closed) return;
         try {
           const row = JSON.stringify(entry);
+          if (!published) throw new Error('Unpublished attempt');
+          const hash = hashRow(row);
           fs.appendFileSync(journalFile, row + '\n');
-          journalHashes.set(entry.seq, hashRow(row));
+          fs.appendFileSync(checksumFile, `${entry.seq} ${hash}\n`);
+          journalHashes.set(entry.seq, hash);
         } catch {
+          // Static metadata can disagree with the runtime declaration after an await.
           journalFailed = true;
-          if (run.meta?.requiresJournal === true) throw new Error('Could not save required workflow journal evidence.');
         }
         changed();
       }),
@@ -431,7 +484,7 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
       if (run.meta?.requiresJournal === true) {
         // An append can recreate a missing journal. Check only this attempt's
         // settled rows, including replays, not untouched rows from an older run.
-        const journal = readJournal(dir).filter((row) => journalHashes.has(row.seq));
+        const journal = verifiedJournal(dir, hashRow).filter((row) => journalHashes.has(row.seq));
         if (
           journalFailed ||
           journal.length !== journalHashes.size ||
@@ -471,9 +524,20 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
         if (a.status === 'running' || a.status === 'waiting') a.stop();
       }
       run.endedAt = Date.now();
-      if (!persist() && run.meta?.requiresJournal === true && run.status === 'completed') {
-        run.status = 'failed';
-        run.summary = 'Could not save required workflow metadata (run.json).';
+      if (!persist()) {
+        if (!published && previous) run.staleAttemptId = previous.attemptId ?? null;
+        if (published && !run.interrupted) {
+          // A stale running record is still useful for explicit retries, but isn't a crash.
+          try {
+            fs.writeFileSync(path.join(dir, `settled-${attemptId}`), '');
+          } catch {
+            // Best effort if the entire directory is unwritable.
+          }
+        }
+        if (run.meta?.requiresJournal === true && run.status === 'completed') {
+          run.status = 'failed';
+          run.summary = 'Could not save required workflow metadata (run.json).';
+        }
       }
       changed();
     });
