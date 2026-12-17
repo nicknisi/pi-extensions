@@ -127,7 +127,9 @@ describe('recordPatchDecision', () => {
     fs.utimesSync(patchPath, 3, 3);
     expect(selectPendingPatches(files, new Map(), decisions)).toHaveLength(1);
     const failed = artifact('run');
-    failed.worktree!.baseCommit = 'a'.repeat(40);
+    failed.worktree!.exportFailed = true;
+    expect(selectPendingPatches(files, new Map([['run', failed]]), decisions)).toHaveLength(0);
+    failed.worktree = { path: '/wt/run', baseCommit: 'a'.repeat(40) };
     expect(selectPendingPatches(files, new Map([['run', failed]]), decisions)).toHaveLength(0);
   });
 

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -5,6 +6,7 @@ import { ModelRegistry, ModelRuntime, type ExtensionAPI } from '@earendil-works/
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readRunArtifacts } from '@nicknisi/pi-shared';
 import subagents, { type SubagentsOptions } from './index.js';
+import { loadPatchState, patchDecisionKey } from './patch-staging.js';
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 interface Tool {
@@ -48,7 +50,7 @@ function loadExtension(options?: SubagentsOptions) {
   const handlers = new Map<string, Handler[]>();
   const tools = new Map<string, Tool>();
   const commands = new Map<string, Handler>();
-  const exec = vi.fn(async () => ({ code: 0, stdout: '', stderr: '' }));
+  const exec = vi.fn(async (_command: string, _args: string[]) => ({ code: 0, stdout: '', stderr: '' }));
   const messages: Array<{ customType?: string; content?: string }> = [];
   const entries: Array<{ customType: string; data: unknown }> = [];
   let active: string[] = [];
@@ -130,8 +132,10 @@ describe('worktree handoffs', () => {
     const ext = loadExtension();
     const dir = path.join(subagentsRoot, 'runs', 'subagents');
     fs.mkdirSync(dir, { recursive: true });
-    for (const [runId, fields] of [
+    for (const [runId, fields, status = 'completed'] of [
       ['failed', {}],
+      ['queued', { changedFiles: 0 }, 'queued'],
+      ['running', { patchPath: '/old.patch', changedFiles: 2 }, 'running'],
       ['clean', { changedFiles: 0 }],
       ['unknown', { patchPath: '/test.patch' }],
     ] as const) {
@@ -141,8 +145,8 @@ describe('worktree handoffs', () => {
           runId,
           namespace: 'subagents',
           startedAt: 1,
-          endedAt: 2,
-          status: 'completed',
+          endedAt: status === 'completed' ? 2 : undefined,
+          status,
           promptPreview: 'build',
           worktree: { path: '/checkout', ...fields },
         }),
@@ -154,6 +158,44 @@ describe('worktree handoffs', () => {
     expect(await result('failed')).toContain('export unavailable');
     expect(await result('unknown')).toContain('patch: /test.patch');
     expect(await result('unknown')).not.toContain('0 files');
+    expect(await result('queued')).toContain('export pending');
+    expect(await result('running')).toContain('export pending');
+    expect(await result('running')).not.toContain('/old.patch');
+  });
+
+  it('checks, applies and records the reviewed bytes even when the export is replaced', async () => {
+    const ext = loadExtension();
+    const cwd = tmp();
+    execFileSync('git', ['init', '-q'], { cwd });
+    const dir = path.join(subagentsRoot, 'runs', 'subagents');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'child.patch');
+    const header = 'diff --git a/note b/note\nnew file mode 100644\n--- /dev/null\n+++ b/note\n@@ -0,0 +1 @@\n+';
+    const reviewed = Buffer.concat([Buffer.from(header), Buffer.from([0xff, 10])]);
+    const replacement = Buffer.from(header + 'later\n');
+    fs.writeFileSync(file, reviewed);
+    const seen: Buffer[] = [];
+    ext.exec.mockImplementation(async (command, args) => {
+      if (args[1] === '--check') fs.writeFileSync(file, header + 'during preflight\n');
+      seen.push(fs.readFileSync(args.at(-1)!));
+      execFileSync(command, args, { cwd, stdio: 'pipe' });
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    const ctx = fakeCtx({ hasUI: true, cwd });
+    Object.assign(ctx.ui, {
+      custom(build: (...args: unknown[]) => { handleInput: (key: string) => void }) {
+        const overlay = build({ requestRender() {} }, { fg: (_: string, s: string) => s }, {}, () => {});
+        fs.writeFileSync(file, replacement);
+        overlay.handleInput('\r');
+      },
+    });
+    await ext.patches(ctx);
+    expect(await waitFor(() => ctx.notes[0])).toContain('Applied patch');
+    expect(seen).toEqual([reviewed, reviewed]);
+    expect(fs.readFileSync(path.join(cwd, 'note'))).toEqual(Buffer.from([0xff, 10]));
+    const { decisions } = loadPatchState(path.join(subagentsRoot, 'patches'));
+    expect(decisions[patchDecisionKey(file, reviewed)]?.decision).toBe('applied');
+    expect(decisions[patchDecisionKey(file, replacement)]).toBeUndefined();
   });
 
   it('offers changed bytes at a decided interrupted patch path after resume', async () => {

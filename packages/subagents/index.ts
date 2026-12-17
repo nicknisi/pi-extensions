@@ -52,7 +52,6 @@ import {
   sanitizeTerminalLabel,
   parseAmpDispatch,
   parseUnifiedDiff,
-  type PatchHunk,
   type ParsedPatch,
   type RunArtifact,
   type SpawnOptions,
@@ -266,9 +265,10 @@ function formatWorktree(run: RunArtifact): string | undefined {
   if (!run.worktree) return;
   const { path, patchPath, changedFiles } = run.worktree;
   const label = `worktree: ${path}`;
+  if (run.status === 'queued' || run.status === 'running') return `${label} · export pending`;
   if (patchPath) return `${label} · patch: ${patchPath}${changedFiles === undefined ? '' : ` (${changedFiles} files)`}`;
   if (changedFiles === 0) return `${label} · no changes`;
-  return `${label} · export ${run.status === 'queued' || run.status === 'running' ? 'pending' : 'unavailable; inspect checkout'}`;
+  return `${label} · export unavailable; inspect checkout`;
 }
 
 function formatRunLine(run: RunArtifact): string {
@@ -767,6 +767,7 @@ interface PatchEntry {
   runId: string;
   patchPath: string;
   decisionKey: string;
+  diff: Buffer;
   parsed: ParsedPatch;
   stamp: 'clean' | 'conflicts' | 'stale';
   promptPreview: string;
@@ -782,10 +783,10 @@ async function stampPatch(
   pi: ExtensionAPI,
   cwd: string,
   parsed: ParsedPatch,
-  patchPath: string,
+  diff: Buffer,
 ): Promise<'clean' | 'conflicts' | 'stale'> {
   try {
-    const check = await pi.exec('git', ['apply', '--check', patchPath], { cwd, timeout: 5000 });
+    const check = await gitApply(pi, cwd, '--check', diff);
     if (check.code === 0) return 'clean';
   } catch {
     // git unavailable / error — treat as conflicts so the user inspects manually
@@ -845,11 +846,12 @@ async function collectPatches(pi: ExtensionAPI, cwd: string, state: PatchState):
     const decisionKey = patchDecisionKey(patchPath, diff);
     if (state.decisions[decisionKey]) return undefined;
     const parsed = parseUnifiedDiff(diff.toString('utf8'));
-    const stamp = await stampPatch(pi, cwd, parsed, patchPath);
+    const stamp = await stampPatch(pi, cwd, parsed, diff);
     const entry: PatchEntry = {
       runId,
       patchPath,
       decisionKey,
+      diff,
       parsed,
       stamp,
       promptPreview: run?.promptPreview ?? '',
@@ -862,43 +864,34 @@ async function collectPatches(pi: ExtensionAPI, cwd: string, state: PatchState):
   return entries.filter((e): e is PatchEntry => e !== undefined).sort((a, b) => b.startedAt - a.startedAt);
 }
 
-async function applyWholePatch(
-  pi: ExtensionAPI,
-  cwd: string,
-  patchPath: string,
-): Promise<{ ok: boolean; message: string }> {
-  try {
-    const res = await pi.exec('git', ['apply', '--3way', patchPath], { cwd, timeout: 30000 });
-    if (res.code === 0) return { ok: true, message: '' };
-    return { ok: false, message: (res.stderr || res.stdout || `git apply exited ${res.code}`).trim() };
-  } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-async function applySingleHunk(
-  pi: ExtensionAPI,
-  cwd: string,
-  parsed: ParsedPatch,
-  hunk: PatchHunk,
-): Promise<{ ok: boolean; message: string }> {
-  const sub = buildHunkPatch(parsed, hunk);
-  if (sub === undefined) return { ok: false, message: 'hunk has no owning file' };
+// Git must see the same bytes as the preview and decision key, even if the child resumes.
+async function gitApply(pi: ExtensionAPI, cwd: string, mode: '--check' | '--3way', diff: Buffer | string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-patch-'));
-  const tmp = path.join(dir, 'hunk.patch');
   try {
-    fs.writeFileSync(tmp, sub);
-    const res = await pi.exec('git', ['apply', '--3way', tmp], { cwd, timeout: 30000 });
-    if (res.code === 0) return { ok: true, message: '' };
-    return { ok: false, message: (res.stderr || res.stdout || `git apply exited ${res.code}`).trim() };
-  } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    const tmp = path.join(dir, 'review.patch');
+    fs.writeFileSync(tmp, diff, { mode: 0o400 });
+    return await pi.exec('git', ['apply', mode, tmp], { cwd, timeout: mode === '--check' ? 5000 : 30000 });
   } finally {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
       // best-effort temp cleanup
     }
+  }
+}
+
+async function applyPatch(
+  pi: ExtensionAPI,
+  cwd: string,
+  diff: Buffer | string | undefined,
+): Promise<{ ok: boolean; message: string }> {
+  if (diff === undefined) return { ok: false, message: 'hunk has no owning file' };
+  try {
+    const res = await gitApply(pi, cwd, '--3way', diff);
+    if (res.code === 0) return { ok: true, message: '' };
+    return { ok: false, message: (res.stderr || res.stdout || `git apply exited ${res.code}`).trim() };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -1014,7 +1007,7 @@ class PatchesOverlay implements Component, Focusable {
     this.busy = true;
     this.status = `applying ${entry.runId.slice(0, 8)}…`;
     this.tui.requestRender();
-    const res = await applyWholePatch(this.pi, this.cwd, entry.patchPath);
+    const res = await applyPatch(this.pi, this.cwd, entry.diff);
     this.busy = false;
     if (res.ok) {
       this.setDecision(entry, 'applied');
@@ -1039,7 +1032,7 @@ class PatchesOverlay implements Component, Focusable {
     this.busy = true;
     this.status = `applying hunk ${this.focusedHunk + 1}…`;
     this.tui.requestRender();
-    const res = await applySingleHunk(this.pi, this.cwd, entry.parsed, hunk);
+    const res = await applyPatch(this.pi, this.cwd, buildHunkPatch(entry.parsed, hunk));
     this.busy = false;
     if (res.ok) {
       this.status = `applied hunk ${this.focusedHunk + 1} of ${entry.parsed.hunks.length}`;

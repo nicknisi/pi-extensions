@@ -106,7 +106,10 @@ export function selectPendingPatches(
   return files
     .filter((file) => !legacyDecisionApplies(file.patchPath, decisions[file.patchPath]))
     .map((file) => ({ ...file, run: artifacts.get(file.runId) }))
-    .filter(({ run, patchPath }) => !run?.worktree?.baseCommit || run.worktree.patchPath === patchPath);
+    .filter(
+      ({ run, patchPath }) =>
+        !run?.worktree?.exportFailed && (!run?.worktree?.baseCommit || run.worktree.patchPath === patchPath),
+    );
 }
 
 /** A standalone patch holding one hunk under its owning file's header, for `git apply`. */

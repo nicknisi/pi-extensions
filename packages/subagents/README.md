@@ -94,7 +94,7 @@ Instead of hunting for `.patch` files by hand, run `/patches`. It scans every co
 - `conflicts` — `--check` fails; the context no longer matches (inspect before applying).
 - `stale` — a modified (non-created) target file no longer exists in the working tree.
 
-Keys in the overlay: `↑↓` select, `Enter` applies the whole patch (`git apply --3way`), `e` expands the full diff with per-hunk navigation, `s` applies the focused hunk, `d` discards, `Esc` closes. Apply/discard decisions in `~/.pi/agent/subagent-patches/state.json` match both the path and the patch bytes. A changed export from a resumed run appears again. For older path-only decisions, a newer file modification time indicates a replacement.
+Keys in the overlay: `↑↓` select, `Enter` applies the whole patch (`git apply --3way`), `e` expands the full diff with per-hunk navigation, `s` applies the focused hunk, `d` discards, `Esc` closes. Apply/discard decisions in `~/.pi/agent/subagent-patches/state.json` match both the path and the patch bytes. Git checks and applies the bytes shown when you opened the overlay. A changed export from a resumed run appears again on the next `/patches`. For older path-only decisions, a newer file modification time indicates a replacement.
 
 Cuts (honest): `s` applies a **single focused hunk** (reconstructed as a sub-patch with its file header and `git apply --3way`-ed); multi-hunk selection is not implemented. The full-diff view is capped at 2000 lines (truncated with a marker) so an enormous patch can't swamp the overlay. The pre-flight stamp is a heuristic: `stale` vs `conflicts` is decided by whether a modified target file still exists, not by a true base-commit comparison (the run record doesn't store the base commit).
 

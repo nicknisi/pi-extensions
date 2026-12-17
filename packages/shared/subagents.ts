@@ -279,6 +279,8 @@ export interface WorktreeInfo {
   /** Full patch against the starting commit, when anything changed. */
   patchPath?: string | undefined;
   changedFiles?: number | undefined;
+  /** A failed recapture can leave a superseded .patch on disk. */
+  exportFailed?: boolean;
 }
 
 export interface RunRecord {
@@ -1607,11 +1609,17 @@ export function createSubagentRuntime(options: {
             path.join(dir, `${runId}.patch`),
             record.worktree.baseCommit,
           );
-          record.worktree.patchPath = handoff.patchPath ?? undefined;
-          if (!handoff.preserved) record.worktree.changedFiles = handoff.changedFiles;
-          canRemove = !handoff.preserved && (handoff.patchPath !== null || handoff.changedFiles === 0);
+          if (!handoff.preserved) {
+            record.worktree.patchPath = handoff.patchPath ?? undefined;
+            record.worktree.changedFiles = handoff.changedFiles;
+            canRemove = handoff.patchPath !== null || handoff.changedFiles === 0;
+            if (canRemove) delete record.worktree.exportFailed;
+            else record.worktree.exportFailed = true;
+          }
         } catch {
-          // handoff capture is best-effort; the worktree path on the record is the fallback
+          record.worktree.exportFailed = true;
+          record.worktree.patchPath = undefined;
+          record.worktree.changedFiles = undefined;
         }
       }
       if (opts.signal?.aborted && !interrupted && canRemove) {
