@@ -1,6 +1,6 @@
 {
   "name": "@nicknisi/pi-be-delusional",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Rewrite a task as a measurable stretch goal and put it in the Pi editor for review",
   "keywords": [
     "pi",

@@ -1,5 +1,12 @@
 # @nicknisi/pi-composer
 
+## 1.0.3
+
+### Patch Changes
+
+- ddff86a: Revert the extra spinner phrases and Unicode ellipsis handling added in #294.
+- d486c11: Refresh the built-in spinner phrases, remove redundant or misleading messages, and avoid doubling trailing ellipses.
+
 ## 1.0.2
 
 ### Patch Changes

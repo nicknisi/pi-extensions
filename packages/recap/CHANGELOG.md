@@ -1,5 +1,11 @@
 # @nicknisi/pi-recap
 
+## 0.1.19
+
+### Patch Changes
+
+- d8bee7b: Keep the collapsed recap to five rows and distinguish tool attempts, recorded outcomes and unverified reports without querying project state.
+
 ## 0.1.18
 
 ### Patch Changes

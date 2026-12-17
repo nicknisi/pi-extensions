@@ -1,5 +1,11 @@
 # @nicknisi/pi-be-delusional
 
+## 0.1.3
+
+### Patch Changes
+
+- 667ce84: Choose one high-impact goal within the original scope, cover related bug paths, check for shortcuts, and ask for evidence appropriate to the task when the goal is out of reach.
+
 ## 0.1.2
 
 ### Patch Changes
