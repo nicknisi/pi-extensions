@@ -408,7 +408,24 @@ describe('durable runs', () => {
     expect(fs.existsSync(worktree)).toBe(true);
 
     const runtime = newRuntime();
-    const resumed = await runtime.resumeDetached(artifact).done;
+    childExtensions().set('swap-checkout', (pi) => {
+      pi.on('before_agent_start', () => {
+        fs.renameSync(worktree, worktree + '.old');
+        fs.mkdirSync(worktree);
+      });
+    });
+    try {
+      expect(await runtime.resumeDetached(artifact).done).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/identity/),
+      });
+      expect(stub.requests).toHaveLength(1);
+    } finally {
+      childExtensions().delete('swap-checkout');
+      fs.rmSync(worktree, { recursive: true, force: true });
+      fs.renameSync(worktree + '.old', worktree);
+    }
+    const resumed = await runtime.resumeDetached(readRunArtifacts(runsDir)[0]!).done;
     expect(resumed, resumed.ok ? '' : resumed.error).toMatchObject({
       ok: true,
       runId: first.runId,
@@ -665,6 +682,8 @@ describe('durable runs', () => {
       extensionPaths: [path.join(repo, 'not-found.ts')],
     });
     expect(failed).toMatchObject({ ok: false, storage: { report: 'unavailable' } });
+    const durable = await runtime.spawn({ prompt: 'check', cwd: repo, tools: [], parentSession: path.join(repo, 'p') });
+    expect(durable).toMatchObject({ ok: true, storage: { report: 'unavailable', transcript: 'saved' } });
     const retry = runtime.spawn({
       prompt: 'check',
       cwd: repo,
@@ -945,6 +964,7 @@ describe('durable runs', () => {
     const other = createSubagentRuntime({ namespace: 'live', parent: () => ({ modelRegistry: registry, model }) });
     expect(await other.resumeDetached(run).done).toMatchObject({ ok: false });
     expect(stub.requests).toHaveLength(2);
+    expect(stub.requests.map((request) => request.tools)).toEqual([[], []]);
   });
 
   it.each([false, true])('does not report a missing final append as saved (resume=%s)', async (resume) => {
@@ -1039,7 +1059,7 @@ describe('durable runs', () => {
     expect(await runtime.resumeDetached(readRunArtifacts(artifactsDir)[0]!).done).toMatchObject({ ok: true });
   });
 
-  it.each(['truncate', 'append', 'replace', 'dropped-input', 'switch', 'lost'])(
+  it.each(['truncate', 'append', 'replace', 'dropped-input', 'switch', 'native-edit', 'lost'])(
     'keeps resume admission safe on %s during preflight',
     async (mode) => {
       const { registry, model } = await parentRegistry();
@@ -1076,6 +1096,10 @@ describe('durable runs', () => {
         file,
       ) {
         switchFile.call(this, file);
+        if (mode === 'native-edit' && file === original) {
+          fs.appendFileSync(original, 'native append\n');
+          throw new Error('failed switch');
+        }
         if (mode === 'switch' && file === original) throw new Error('failed switch');
       });
       const tamper = vi.fn((file: string) => {
@@ -1095,7 +1119,11 @@ describe('durable runs', () => {
       try {
         const result = await runtime.resumeDetached(saved, { signal: exit.signal }).done;
         expect(tamper).toHaveBeenCalledWith(expect.stringMatching(/\.pending$/));
-        expect(result).toMatchObject({ ok: false, storage: { transcript: mode === 'lost' ? 'unavailable' : 'saved' } });
+        if (mode === 'native-edit') expect(fs.readFileSync(original, 'utf8')).toContain('native append');
+        expect(result).toMatchObject({
+          ok: false,
+          storage: { transcript: mode === 'lost' || mode === 'native-edit' ? 'unavailable' : 'saved' },
+        });
         if (mode === 'switch') expect(spy).toHaveBeenCalledWith(original);
         expect(stub.requests).toHaveLength(1);
       } finally {
@@ -1105,7 +1133,7 @@ describe('durable runs', () => {
       }
       const after = readRunArtifacts(artifactsDir)[0]!;
       expect(after.sessionFile).toBe(original);
-      if (mode === 'lost') {
+      if (mode === 'lost' || mode === 'native-edit') {
         expect(after.storage?.transcript).toBe('unavailable');
         expect((await runtime.resumeDetached(after).done).ok).toBe(false);
         expect(stub.requests).toHaveLength(1);
@@ -1235,6 +1263,30 @@ describe('durable runs', () => {
       expect(fs.readFileSync(file)).toEqual(queued);
     },
   );
+
+  it('blocks fresh inference if a previously saved resumable receipt cannot be updated', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'fresh',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    childExtensions().set('block-update', (pi) => {
+      pi.on('before_agent_start', () => {
+        const saved = readRunArtifacts(artifactsDir)[0]!;
+        fs.mkdirSync(path.join(artifactsDir, saved.namespace, `${saved.runId}.json.${process.pid}.tmp`));
+      });
+    });
+    try {
+      expect(
+        await runtime.spawn({ prompt: 'one', cwd: repo, tools: [], parentSession: path.join(repo, 'p') }),
+      ).toMatchObject({ ok: false, error: expect.stringMatching(/admission/) });
+      expect(stub.requests).toHaveLength(0);
+    } finally {
+      childExtensions().delete('block-update');
+    }
+  });
 
   it('does not start a resume if the admitted state cannot be stored', async () => {
     const { registry, model } = await parentRegistry();
@@ -1449,6 +1501,67 @@ describe('durable runs', () => {
     const saved = readRunArtifacts(artifactsDir)[0]!;
     expect(saved.interrupted).toBeFalsy();
     expect(saved.resume).toBeUndefined();
+  });
+
+  it('does not execute a tool while a stale first-request receipt could replay it', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'stale',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    stub.hold = async () => {
+      if (stub.requests.length !== 1) return;
+      const saved = readRunArtifacts(artifactsDir)[0]!;
+      fs.mkdirSync(path.join(artifactsDir, saved.namespace, `${saved.runId}.json.${process.pid}.tmp`));
+    };
+    const result = await runtime.spawn({
+      prompt: 'write',
+      cwd: repo,
+      tools: ['write'],
+      parentSession: path.join(repo, 'p'),
+    });
+    expect(result.storage?.report).toBe('unavailable');
+    expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
+  });
+
+  it('restarts from the prompt after a hard crash during the first inference', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const options = { namespace: 'first', artifactsDir, parent: () => ({ modelRegistry: registry, model }) };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    stub.hold = () => gate;
+    const job = createSubagentRuntime(options).spawn({
+      prompt: 'original task',
+      cwd: repo,
+      tools: [],
+      parentSession: path.join(repo, 'p'),
+    });
+    const copy = path.join(agentDir, 'dead');
+    try {
+      await vi.waitFor(() => expect(stub.requests).toHaveLength(1));
+      const snapshot = readRunArtifacts(artifactsDir)[0]!;
+      expect(snapshot.contract).toBeDefined();
+      fs.mkdirSync(path.join(copy, snapshot.namespace), { recursive: true });
+      fs.writeFileSync(
+        path.join(copy, snapshot.namespace, snapshot.runId + '.json'),
+        JSON.stringify({ ...snapshot, hostPid: 999999999 }),
+      );
+      expect(sweepRunArtifacts(copy).reaped).toBe(1);
+    } finally {
+      release();
+      await job;
+    }
+    const saved = readRunArtifacts(copy)[0]!;
+    expect(saved.interrupted).toBe(true);
+    expect(await createSubagentRuntime({ ...options, artifactsDir: copy }).resumeDetached(saved).done).toMatchObject({
+      ok: true,
+    });
+    expect(JSON.stringify(stub.requests[1]?.messages)).toContain('original task');
   });
 
   it('publishes a flushed transcript path while a multi-turn child is still running', async () => {

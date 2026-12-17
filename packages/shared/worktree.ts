@@ -393,6 +393,7 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     local(
       ...diff,
       '--unified=3',
+      '--submodule=short',
       '--binary',
       '--full-index',
       '--src-prefix=a/',
@@ -502,7 +503,7 @@ const bashBuiltins = new Set(
 
 /** Fail closed on ordinary prose accidentally passed as a command. This is not authorization. */
 function commandStart(root: string, command: string): boolean {
-  let rest = command.trimStart();
+  let rest = command.trimStart().replace(/^(?:!\s+)+/u, '');
   // Strip leading NAME=value words only for the executable probe. Bash gets the original command.
   const assignment = /^[a-zA-Z_]\w*=(?:[^\s'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*\s+/u;
   for (let prefix; (prefix = assignment.exec(rest));) rest = rest.slice(prefix[0].length);

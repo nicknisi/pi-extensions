@@ -230,6 +230,7 @@ done
 
   it('does not certify a Git link when the nested working files are dirty', async () => {
     git(wt.path, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', repo, 'nested');
+    git(wt.path, 'config', 'diff.submodule', 'log');
     const clean = await captureVerifiedHandoff(wt, patch, { command: 'true', authorized });
     expect(clean.verification.verdict).toBe('same-patch');
     git(wt.path, 'commit', '-qm', 'track submodule');
@@ -460,6 +461,7 @@ describe('check evidence', () => {
     'if test -f a; then true; else false; fi',
     '[[ -f a ]]',
     'source ./check.sh',
+    '! grep -q TODO a',
     'export CI=1 && test "$CI" = 1',
   ])('accepts authorized Bash checks: %s', async (command) => {
     write('check.sh', 'test -f a\n');
@@ -666,15 +668,16 @@ describe('check evidence', () => {
       write('a');
       const controller = new AbortController();
       const pending = captureVerifiedHandoff(wt, patch, {
-        command: `(sleep 0.5; touch '${dir}/orphan') & wait`,
+        command: `(touch '${dir}/started'; sleep 0.9; touch '${dir}/orphan') & wait`,
         authorized,
-        timeoutMs: outcome === 'timed-out' ? 75 : 3000,
+        timeoutMs: outcome === 'timed-out' ? 500 : 3000,
         signal: controller.signal,
       });
-      if (outcome === 'cancelled') setTimeout(() => controller.abort(), 75);
+      await vi.waitFor(() => expect(fs.existsSync(path.join(dir, 'started'))).toBe(true));
+      if (outcome === 'cancelled') controller.abort();
       const result = await pending;
       expect(result.verification).toMatchObject({ outcome, verdict: 'unverified', exportSha256: sha() });
-      await new Promise((resolve) => setTimeout(resolve, 550));
+      await new Promise((resolve) => setTimeout(resolve, 950));
       expect(fs.existsSync(path.join(dir, 'orphan'))).toBe(false);
     },
   );

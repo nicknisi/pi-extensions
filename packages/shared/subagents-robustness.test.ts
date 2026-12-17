@@ -1,10 +1,66 @@
 import { execFileSync } from 'node:child_process';
 import * as worktrees from './worktree.js';
+import { claimRun, stageTranscript, transcriptCheckpoint } from './child-resume.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Type } from 'typebox';
+
+vi.mock('node:fs', async (importOriginal) => ({ ...(await importOriginal<typeof fs>()) }));
+
+describe('child recovery files', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'child-recovery-'));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([true, false])('reclaims a Windows lease (dead marker=%s)', (marker) => {
+    const file = path.join(dir, 'run');
+    const lock = file + '.lease';
+    fs.mkdirSync(lock);
+    if (marker) fs.writeFileSync(path.join(lock, '99-' + 'a'.repeat(36)), '');
+    const rename = fs.renameSync;
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (fs.existsSync(to)) throw new Error('destination exists');
+      rename(from, to);
+    });
+    const release = claimRun(file, () => false);
+    expect(() => claimRun(file, () => true)).toThrow(/owns/);
+    release();
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  it('removes the pending copy when its initial stat fails', () => {
+    const file = path.join(dir, 'original');
+    fs.writeFileSync(file, 'history');
+    vi.spyOn(fs, 'lstatSync')
+      .mockReturnValueOnce(fs.lstatSync(file, { bigint: true }))
+      .mockImplementationOnce(() => {
+        throw new Error('stat failed');
+      });
+    expect(() => stageTranscript(file, vi.fn())).toThrow('stat failed');
+    expect(fs.readdirSync(dir)).toEqual(['original']);
+  });
+
+  it('rejects a checkpoint missing an observed tool result even when the assistant was saved', () => {
+    const assistant = { role: 'assistant' };
+    const result = { role: 'toolResult', toolCallId: 'call-1' };
+    const entries = [{ type: 'message', message: assistant }];
+    const manager = { getHeader: () => ({}), getEntries: () => entries };
+    const checkpoint = () => transcriptCheckpoint(manager as never, 0, [assistant, result]);
+    expect(checkpoint()).toBeUndefined();
+    const other = { ...result, toolCallId: 'call-2' };
+    entries.push({ type: 'message', message: other });
+    expect(checkpoint()).toBeUndefined();
+    other.toolCallId = result.toolCallId;
+    expect(checkpoint()).toBeDefined();
+  });
+});
 
 // Each prompt() call runs the next scripted turn against a fake child session.
 type Turn = (

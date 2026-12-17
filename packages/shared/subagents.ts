@@ -332,6 +332,8 @@ export interface RunRecord {
   /** Persisted before a verifier can start and cleared only on normal settlement. */
   verificationPending?: boolean | undefined;
   contract?: ChildContract | undefined;
+  /** First inference admitted, but no reply or tool execution yet. */
+  awaitingFirstReply?: boolean | undefined;
   /** Durable runs only (parentSession set, no schema/supervisor): what resumeDetached() needs. */
   resume?: ResumeSpec | undefined;
   /** The host exited mid-run; resumeDetached() continues it from sessionFile. */
@@ -617,24 +619,21 @@ function recoveryFiles(dir: string, files: fs.Dirent[]) {
   return byRecord;
 }
 
-/**
- * Read persisted run artifacts from a shared root ("<root>/<namespace>/<runId>.json").
- * Cross-extension by design: every runtime persisting to the same root is
- * visible here, which is what a fleet view needs given pi's per-extension
- * module isolation. Defensive against partial/garbage files.
- */
-export function readRunArtifacts(
-  rootDir: string,
-  { recovery = true, resumeOwner }: { recovery?: boolean; resumeOwner?: string } = {},
-): RunArtifact[] {
-  const out: RunArtifact[] = [];
+interface ArtifactQuery {
+  recovery?: boolean;
+  resumeOwner?: string;
+  prefix?: string;
+  runIds?: ReadonlySet<string>;
+}
+
+function artifactFiles(rootDir: string, { recovery = true, resumeOwner, prefix, runIds }: ArtifactQuery) {
+  const out: { dir: string; name: string; backups?: string[] | undefined }[] = [];
   let namespaces: fs.Dirent[];
   try {
     namespaces = fs.readdirSync(rootDir, { withFileTypes: true });
   } catch {
     return out;
   }
-  let read = 0;
   for (const ns of namespaces) {
     if (!ns.isDirectory()) continue;
     const dir = path.join(rootDir, ns.name);
@@ -646,55 +645,80 @@ export function readRunArtifacts(
     }
     const backups = recovery ? recoveryFiles(dir, files) : undefined;
     for (const file of files) {
-      if (resumeOwner === undefined && read >= MAX_ARTIFACT_FILES_READ) return out;
       if (!file.isFile() || !file.name.endsWith('.json')) continue;
-      read++;
+      const id = file.name.slice(0, -5);
+      if ((prefix && !id.startsWith(prefix)) || (runIds && !runIds.has(id))) continue;
+      out.push({ dir, name: file.name, backups: backups?.get(file.name) });
+    }
+  }
+  if (resumeOwner !== undefined || prefix || runIds || out.length <= MAX_ARTIFACT_FILES_READ) return out;
+  // UUID order says nothing about recency. Rank by last persistence across
+  // namespaces before spending the bounded JSON read and recovery budget.
+  return out
+    .map((file) => {
       try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(dir, file.name), 'utf8'));
-        if (
-          parsed &&
-          typeof parsed.runId === 'string' &&
-          parsed.namespace === ns.name &&
-          file.name === `${parsed.runId}.json` &&
-          typeof parsed.status === 'string' &&
-          typeof parsed.promptPreview === 'string'
-        ) {
-          if (
-            resumeOwner !== undefined &&
-            (parsed.ownerSession !== resumeOwner ||
-              parsed.interrupted !== true ||
-              !parsed.resume ||
-              typeof parsed.resume.prompt !== 'string' ||
-              parsed.verificationPending ||
-              parsed.status !== 'aborted')
-          )
-            continue;
-          delete parsed.recoveryPatches;
-          if (!recovery) {
-            if (parsed.verification?.recoveryPath) delete parsed.verification.recoveryPath;
-            out.push(parsed as RunArtifact);
-            continue;
-          }
-          const patch = path.join(dir, parsed.runId + '.patch');
-          const paths = (backups?.get(file.name) ?? []).filter((f) =>
-            matchesFileDigest(f, f.slice(patch.length + 1, -'.input'.length)),
-          );
-          const input = parsed.verification?.inputSha256;
-          if (input && !parsed.verification.exportSha256 && matchesFileDigest(patch, input)) paths.push(patch);
-          else if (
-            ((parsed.storage?.patch === 'saved' && parsed.status === 'aborted') ||
-              (parsed.storage?.patch === 'unavailable' && parsed.worktree?.patchPath === patch)) &&
-            fs.lstatSync(patch, { throwIfNoEntry: false })?.isFile()
-          )
-            paths.push(patch);
-          if (parsed.verification?.recoveryPath && !paths.includes(parsed.verification.recoveryPath))
-            delete parsed.verification.recoveryPath;
-          if (paths.length) parsed.recoveryPatches = paths;
-          out.push(parsed as RunArtifact);
-        }
+        return { ...file, time: fs.lstatSync(path.join(file.dir, file.name)).mtimeMs };
       } catch {
-        // skip unreadable artifact
+        return { ...file, time: -Infinity };
       }
+    })
+    .sort((a, b) => b.time - a.time)
+    .slice(0, MAX_ARTIFACT_FILES_READ);
+}
+
+/**
+ * Read persisted run artifacts from a shared root ("<root>/<namespace>/<runId>.json").
+ * Cross-extension by design: every runtime persisting to the same root is
+ * visible here, which is what a fleet view needs given pi's per-extension
+ * module isolation. Targeted queries bypass the rolling history limit.
+ */
+export function readRunArtifacts(rootDir: string, query: ArtifactQuery = {}): RunArtifact[] {
+  const { recovery = true, resumeOwner } = query;
+  const out: RunArtifact[] = [];
+  for (const { dir, name, backups } of artifactFiles(rootDir, query)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      if (
+        parsed &&
+        typeof parsed.runId === 'string' &&
+        parsed.namespace === path.basename(dir) &&
+        name === `${parsed.runId}.json` &&
+        typeof parsed.status === 'string' &&
+        typeof parsed.promptPreview === 'string'
+      ) {
+        if (
+          resumeOwner !== undefined &&
+          (parsed.ownerSession !== resumeOwner ||
+            parsed.interrupted !== true ||
+            !parsed.resume ||
+            typeof parsed.resume.prompt !== 'string' ||
+            parsed.verificationPending ||
+            parsed.status !== 'aborted')
+        )
+          continue;
+        delete parsed.recoveryPatches;
+        if (!recovery) {
+          if (parsed.verification?.recoveryPath) delete parsed.verification.recoveryPath;
+          out.push(parsed as RunArtifact);
+          continue;
+        }
+        const patch = path.join(dir, parsed.runId + '.patch');
+        const paths = (backups ?? []).filter((f) => matchesFileDigest(f, f.slice(patch.length + 1, -'.input'.length)));
+        const input = parsed.verification?.inputSha256;
+        if (input && !parsed.verification.exportSha256 && matchesFileDigest(patch, input)) paths.push(patch);
+        else if (
+          ((parsed.storage?.patch === 'saved' && parsed.status === 'aborted') ||
+            (parsed.storage?.patch === 'unavailable' && parsed.worktree?.patchPath === patch)) &&
+          fs.lstatSync(patch, { throwIfNoEntry: false })?.isFile()
+        )
+          paths.push(patch);
+        if (parsed.verification?.recoveryPath && !paths.includes(parsed.verification.recoveryPath))
+          delete parsed.verification.recoveryPath;
+        if (paths.length) parsed.recoveryPatches = paths;
+        out.push(parsed as RunArtifact);
+      }
+    } catch {
+      // skip unreadable artifact
     }
   }
   return out.sort((a, b) => b.startedAt - a.startedAt);
@@ -789,7 +813,7 @@ export function sweepRunArtifacts(
                 'Host exited during verification. Check for running processes and recover the checkout manually.';
             } else if (
               record.resume &&
-              (record.contract || record.sessionFile || record.transcriptSha256) &&
+              ((record.contract && !record.awaitingFirstReply) || record.sessionFile || record.transcriptSha256) &&
               (!record.sessionFile ||
                 !record.transcriptSha256 ||
                 !matchesFileDigest(record.sessionFile, record.transcriptSha256))
@@ -1116,6 +1140,8 @@ export function createSubagentRuntime(options: {
     }
   }
 
+  // A failed update can leave an older restartable receipt behind. A first write failure cannot.
+  const persistedResumable = new WeakSet<RunRecord>();
   function persist(record: RunRecord, output?: string): void {
     if (!artifactsDir || !record.storage) return;
     const dir = path.join(artifactsDir, namespace);
@@ -1126,6 +1152,7 @@ export function createSubagentRuntime(options: {
       const artifact: RunArtifact = { ...record };
       if (output !== undefined) artifact.output = output.slice(0, MAX_ARTIFACT_OUTPUT_CHARS);
       writeArtifact(file, artifact);
+      if (record.resume) persistedResumable.add(record);
     } catch {
       record.storage.report = 'unavailable';
       // An older queued/interrupted receipt must not resurrect an explicit
@@ -1342,7 +1369,7 @@ export function createSubagentRuntime(options: {
     refreshTranscript(record);
     if (
       resumed &&
-      (record.sessionFile || record.contract || record.transcriptSha256) &&
+      (record.sessionFile || (record.contract && !record.awaitingFirstReply) || record.transcriptSha256) &&
       record.storage.transcript !== 'saved'
     ) {
       rememberRun(record);
@@ -1947,6 +1974,7 @@ export function createSubagentRuntime(options: {
           if (event.message.role === 'assistant') {
             record.usage = { ...liveUsage };
             // A tool can run before the SDK persists its call or result.
+            record.awaitingFirstReply = undefined;
             record.transcriptSha256 = undefined;
             if (record.storage && opts.parentSession) record.storage.transcript = 'unavailable';
             if (opts.parentSession !== undefined) record.sessionFile ??= sessionManager.getSessionFile();
@@ -1979,13 +2007,26 @@ export function createSubagentRuntime(options: {
     // _prepareRun can otherwise compact saved context before the contract check.
     const restoreCompaction = staged && session.autoCompactionEnabled;
     if (restoreCompaction) session.setAutoCompactionEnabled(false);
+    const beforeToolCall = session.agent.beforeToolCall;
+    session.agent.beforeToolCall = async (context, signal) => {
+      // Never execute against a stale restart-from-prompt or earlier turn receipt.
+      if (persistedResumable.has(record) && (record.awaitingFirstReply || record.storage?.report !== 'saved'))
+        return { block: true, reason: 'Cannot persist child reply before tool execution' };
+      return beforeToolCall?.(context, signal);
+    };
     const prepare = session.agent.prepareRequest;
     let firstRequest = true;
-    session.agent.prepareRequest = (request, signal) => {
+    session.agent.prepareRequest = async (request, signal) => {
       checkAbort(signal);
       if (rejected) throw new Error(rejected);
+      const prepared = await prepare?.(request, signal);
+      checkAbort(signal);
       if (!allowed()) {
         rejected = 'Child launch is no longer authorized';
+        throw new Error(rejected);
+      }
+      if (record.worktree && !verifyWorktree(record.worktree)) {
+        rejected = 'Child isolated checkout identity or Git registration changed.';
         throw new Error(rejected);
       }
       if (
@@ -2012,12 +2053,13 @@ export function createSubagentRuntime(options: {
           const priorSpec = record.resume;
           if (memoryOnly) record.resume = undefined;
           record.contract = contract;
+          if (record.resume && !resumeFile) record.awaitingFirstReply = true;
           if (record.storage && staged) record.storage.transcript = 'unavailable';
           record.interrupted = undefined;
           record.verification = undefined;
           persist(record);
           try {
-            if (artifactsDir && record.storage?.report !== 'saved')
+            if (persistedResumable.has(record) && record.storage?.report !== 'saved')
               throw new Error('Cannot persist durable child admission');
             staged?.accept(sessionManager, record.transcriptSha256!);
             staged = undefined;
@@ -2043,7 +2085,7 @@ export function createSubagentRuntime(options: {
         persist(record);
       }
       firstRequest = false;
-      return prepare?.(request, signal);
+      return prepared ?? undefined;
     };
     const transform = session.agent.transformContext;
     session.agent.transformContext = async (messages, signal) => {

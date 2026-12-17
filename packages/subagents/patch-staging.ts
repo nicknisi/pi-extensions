@@ -78,7 +78,7 @@ export interface PatchCandidate extends PatchFileRef {
 
 /**
  * Only a completed worktree run can attest to a settled export. Missing
- * records (including those outside the bounded history) are not permission.
+ * records are not permission.
  */
 export function selectPendingPatches(
   files: PatchFileRef[],

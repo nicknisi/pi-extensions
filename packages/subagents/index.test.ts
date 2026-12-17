@@ -47,6 +47,7 @@ afterEach(() => {
   }
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 function loadExtension(options?: SubagentsOptions, builtins: string[] = []) {
@@ -221,12 +222,22 @@ describe('profile trust and admission', () => {
     await allowed;
   });
 
-  it.each(['project', 'checkout', 'user'])('tracks %s skills independently of a user profile', async (source) => {
+  it.each(['project', 'checkout', 'user', 'home'])('checks %s skill trust for user profiles', async (source) => {
     const cwd = tmp();
+    const userSkill = source === 'user' || source === 'home';
+    if (source === 'home') {
+      vi.stubEnv('HOME', cwd);
+      vi.stubEnv('USERPROFILE', cwd);
+      process.env.PI_CODING_AGENT_DIR = path.join(cwd, '.pi', 'agent');
+    }
     const dir = path.join(process.env.PI_CODING_AGENT_DIR!, 'agents');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'reviewer.md'), '---\ndescription: reviewer\nskills: audit\n---\nreview');
-    const file = path.join(source === 'checkout' ? cwd : tmp(), 'SKILL.md');
+    const file =
+      source === 'home'
+        ? path.join(process.env.PI_CODING_AGENT_DIR!, 'skills', 'audit', 'SKILL.md')
+        : path.join(source === 'checkout' ? cwd : tmp(), 'SKILL.md');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, 'audit');
     const runtime = controlledRuntime();
     const ext = loadExtension();
@@ -235,7 +246,7 @@ describe('profile trust and admission', () => {
       source: 'skill',
       sourceInfo: { path: file, scope: source === 'project' ? 'project' : 'user' },
     });
-    let trusted = true;
+    let trusted = source !== 'home';
     const ctx = { ...fakeCtx({ cwd, hasUI: true }), isProjectTrusted: () => trusted };
     try {
       await ext.emit('session_start', {}, ctx);
@@ -249,11 +260,11 @@ describe('profile trust and admission', () => {
       const opts = await runtime.until('inspect');
       runtime.finish('inspect');
       await call;
-      expect(opts).toMatchObject({ skillPaths: [file], projectProfile: source !== 'user' });
+      expect(opts).toMatchObject({ skillPaths: [file], projectProfile: !userSkill });
       const authorize = vi.mocked(shared.createSubagentRuntime).mock.calls.at(-1)![0]!.authorizeLaunch!;
       trusted = false;
-      expect(authorize(opts)).toBe(source === 'user');
-      if (source === 'user') {
+      expect(authorize(opts)).toBe(userSkill);
+      if (userSkill) {
         const target = path.join(cwd, 'retargeted.md');
         fs.writeFileSync(target, 'changed');
         fs.unlinkSync(file);
@@ -526,14 +537,16 @@ describe('handoff commands', () => {
     expect(ext.exec).not.toHaveBeenCalled();
   });
 
-  it('never preflights orphan, corrupt or history-limited handoffs', async () => {
+  it('never preflights orphan, corrupt or unsettled history-limited handoffs', async () => {
     const ext = loadExtension();
     const patch = saveRun('broken', { worktree: { path: '/wt' } });
     fs.writeFileSync(patch, 'diff');
     fs.writeFileSync(patch.replace('.patch', '.json'), '{');
     fs.writeFileSync(path.join(path.dirname(patch), 'orphan.patch'), 'diff');
     // Don't depend on filesystem traversal order to decide which run falls outside the cap.
-    const paths = Array.from({ length: 501 }, (_, i) => saveRun(`run-${i}`, { worktree: { path: '/wt' } }));
+    const paths = Array.from({ length: 501 }, (_, i) =>
+      saveRun(`run-${i}`, { worktree: { path: '/wt' }, verificationPending: true }),
+    );
     const visible = new Set(readRunArtifacts(path.join(subagentsRoot, 'runs')).map((run) => run.runId));
     const hidden = paths.find((file) => !visible.has(path.basename(file, '.patch')));
     expect(hidden).toBeDefined();
@@ -542,6 +555,29 @@ describe('handoff commands', () => {
     await ext.command('patches', '', ctx);
     expect(ctx.notes).toEqual(['No pending patches.']);
     expect(ext.exec).not.toHaveBeenCalled();
+  });
+
+  it('targets settled patches, results and cancellations outside history', async () => {
+    const ext = loadExtension();
+    const patch = saveRun('target-old', { worktree: { path: '/wt' }, output: 'saved result' });
+    fs.writeFileSync(patch, 'diff');
+    fs.utimesSync(patch.replace('.patch', '.json'), 1, 1);
+    for (let i = 0; i < 500; i++) saveRun(`other-${i}`, {});
+    const root = path.join(subagentsRoot, 'runs');
+    expect(readRunArtifacts(root).some((run) => run.runId === 'target-old')).toBe(false);
+    const ctx = fakeCtx({ cwd: tmp(), hasUI: true });
+    Object.assign(ctx.ui, { custom: vi.fn() });
+    ext.exec.mockResolvedValue({ code: 0, stdout: '', stderr: '', killed: false, truncated: false });
+    const read = vi.spyOn(shared, 'readRunArtifacts');
+    expect((await ext.fleet({ action: 'result', runId: 'target' }, ctx)).content[0]?.text).toContain('saved result');
+    expect((await ext.cancel('target', ctx)).content[0]?.text).toContain('already finished');
+    await ext.command('patches', '', ctx);
+    expect(ext.exec).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(root, { prefix: 'target', recovery: true });
+    expect(read).toHaveBeenCalledWith(root, { prefix: 'target', recovery: false });
+    expect(read).toHaveBeenCalledWith(root, { runIds: new Set(['target-old']), recovery: false });
+    await ext.command('fleet', 'target', ctx);
+    expect(ctx.notes).toEqual([]);
   });
 
   it('compares only an exact or unique visible freshness prefix, never ambiguous or missing IDs', async () => {
@@ -615,6 +651,28 @@ describe('checkout scheduling', () => {
     } finally {
       await unblock();
       await ext.emit('session_shutdown', {}, ctx);
+    }
+  });
+
+  it('lists and durably cancels waiting reservations outside history before launch', async () => {
+    const ext = loadExtension();
+    const { ctx, unblock } = queuedPair();
+    try {
+      const root = path.join(subagentsRoot, 'runs');
+      for (const id of ['writer', 'verifier']) fs.utimesSync(path.join(root, 'subagents', id + '.json'), 1, 1);
+      for (let i = 0; i < 500; i++) saveRun(`old-${i}`, {});
+      expect(readRunArtifacts(root).some((r) => r.interrupted)).toBe(false);
+      await ext.emit('session_start', {}, ctx);
+      const list = await ext.fleet({ action: 'list' }, ctx);
+      for (const runId of ['writer', 'verifier']) {
+        expect(list.details.runs).toContainEqual(expect.objectContaining({ runId, status: 'queued' }));
+        expect((await ext.cancel(runId.slice(0, 4), ctx)).content[0]?.text).toContain('Cancelled');
+      }
+      await ext.emit('session_shutdown', {}, ctx);
+      expect(readRunArtifacts(root, { resumeOwner: ctx.sessionManager!.getSessionFile()! })).toEqual([]);
+    } finally {
+      await ext.emit('session_shutdown', {}, ctx);
+      await unblock();
     }
   });
 
@@ -744,6 +802,8 @@ describe('checkout scheduling', () => {
       promptOnly: { systemPrompt: 'persona' },
       skills: { skillPaths: ['/untrusted'] },
       oldUser: { projectProfile: false, skillPaths: [unknownSkill] },
+      corruptList: { projectProfile: false, projectSkills: false, skillPaths: 'bad' },
+      corruptItem: { projectProfile: false, projectSkills: false, skillPaths: [null] },
       user: { agent: 'reviewer', systemPrompt: 'persona', projectProfile: false },
     })) {
       saveRun(prompt, { ...fields, resume: { prompt, cwd, tools: ['read'], parentSession: sessionFile, ...opts } });

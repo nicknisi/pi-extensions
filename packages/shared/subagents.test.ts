@@ -9,7 +9,8 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as worktree from './worktree.js';
 import { claimRun } from './child-resume.js';
 import {
   ARTIFACT_RETENTION_MS,
@@ -95,7 +96,7 @@ describe('createSharedSlots', () => {
 });
 
 describe('sweepRunArtifacts', () => {
-  it('scans past the fleet limit only for interrupted runs belonging to a requested owner', () => {
+  it('bounds ordinary history by recency but finds older interrupted runs for the requested owner', () => {
     const root = tmpRoot();
     const ns = 'scan';
     for (let i = 0; i < 505; i++) writeArtifact(root, ns, { runId: String(i) });
@@ -107,11 +108,17 @@ describe('sweepRunArtifacts', () => {
       ownerSession: 'owner',
       resume: { prompt: 'resume' },
     } as const;
-    writeArtifact(root, ns, { ...interrupted, runId });
+    const old = writeArtifact(root, ns, { ...interrupted, runId });
+    fs.utimesSync(old, 1, 1);
+    const recent = writeArtifact(root, 'z-new', { runId: 'latest', startedAt: Date.now() + 1000 });
+    fs.utimesSync(recent, new Date(), new Date(Date.now() + 1000));
     writeArtifact(root, ns, { ...interrupted, runId: 'other', ownerSession: 'other' });
     writeArtifact(root, ns, { ...interrupted, runId: 'pending', verificationPending: true });
     writeArtifact(root, ns, { ...interrupted, runId: 'missing', resume: undefined });
-    expect(readRunArtifacts(root)).toHaveLength(500);
+    const history = readRunArtifacts(root);
+    expect(history).toHaveLength(500);
+    expect(history[0]?.runId).toBe('latest');
+    expect(history.some((r) => r.runId === runId)).toBe(false);
     expect(readRunArtifacts(root, { recovery: false, resumeOwner: 'owner' }).map((r) => r.runId)).toEqual([runId]);
   });
 
@@ -159,6 +166,26 @@ describe('sweepRunArtifacts', () => {
     expect(fs.existsSync(old)).toBe(false);
     expect(fs.existsSync(old.replace(/\.json$/, '.patch'))).toBe(false);
     expect(fs.existsSync(fresh)).toBe(true);
+  });
+
+  it('checks recovery digests only for requested runs', () => {
+    const root = tmpRoot();
+    const hash = createHash('sha256').update('original').digest('hex');
+    const backup = (runId: string) => {
+      const file = writeArtifact(root, 'workers', { runId });
+      const copy = file.replace('.json', `.patch.${hash}.input`);
+      fs.writeFileSync(copy, 'original');
+      return copy;
+    };
+    const selected = backup('selected-id');
+    backup('other');
+    const digest = vi.spyOn(worktree, 'matchesFileDigest');
+    try {
+      expect(readRunArtifacts(root, { prefix: 'sel' })).toMatchObject([{ recoveryPatches: [selected] }]);
+      expect(digest.mock.calls).toEqual([[selected, hash]]);
+    } finally {
+      digest.mockRestore();
+    }
   });
 
   it('discovers and expires older recovery patches independently of the last check', () => {

@@ -228,9 +228,19 @@ function projectSkill(file: string, cwd: string): boolean {
     const rel = path.relative(root, target);
     return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
   };
-  if (!path.isAbsolute(file) || inside(cwd, file)) return true;
+  if (!path.isAbsolute(file)) return true;
   try {
-    return inside(checkout(cwd), fs.realpathSync(file));
+    const target = fs.realpathSync(file);
+    const root = checkout(cwd);
+    if (!inside(cwd, file) && !inside(root, target)) return false;
+    // Home can itself be the working directory. Only exempt user skill
+    // roots, and check the destination too in case the skill was relinked.
+    const home = fs.realpathSync(os.homedir());
+    if (fs.realpathSync(cwd) !== home) return true;
+    return ![path.join(getAgentDir(), 'skills'), path.join(os.homedir(), '.agents', 'skills')].some((skills) => {
+      const canonical = path.resolve(home, path.relative(os.homedir(), skills));
+      return (inside(skills, file) || inside(canonical, file)) && inside(canonical, target);
+    });
   } catch {
     return true; // Cannot establish non-project provenance.
   }
@@ -336,10 +346,12 @@ function formatRunLine(run: RunArtifact): string {
 
 const readArtifactsCached = createCachedArtifactReader();
 
-function collectFleet(live: RunArtifact[], resultPrefix?: string): RunArtifact[] {
+function collectFleet(live: RunArtifact[], prefix?: string, recovery = false): RunArtifact[] {
   const root = artifactsRoot();
-  const stored = (resultPrefix ? readRunArtifacts : readArtifactsCached)(root);
-  return mergeFleet(stored, live, resultPrefix ? { root, prefix: resultPrefix } : undefined).map((run) => {
+  const stored = prefix ? readRunArtifacts(root, { prefix, recovery }) : readArtifactsCached(root);
+  const lookup = prefix && recovery ? { root, prefix } : undefined;
+  const runs = mergeFleet([...reservations.values(), ...stored], live, lookup);
+  return (prefix ? runs.filter((run) => run.runId.startsWith(prefix)) : runs).map((run) => {
     // A checkout reservation is already cancellable, before the runtime starts.
     if (run.interrupted && cancellables.has(run.runId))
       return {
@@ -905,7 +917,8 @@ async function collectPatches(pi: ExtensionAPI, cwd: string, state: PatchState):
     }
   }
   if (files.length === 0) return [];
-  const candidates = selectPendingPatches(files, readRunArtifacts(root, { recovery: false }), state.decisions);
+  const runIds = new Set(files.map((file) => file.runId));
+  const candidates = selectPendingPatches(files, readRunArtifacts(root, { recovery: false, runIds }), state.decisions);
   const entries = await mapLimit(candidates, PATCH_CHECK_CONCURRENCY, async ({ runId, patchPath, run }) => {
     let diff: Buffer;
     try {
@@ -1297,6 +1310,8 @@ class PatchesOverlay implements Component, Focusable {
 
 /** Live runId → AbortController, so the fleet tool can cancel in-flight runs. */
 const cancellables = new Map<string, AbortController>();
+// Resumes waiting for checkout admission are not in runtime.listRuns yet.
+const reservations = new Map<string, RunArtifact>();
 /** In-flight runs, so session_shutdown can wait for them to record themselves interrupted. */
 const inFlight = new Set<Promise<SpawnResult>>();
 
@@ -1361,7 +1376,7 @@ function openFleetOverlay(
   const cancelRun = (runId: string) => {
     const controller = cancellables.get(runId);
     if (!controller) {
-      const fresh = collectFleet(runtime.listRuns() as RunArtifact[]);
+      const fresh = collectFleet(runtime.listRuns() as RunArtifact[], runId);
       const run = fresh.find((r) => r.runId === runId);
       ctx.ui.notify(
         run && (run.status === 'running' || run.status === 'queued')
@@ -1586,6 +1601,11 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     pi.getAllTools().some((t) => t.name === 'bash' && t.sourceInfo.source === 'builtin');
   const authorizeLaunch = (opts?: ManagedOptions) => {
     if (!opts) return true;
+    if (
+      opts.skillPaths !== undefined &&
+      (!Array.isArray(opts.skillPaths) || opts.skillPaths.some((file) => typeof file !== 'string' || !file.trim()))
+    )
+      return false;
     // The runtime authorizes its own lease-protected disk copy, not just the
     // scheduling snapshot. Upgrade legacy readers on both before first use.
     if (!opts.worktree && Array.isArray(opts.tools) && !wantsTreeMutation(opts)) opts.builtinReadersOnly = true;
@@ -1702,11 +1722,13 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
             return stopped(message);
           }
           started = true;
+          reservations.delete(run.runId);
           return runtime.resumeDetached(resumable, { signal }).done;
         };
         const opts = resumable.resume;
         if (!opts || opts.worktree) return start();
         const cwd = opts.cwd ?? ctx.cwd;
+        reservations.set(run.runId, run);
         try {
           // Missing tools on a legacy resume mean SDK defaults, not our read-only list.
           if (!opts.tools || wantsTreeMutation(opts)) return await withWriters(cwd, signal, async () => {}, start);
@@ -1722,6 +1744,8 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
           // Only explicit cancellation consumes the durable claim. Exit leaves it retryable.
           if (signal.reason === HOST_EXIT) return stopped('Host exited before resume');
           return runtime.resumeDetached(resumable, { signal }).done;
+        } finally {
+          reservations.delete(run.runId);
         }
       };
       const done = startCancellable((signal) => ({ runId: run.runId, done: resume(signal) }));
@@ -2139,13 +2163,9 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const all = collectFleet(
-        runtime.listRuns() as RunArtifact[],
-        params.action === 'result' ? params.runId : undefined,
-      );
       if (params.action === 'list') {
         const scope = (params.scope ?? 'current') as FleetScope;
-        const runs = scopeFleetRuns(all, scope, ctx.sessionManager.getSessionFile());
+        const runs = collectFleetForScope(runtime, scope, ctx.sessionManager.getSessionFile());
         if (runs.length === 0) {
           return toolResult(
             scope === 'current'
@@ -2159,7 +2179,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       if (!params.runId) {
         return toolResult(`action=${params.action} requires a runId (or prefix).`);
       }
-      const matches = all.filter((r) => r.runId.startsWith(params.runId!));
+      const matches = collectFleet(runtime.listRuns(), params.runId, params.action === 'result');
       if (matches.length === 0) return toolResult(`No run matches '${params.runId}'.`);
       if (matches.length > 1) {
         return toolResult(`Ambiguous runId prefix; matches: ${matches.map((m) => m.runId.slice(0, 8)).join(', ')}`);
@@ -2212,7 +2232,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       const query = args.trim();
       if (/^freshness(?:\s|$)/u.test(query)) {
         const id = query.slice('freshness'.length).trim();
-        const matches = id ? collectFleet(runtime.listRuns()).filter((r) => r.runId.startsWith(id)) : [];
+        const matches = id ? collectFleet(runtime.listRuns(), id) : [];
         const run = matches.find((r) => r.runId === id) ?? (matches.length === 1 ? matches[0] : undefined);
         if (!run) {
           const message = !id
@@ -2236,7 +2256,10 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       }
       const scope: FleetScope = query === 'all' || (query !== '' && query !== 'current') ? 'all' : 'current';
       const parentSession = ctx.sessionManager.getSessionFile();
-      const runs = collectFleetForScope(runtime, scope, parentSession);
+      const prefix = query && query !== 'all' && query !== 'current' ? query : undefined;
+      const runs = prefix
+        ? collectFleet(runtime.listRuns(), prefix)
+        : collectFleetForScope(runtime, scope, parentSession);
 
       if (!ctx.hasUI) {
         postText(
@@ -2250,7 +2273,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         return;
       }
 
-      if (runs.length === 0) {
+      if (!prefix && runs.length === 0) {
         ctx.ui.notify(
           scope === 'current'
             ? 'No active subagent runs for the current session. Use /fleet all for persisted history.'
@@ -2263,12 +2286,11 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       // `/fleet <runId-prefix>` explicitly searches persisted history and
       // jumps straight to that run's detail view. `/fleet all` opens history.
       let initial: RunArtifact | undefined;
-      if (query && query !== 'all' && query !== 'current') {
-        const matches = runs.filter((r) => r.runId.startsWith(query));
-        if (matches.length === 1) {
-          initial = matches[0];
-        } else if (matches.length > 1) {
-          ctx.ui.notify(`Ambiguous run id '${query}' (${matches.length} matches); showing history`, 'warning');
+      if (prefix) {
+        if (runs.length === 1) {
+          initial = runs[0];
+        } else if (runs.length > 1) {
+          ctx.ui.notify(`Ambiguous run id '${query}' (${runs.length} matches); showing history`, 'warning');
         } else {
           ctx.ui.notify(`No run matches '${query}'; showing history`, 'warning');
         }
