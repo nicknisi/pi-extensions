@@ -409,13 +409,6 @@ export async function runScript(opts: RunScriptOptions): Promise<RunScriptResult
     };
     // Replay lookup must run before the first await so it happens in start order.
     const key = opts.replay ? agentKey(spawnOpts) : '';
-    // A dynamic declaration may run after an await, even after this call.
-    const cached = opts.replay?.take(
-      seq,
-      key,
-      compiled.metaPending ? pendingPolicy(script, args) : compiled.meta?.requiresJournal === true,
-    );
-
     let attempt: AbortController | undefined;
     let stopped = false;
     let restartRequested = false;
@@ -439,6 +432,20 @@ export async function runScript(opts: RunScriptOptions): Promise<RunScriptResult
       },
     };
     opts.onAgent?.(state);
+    // Even a refused replay is an attempted call for required evidence.
+    let cached: EngineSpawnOk | undefined;
+    try {
+      cached = opts.replay?.take(
+        seq,
+        key,
+        compiled.metaPending ? pendingPolicy(script, args) : compiled.meta?.requiresJournal === true,
+      );
+    } catch (error) {
+      state.status = 'failed';
+      state.error = error instanceof Error ? error.message : String(error);
+      state.endedAt = Date.now();
+      throw error;
+    }
 
     const settle = (res: EngineSpawnResult, status: AgentState['status']): void => {
       state.status = status;

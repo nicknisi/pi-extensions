@@ -213,6 +213,73 @@ return await agent('x');`,
     expect(restarted.agents[0]?.status).toBe('cached');
   });
 
+  it('releases a pre-aborted foreground writer without starting the script', async () => {
+    const opts = { root: tmpRoot(), label: 'cancelled', cwd: '.', args: {}, spawn: () => recordingSpawn([]) };
+    const run = startRun(new Map(), {
+      ...opts,
+      script: "log('started');await new Promise(()=>{});",
+      signal: AbortSignal.abort(),
+    });
+    await vi.waitFor(() => expect(run.status).toBe('stopped'));
+    await run.done;
+    expect(run.logs).toEqual([]);
+    const retry = startRun(new Map(), { ...opts, relaunch: run.id, script: 'return 1;' });
+    await retry.done;
+    expect(retry.status).toBe('completed');
+  });
+
+  it('keeps a matching side-effecting call on a relaunch with an unrelated option', async () => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'edit',
+      cwd: '.',
+      args: { plan: 'run' },
+      script: 'await agent(args.plan); return args.verify;',
+      spawn: () => recordingSpawn(calls),
+    };
+    const first = startRun(new Map(), opts);
+    await first.done;
+    const retry = startRun(new Map(), { ...opts, relaunch: first.id, args: { ...opts.args, verify: true } });
+    await retry.done;
+    expect(retry.summary).toBe('true');
+    expect(calls).toEqual(['run']);
+    await startRun(new Map(), { ...opts, relaunch: first.id, args: { ...opts.args, verify: true } }).done;
+    expect(calls).toEqual(['run']);
+  });
+
+  it('cannot certify a caught replay failure without the attempted journal row', async () => {
+    const root = tmpRoot(),
+      id = 'wf-01234567';
+    const dir = path.join(root, id);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ id, args: {}, status: 'stopped' }));
+    fs.writeFileSync(path.join(dir, 'script.js'), "await agent('edit');");
+    const seed = startRun(new Map(), {
+      root: tmpRoot(),
+      label: 'seed',
+      cwd: '.',
+      args: {},
+      script: "await agent('edit');",
+      spawn: () => recordingSpawn([]),
+    });
+    await seed.done;
+    fs.copyFileSync(path.join(seed.dir, 'journal.jsonl'), path.join(dir, 'journal.jsonl'));
+    const run = startRun(new Map(), {
+      root,
+      relaunch: id,
+      label: 'legacy',
+      cwd: '.',
+      args: {},
+      script: `try { await agent('edit') } catch {}
+export const meta={requiresJournal: typeof args !== 'undefined'};return {evidenceFile:null};`,
+      spawn: () => recordingSpawn([]),
+    });
+    await run.done;
+    expect(run.status).toBe('failed');
+    expect(run.summary).toMatch(/journal/);
+  });
+
   it.each(['', '// harmless edit\n'])('keeps completed legacy calls on relaunch with %j', async (edit) => {
     const root = tmpRoot();
     const old = startRun(new Map(), {
@@ -243,6 +310,27 @@ return await agent('x');`,
     });
     await again.done;
     expect(again.status).toBe('completed');
+    expect(calls).toEqual([]);
+    const failed = startRun(new Map(), {
+      root,
+      relaunch: old.id,
+      args: {},
+      cwd: '/tmp',
+      label: 'review',
+      spawn: () => recordingSpawn(calls),
+      script: "export const meta={requiresJournal:true};throw Error('before any call');",
+    });
+    await failed.done;
+    expect(failed.status).toBe('failed');
+    await startRun(new Map(), {
+      root,
+      relaunch: old.id,
+      args: {},
+      cwd: '/tmp',
+      label: 'again',
+      spawn: () => recordingSpawn(calls),
+      script: SCRIPT,
+    }).done;
     expect(calls).toEqual([]);
     const required = startRun(new Map(), {
       root,
@@ -560,6 +648,20 @@ return await agent('x');`,
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, 'script.js'), 'return args;');
     fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ id, args: 'old', status: 'failed' }));
+    const blocked = path.join(dir, `run.json.${process.pid}.tmp`);
+    fs.mkdirSync(blocked);
+    const same = startRun(new Map(), {
+      root,
+      relaunch: id,
+      args: 'old',
+      script: 'return args;',
+      label: 'legacy',
+      cwd: '/tmp',
+      spawn: () => recordingSpawn([]),
+    });
+    await same.done;
+    expect(formatRunResult(same)).toContain('Relaunch with');
+    fs.rmdirSync(blocked);
     expect(readStoredRun(root, id)).toMatchObject({ script: 'return args;', args: 'old' });
     const opts = {
       root,

@@ -30,7 +30,7 @@ export type WorkflowStatus = 'running' | 'completed' | 'failed' | 'stopped';
 
 export interface WorkflowRun {
   id: string;
-  attemptId: string;
+  attemptId: string | null;
   /** The specific saved attempt left behind by a failed publication (null for legacy runs). */
   staleAttemptId?: string | null;
   label: string;
@@ -130,13 +130,13 @@ function replaceFile(file: string, content: string): void {
 export function readStoredRun(
   root: string,
   id: string,
-  attemptId?: string,
+  attemptId?: string | null,
 ): (StoredRun & { script: string }) | undefined {
   if (!isWorkflowRunId(id)) return undefined;
   try {
     const dir = path.join(root, id);
     const stored = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8')) as StoredRun;
-    if (attemptId && stored.attemptId !== attemptId) return undefined;
+    if (attemptId !== undefined && (stored.attemptId ?? null) !== attemptId) return undefined;
     if (stored.attemptId && typeof stored.script !== 'string') return undefined;
     return { ...stored, script: stored.script ?? fs.readFileSync(path.join(dir, 'script.js'), 'utf8') };
   } catch {
@@ -437,31 +437,36 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
  * journal itself is append-only; the checksum file selects its live rows. */
 function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: StartRunOptions, changed: () => void) {
   const { dir, attemptId, controller } = run;
+  if (!attemptId) throw new Error('Missing workflow attempt');
   const journalFile = path.join(dir, 'journal.jsonl');
   const checksumFile = path.join(dir, 'journal.sha256');
-  // Edited scripts may replay matching calls, but not across different inputs or directories.
-  const inputs = createHash('sha256')
-    .update(JSON.stringify({ args: opts.args, cwd: opts.cwd }))
-    .digest('hex');
-  const sameInput =
-    previous &&
-    (!previous.cwd || previous.cwd === opts.cwd) &&
-    JSON.stringify(previous.args) === JSON.stringify(opts.args);
-  // Publish the replay identity with the input. Switching A -> B -> A must
-  // not resurrect A, even if B never got far enough to start an agent.
-  const replayId = sameInput ? (previous.replayId ?? previous.attemptId ?? attemptId) : attemptId;
-  const hashRow = (row: string) => createHash('sha256').update(replayId).update(inputs).update(row).digest('hex');
+  const sameDirectory = previous && (!previous.cwd || previous.cwd === opts.cwd);
+  const sameInput = sameDirectory && JSON.stringify(previous.args) === JSON.stringify(opts.args);
+  // Keep matching calls in an unchanged ordinary script, but never treat
+  // evidence from different arguments as a verified review of these inputs.
+  const rebind =
+    sameDirectory && !sameInput && previous.script === opts.script && previous.meta?.requiresJournal !== true;
+  const priorId = previous?.replayId ?? previous?.attemptId ?? attemptId;
+  const replayId = sameInput ? priorId : attemptId;
+  const digestFor = (id: string, args: unknown) => {
+    const inputs = createHash('sha256')
+      .update(JSON.stringify({ args, cwd: opts.cwd }))
+      .digest('hex');
+    return (row: string) => createHash('sha256').update(id).update(inputs).update(row).digest('hex');
+  };
+  const hashRow = digestFor(replayId, opts.args);
+  const priorHash = rebind ? digestFor(priorId, previous.args) : hashRow;
   const hashes = readHashes(checksumFile);
   const prior: JournalEntry[] = [];
   const raw = journalText(journalFile);
   let separator = raw && !raw.endsWith('\n') ? '\n' : '';
-  if (sameInput) {
+  if (sameInput || rebind) {
     const rows = parseJournal(raw).sort((a, b) => a.seq - b.seq);
     const allowLegacy =
-      (!previous.attemptId || hashes.get(0)?.startsWith('legacy:')) && previous.meta?.requiresJournal !== true;
+      (!previous.attemptId && previous.meta?.requiresJournal !== true) || hashes.get(0)?.startsWith('legacy:');
     for (const row of rows) {
       if (row.seq !== prior.length || row.result.ok !== true) break;
-      const hash = hashRow(JSON.stringify(row));
+      const hash = priorHash(JSON.stringify(row));
       if (!previous.attemptId && allowLegacy) hashes.set(row.seq, `legacy:${hash}`);
       const saved = hashes.get(row.seq);
       if (saved !== hash && !(allowLegacy && saved === `legacy:${hash}`)) break;
@@ -493,6 +498,11 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
         fs.appendFileSync(journalFile, separator + row + '\n');
         separator = '';
         fs.appendFileSync(checksumFile, `${entry.seq} ${hash}\n`);
+      } else if (rebind) {
+        // Bind only rows actually replayed, never an unvisited suffix.
+        const inherited = 'legacy:' + hash;
+        fs.appendFileSync(checksumFile, `${entry.seq} ${inherited}\n`);
+        hashes.set(entry.seq, inherited);
       }
       journalHashes.set(entry.seq, hash);
     } catch {
@@ -540,7 +550,7 @@ function openJournal(run: WorkflowRun, previous: StoredRun | undefined, opts: St
     }
     return journal;
   }
-  const legacy = hashes.get(0)?.startsWith('legacy:');
+  const legacy = rebind || hashes.get(0)?.startsWith('legacy:');
   return { replayId, replay: createReplay(prior, record, invalidate, legacy), evidence };
 }
 
@@ -586,7 +596,7 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
     if (previous) {
       if (previous.script !== opts.script || JSON.stringify(previous.args) !== JSON.stringify(inputArgs))
         run.staleAttemptId = previous.attemptId ?? null;
-      else if (previous.attemptId) run.attemptId = previous.attemptId;
+      else run.attemptId = previous.attemptId ?? null;
     }
     run.status = 'failed';
     run.summary = summary;
@@ -605,7 +615,7 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
   const persist = () => {
     const stored: StoredRun = {
       id,
-      attemptId: run.attemptId,
+      attemptId,
       replayId,
       script: opts.script,
       label: run.label,
@@ -676,35 +686,37 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
   stopped.catch(() => {});
 
   run.done = Promise.race([
-    runScript({
-      script: opts.script,
-      args: opts.args,
-      spawn,
-      cwd: opts.cwd,
-      ...(opts.stallMs !== undefined ? { stallMs: opts.stallMs } : {}),
-      gate,
-      ...(checkpoint ? { checkpoint } : {}),
-      ...(ask ? { ask } : {}),
-      replay,
-      onMeta: (meta) => {
-        run.meta = meta;
-        persist();
-        changed();
-      },
-      onAgent: (state) => {
-        run.agents.push(state);
-        changed();
-      },
-      onLog: (line) => {
-        if (line.startsWith('── ')) {
-          const title = line.slice(3);
-          run.currentPhase = title;
-          if (!run.phases.includes(title)) run.phases.push(title);
-        }
-        if (run.logs.length < MAX_LOG_LINES) run.logs.push(truncate(line, MAX_LOG_CHARS));
-        changed();
-      },
-    }),
+    controller.signal.aborted
+      ? Promise.reject(new Error('Stopped'))
+      : runScript({
+          script: opts.script,
+          args: opts.args,
+          spawn,
+          cwd: opts.cwd,
+          ...(opts.stallMs !== undefined ? { stallMs: opts.stallMs } : {}),
+          gate,
+          ...(checkpoint ? { checkpoint } : {}),
+          ...(ask ? { ask } : {}),
+          replay,
+          onMeta: (meta) => {
+            run.meta = meta;
+            persist();
+            changed();
+          },
+          onAgent: (state) => {
+            run.agents.push(state);
+            changed();
+          },
+          onLog: (line) => {
+            if (line.startsWith('── ')) {
+              const title = line.slice(3);
+              run.currentPhase = title;
+              if (!run.phases.includes(title)) run.phases.push(title);
+            }
+            if (run.logs.length < MAX_LOG_LINES) run.logs.push(truncate(line, MAX_LOG_CHARS));
+            changed();
+          },
+        }),
     stopped,
   ])
     .then((result) => {
