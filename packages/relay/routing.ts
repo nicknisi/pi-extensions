@@ -34,9 +34,11 @@ export function resolveReplyTarget(
   reference: string,
   pending: Letter[],
   branch: readonly unknown[],
+  senderAddr?: string,
 ): { target?: ReplyTarget; error?: string } {
   if (!ID.test(reference)) return { error: 'replyTo must be a message ID or a nonempty unique prefix.' };
   const candidates: ReplyTarget[] = pending.map((ask) => ({ id: ask.id, addr: ask.from.addr, ask: true }));
+  const historicalAsks: ReplyTarget[] = [];
   for (const entry of branch) {
     if (typeof entry !== 'object' || entry === null) continue;
     const e = entry as Record<string, unknown>;
@@ -44,16 +46,18 @@ export function resolveReplyTarget(
     const d = e.details;
     if (typeof d !== 'object' || d === null) continue;
     const data = d as Record<string, unknown>;
-    if (data.kind !== 'message' && data.kind !== 'reply') continue;
+    if (data.kind !== 'message' && data.kind !== 'reply' && data.kind !== 'ask') continue;
     if (typeof data.id !== 'string' || !ID.test(data.id) || typeof data.from !== 'object' || data.from === null)
       continue;
     const addr = (data.from as Record<string, unknown>).addr;
     if (typeof addr !== 'string' || !ADDRESS.test(addr)) continue;
-    candidates.push({ id: data.id, addr, ask: false });
+    if (data.kind === 'ask') historicalAsks.push({ id: data.id, addr, ask: true });
+    else candidates.push({ id: data.id, addr, ask: false });
   }
   const matches = new Map<string, ReplyTarget>();
-  const exact = candidates.filter((candidate) => candidate.id === reference);
-  for (const candidate of exact.length ? exact : candidates) {
+  const scoped = senderAddr === undefined ? candidates : candidates.filter((c) => c.addr === senderAddr);
+  const exact = scoped.filter((candidate) => candidate.id === reference);
+  for (const candidate of exact.length ? exact : scoped) {
     if (!candidate.id.startsWith(reference)) continue;
     const key = `${candidate.id}\0${candidate.addr}`;
     matches.set(key, { ...candidate, ask: candidate.ask || matches.get(key)?.ask === true });
@@ -62,9 +66,17 @@ export function resolveReplyTarget(
     return {
       error: `No received message or pending ask matches ${JSON.stringify(reference)} in the active conversation. Use its full ID or list pending asks.`,
     };
+  // Closed asks are never destinations. They can only disqualify an ID
+  // reused by another peer until the sender is explicitly selected.
+  if (!senderAddr && matches.size === 1) {
+    const target = matches.values().next().value!;
+    for (const old of historicalAsks) {
+      if (old.id === target.id && old.addr !== target.addr) matches.set(`${old.id}\0${old.addr}`, old);
+    }
+  }
   if (matches.size !== 1)
     return {
-      error: `Reply ID ${JSON.stringify(reference)} is ambiguous. Use a longer prefix or full ID. Sender addresses: ${[...new Set([...matches.values()].map((m) => m.addr))].join(', ')}.`,
+      error: `Reply ID ${JSON.stringify(reference)} is ambiguous. Use a longer prefix, full ID or specify the sender address in to. Sender addresses: ${[...new Set([...matches.values()].map((m) => m.addr))].join(', ')}.`,
     };
   return { target: matches.values().next().value! };
 }

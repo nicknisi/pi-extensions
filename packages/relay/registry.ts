@@ -264,13 +264,14 @@ function readRecordFromDirectory(directory: RelayDirectoryHandle, addr: string):
   return null;
 }
 
-export function readRecord(root: string, addr: string): SessionRecord | null {
+export function readRecord(root: string, addr: string, strict = false): SessionRecord | null {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root);
   if (relay === null) return null;
   try {
     return readRecordFromDirectory(relay, addr);
   } catch (error) {
+    if (strict) throw error;
     rethrowFilesystemError(error);
     return null;
   } finally {

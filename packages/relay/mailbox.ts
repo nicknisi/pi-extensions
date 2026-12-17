@@ -85,7 +85,7 @@ function assertInboxFileToken(fileToken: string): void {
 }
 
 /** Atomic deposit: write to a random exclusive tmp sibling, then rename into place. */
-export function deposit(root: string, toAddr: string, letter: Letter): void {
+export function deposit(root: string, toAddr: string, letter: Letter, onPublished?: () => void): void {
   assertPathSegment(toAddr, 'relay address');
   const relay = openRelayRoot(root, true)!;
   try {
@@ -94,7 +94,7 @@ export function deposit(root: string, toAddr: string, letter: Letter): void {
     relay.verifyFile('audit.log');
     const inbox = relay.openDirectory(`${toAddr}.inbox`, true)!;
     try {
-      inbox.writeFileAtomic(letterFileName(letter), JSON.stringify(letter));
+      inbox.writeFileAtomic(letterFileName(letter), JSON.stringify(letter), onPublished);
     } finally {
       inbox.close();
     }
@@ -367,8 +367,9 @@ export function readClaimedLetter(root: string, addr: string, claimToken: string
         }
         return parsed;
       } catch (error) {
-        rethrowFilesystemError(error);
-        return null;
+        // Invalid JSON is discardable. An unreadable claim is still undelivered.
+        if (error instanceof SyntaxError) return null;
+        throw error;
       } finally {
         claim.close();
       }
@@ -557,7 +558,9 @@ export function sweepAcknowledgements(root: string, addr: string, now: number, r
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function fileExistsInClaims(relay: RelayDirectoryHandle, addr: string, fileName: string): boolean {
+type QueueCheck = (dir: RelayDirectoryHandle) => boolean;
+
+function matchesClaim(relay: RelayDirectoryHandle, addr: string, check: QueueCheck): boolean {
   const claims = relay.openDirectory(claimsDirectoryName(addr));
   if (claims === null) return false;
   try {
@@ -568,7 +571,7 @@ function fileExistsInClaims(relay: RelayDirectoryHandle, addr: string, fileName:
       const claim = claims.openDirectory(entry.name);
       if (claim === null) continue;
       try {
-        if (claim.fileExists(fileName)) return true;
+        if (check(claim)) return true;
       } finally {
         claim.close();
       }
@@ -579,20 +582,24 @@ function fileExistsInClaims(relay: RelayDirectoryHandle, addr: string, fileName:
   }
 }
 
-function receiptFileExists(relay: RelayDirectoryHandle, addr: string, fileName: string): boolean {
+function matchesQueue(relay: RelayDirectoryHandle, addr: string, check: QueueCheck): boolean {
   // Check claims on both sides of the live inbox. This avoids observing a
   // false absence while a descriptor-relative rename moves in either
   // direction between a claim and the current inbox.
-  if (fileExistsInClaims(relay, addr, fileName)) return true;
+  if (matchesClaim(relay, addr, check)) return true;
   const inbox = relay.openDirectory(`${addr}.inbox`);
   if (inbox !== null) {
     try {
-      if (inbox.fileExists(fileName)) return true;
+      if (check(inbox)) return true;
     } finally {
       inbox.close();
     }
   }
-  return fileExistsInClaims(relay, addr, fileName);
+  return matchesClaim(relay, addr, check);
+}
+
+function receiptFileExists(relay: RelayDirectoryHandle, addr: string, fileName: string): boolean {
+  return matchesQueue(relay, addr, (dir) => dir.fileExists(fileName));
 }
 
 /**
@@ -642,6 +649,73 @@ export async function awaitReceipt(
 
 export const ASK_HISTORY_LIMIT = 128;
 
+/** Serialize synchronous ask transitions on the stable directory, not a replaced JSON inode. */
+export function withAskLock<T>(root: string, addr: string, update: () => T): T {
+  assertPathSegment(addr, 'relay address');
+  const relay = openRelayRoot(root, true)!;
+  try {
+    const asks = relay.openDirectory(`${addr}.asks`, true)!;
+    try {
+      asks.lockExclusive();
+      return update();
+    } finally {
+      asks.close();
+    }
+  } finally {
+    relay.close();
+  }
+}
+
+function closedFile(letter: Letter) {
+  return `closed-${letterDigest(letter)}.done`;
+}
+
+/** A failed tracking write can leave the question in the queue but not in pending. */
+export function withdrawIncomingAsk(root: string, addr: string, id: string, sender: string): void {
+  if (readIncomingAsk(root, addr, id)?.from.addr === sender) {
+    clearAsk(root, addr, id, 'in');
+    return;
+  }
+  const relay = openRelayRoot(root);
+  if (!relay) return;
+  try {
+    matchesQueue(relay, addr, (dir) => {
+      for (const token of inboxFileTokens(dir)) {
+        if (inboxFileTokenParts(token)?.id !== id) continue;
+        const letter = storedAsk(dir, token);
+        if (letter?.kind === 'ask' && letter.id === id && letter.from?.addr === sender) {
+          writeAskJson(root, addr, closedFile(letter), true);
+          return true;
+        }
+      }
+      return false;
+    });
+  } finally {
+    relay.close();
+  }
+}
+
+/** Closed while still queued: discard just this retry, without manufacturing a receipt. */
+export function discardClosedAsk(root: string, addr: string, letter: Letter, claim: string, token: string): boolean {
+  const relay = openRelayRoot(root);
+  if (!relay) return false;
+  try {
+    const asks = relay.openDirectory(`${addr}.asks`);
+    if (!asks) return false;
+    try {
+      const name = closedFile(letter);
+      if (!asks.fileExists(name)) return false;
+      if (discardClaimedLetter(root, addr, claim, token) && !receiptFileExists(relay, addr, token))
+        asks.unlinkFile(name);
+      return true;
+    } finally {
+      asks.close();
+    }
+  } finally {
+    relay.close();
+  }
+}
+
 export interface AskResult {
   state: 'answered' | 'declined' | 'cancelled';
   body?: string;
@@ -656,6 +730,8 @@ export interface OutAsk {
   body: string;
   ts: number;
   result?: AskResult;
+  /** Other instances of the same session cannot see our in-memory waiter. */
+  waitUntil?: number;
 }
 
 function askFileName(askId: string): string {
@@ -669,13 +745,36 @@ function outAskFileName(askId: string): string {
   return `out-${askId}.json`;
 }
 
-function writeAskJson(root: string, addr: string, fileName: string, value: unknown): void {
+function storedAsk(asks: RelayDirectoryHandle, fileName: string) {
+  const raw = asks.readFile(fileName);
+  if (raw === null) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+// Older receivers stored an incoming out-X ask in the outgoing X slot.
+function legacyIncoming(asks: RelayDirectoryHandle, name: string): Letter | undefined {
+  if (!/^out-/i.test(name)) return;
+  const value = storedAsk(asks, name);
+  if (value?.kind === 'ask' && value.id + '.json' === name) return value;
+}
+
+function writeAskJson(root: string, addr: string, fileName: string, value: unknown, onPublished?: () => void): void {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root, true)!;
   try {
     const asks = relay.openDirectory(`${addr}.asks`, true)!;
     try {
-      asks.writeFileAtomic(fileName, JSON.stringify(value));
+      const legacy = legacyIncoming(asks, fileName);
+      if (legacy) {
+        const dest = askFileName(legacy.id);
+        if (asks.fileExists(dest)) throw new Error('Conflicting incoming ask record');
+        asks.writeFileAtomic(dest, JSON.stringify(legacy));
+      }
+      asks.writeFileAtomic(fileName, JSON.stringify(value), onPublished);
     } finally {
       asks.close();
     }
@@ -688,21 +787,25 @@ export function trackIncomingAsk(root: string, addr: string, letter: Letter): vo
   writeAskJson(root, addr, askFileName(letter.id), letter);
 }
 
-/** Evict oldest history, never a live waiter or an incoming question. */
-export function reserveAskSlot(root: string, addr: string, active: ReadonlyMap<string, unknown>): void {
+/** Choose old records now, but do not evict until the replacement is on disk and deposited. */
+export function planAskEvictions(root: string, addr: string, active: ReadonlyMap<string, unknown>): string[] {
   const ids = outgoingAskIds(root, addr);
-  if (ids.length < ASK_HISTORY_LIMIT) return;
+  if (ids.length < ASK_HISTORY_LIMIT) return [];
   const candidates = ids
     .filter((id) => !active.has(id))
-    .map((id) => ({ id, ts: readOutgoingAsk(root, addr, id)?.ts ?? 0 }))
+    .flatMap((id) => {
+      const out = readOutgoingAsk(root, addr, id);
+      if (!out || (!out.result && (out.waitUntil ?? 0) > Date.now())) return [];
+      return [{ id, ts: out.ts }];
+    })
     .sort((a, b) => a.ts - b.ts);
   const count = ids.length - ASK_HISTORY_LIMIT + 1;
   if (candidates.length < count) throw new Error('Too many active relay asks.');
-  for (const { id } of candidates.slice(0, count)) clearAsk(root, addr, id, 'out');
+  return candidates.slice(0, count).map(({ id }) => id);
 }
 
-export function trackOutgoingAsk(root: string, addr: string, out: OutAsk): void {
-  writeAskJson(root, addr, outAskFileName(out.askId), out);
+export function trackOutgoingAsk(root: string, addr: string, out: OutAsk, onPublished?: () => void): void {
+  writeAskJson(root, addr, outAskFileName(out.askId), out, onPublished);
 }
 
 function readAskFile(root: string, addr: string, fileName: string): unknown | null {
@@ -713,21 +816,21 @@ function readAskFile(root: string, addr: string, fileName: string): unknown | nu
     const asks = relay.openDirectory(`${addr}.asks`);
     if (asks === null) return null;
     try {
-      const raw = asks.readFile(fileName);
-      return raw === null ? null : JSON.parse(raw);
+      // A failed read must reach the claim retry path, not look like an
+      // unrelated letter whose delivery can safely be acknowledged.
+      return storedAsk(asks, fileName);
     } finally {
       asks.close();
     }
-  } catch (error) {
-    rethrowFilesystemError(error);
-    return null;
   } finally {
     relay.close();
   }
 }
 
 export function readIncomingAsk(root: string, addr: string, askId: string): Letter | null {
-  const parsed = readAskFile(root, addr, askFileName(askId));
+  const parsed =
+    readAskFile(root, addr, askFileName(askId)) ??
+    (/^out-/i.test(askId) ? readAskFile(root, addr, askId + '.json') : null);
   return parsed && (parsed as Letter).id === askId ? (parsed as Letter) : null;
 }
 
@@ -756,14 +859,27 @@ export function clearAsk(root: string, addr: string, askId: string, side?: 'in' 
     if (asks === null) return;
     try {
       const files = [];
-      if (side !== 'out') files.push(askFileName(askId));
-      if (side !== 'in') files.push(outAskFileName(askId));
+      if (side === 'in') {
+        // A failed delivery can be answered or withdrawn during its retry backoff.
+        // Keep the exact digest on disk until the queued copy is discarded.
+        const incoming = readIncomingAsk(root, addr, askId);
+        if (incoming && receiptFileExists(relay, addr, letterFileName(incoming))) {
+          asks.writeFileAtomic(closedFile(incoming), 'closed');
+        }
+      }
+      if (side !== 'out') {
+        files.push(askFileName(askId));
+        if (legacyIncoming(asks, askId + '.json')) files.push(askId + '.json');
+      }
+      if (side !== 'in' && !legacyIncoming(asks, outAskFileName(askId))) files.push(outAskFileName(askId));
       for (const fileName of files) {
         try {
           asks.unlinkFile(fileName);
         } catch (error) {
+          // Never acknowledge a withdrawal while the question is still answerable.
+          if (side === 'in') throw error;
           rethrowFilesystemError(error);
-          // deletion remains best-effort for ordinary I/O failures
+          // History eviction and legacy cleanup are best effort.
         }
       }
     } finally {
@@ -863,7 +979,8 @@ export function readAudit(root: string, limit = 50): AuditRecord[] {
 /** Resolve a pending ask by explicit replyTo id or unique prefix. No inference. */
 export function resolveAskByRef(root: string, addr: string, replyTo: string): Letter | null {
   if (!replyTo) return null; // empty prefix matches every id — an explicit ref is required
-  return pendingAsks(root, addr).find((a) => a.id === replyTo || a.id.startsWith(replyTo)) ?? null;
+  const matches = pendingAsks(root, addr).filter((a) => a.id.startsWith(replyTo));
+  return matches.find((a) => a.id === replyTo) ?? (matches.length === 1 ? matches[0]! : null);
 }
 
 /** Asks we have received and not yet answered, oldest first. */
@@ -878,7 +995,7 @@ export function pendingAsks(root: string, addr: string): Letter[] {
       const names = asks
         .readDirectory()
         .filter((entry) => {
-          if (!entry.name.endsWith('.json') || entry.name.startsWith('out-')) return false;
+          if (!entry.name.endsWith('.json')) return false;
           if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay ask: ${entry.name}`);
           return entry.isFile();
         })
@@ -890,19 +1007,21 @@ export function pendingAsks(root: string, addr: string): Letter[] {
           const raw = asks.readFile(name);
           if (raw === null) continue;
           const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed.id === 'string') out.push(parsed as Letter);
+          if (
+            parsed?.kind === 'ask' &&
+            typeof parsed.id === 'string' &&
+            (name === askFileName(parsed.id) || name === parsed.id + '.json')
+          )
+            out.push(parsed as Letter);
         } catch (error) {
-          rethrowFilesystemError(error);
-          // skip corrupt entry
+          // Never route a reply against an incomplete set after an I/O error.
+          if (!(error instanceof SyntaxError)) throw error;
         }
       }
       return out;
     } finally {
       asks.close();
     }
-  } catch (error) {
-    rethrowFilesystemError(error);
-    return [];
   } finally {
     relay.close();
   }
@@ -922,15 +1041,19 @@ export function outgoingAskIds(root: string, addr: string): string[] {
         .filter((entry) => {
           if (!entry.name.startsWith('out-') || !entry.name.endsWith('.json')) return false;
           if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay ask: ${entry.name}`);
-          return entry.isFile();
+          if (!entry.isFile()) return false;
+          try {
+            return !legacyIncoming(asks, entry.name);
+          } catch (error) {
+            rethrowFilesystemError(error);
+            // Count an unreadable slot conservatively. Admission must not assume space is free.
+            return true;
+          }
         })
         .map((entry) => entry.name.slice('out-'.length, -'.json'.length));
     } finally {
       asks.close();
     }
-  } catch (error) {
-    rethrowFilesystemError(error);
-    return [];
   } finally {
     relay.close();
   }

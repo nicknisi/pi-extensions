@@ -111,6 +111,12 @@ it('resolves ordinary replies from only the active branch and rejects conflictin
     ).error,
   ).toContain('ambiguous');
   expect(resolveReplyTarget(id, [], [entry, entry]).target?.addr).toBe(peer.addr);
+  const other = record('other');
+  const longer = { ...entry, details: { ...entry.details, id: id + '-longer', from: { addr: other.addr } } };
+  expect(resolveReplyTarget(id, [], [entry, longer], other.addr).target).toMatchObject({
+    addr: other.addr,
+    id: id + '-longer',
+  });
   expect(
     resolveReplyTarget(id, [], [entry, { ...entry, details: { ...entry.details, id: `${id}-longer` } }]).target?.id,
   ).toBe(id);

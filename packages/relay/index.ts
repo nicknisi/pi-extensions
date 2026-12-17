@@ -38,6 +38,9 @@ import {
   clearAsk,
   deposit,
   discardClaimedLetter,
+  discardClosedAsk,
+  withdrawIncomingAsk,
+  withAskLock,
   letterDigest,
   MAX_BODY_CHARS,
   outgoingAskIds,
@@ -46,7 +49,7 @@ import {
   readAudit,
   readIncomingAsk,
   readOutgoingAsk,
-  reserveAskSlot,
+  planAskEvictions,
   recoverInboxClaims,
   requeueClaimedLetter,
   trackIncomingAsk,
@@ -83,7 +86,7 @@ function askResult(out: OutAsk, waiting: boolean, reason?: string, receipt?: Sen
   const state = out.result?.state ?? (waiting ? 'waiting' : 'unanswered');
   const body = out.result?.body;
   const label = state === 'answered' ? 'answered — peer replied' : state;
-  const header = `Ask ${out.askId} to ${out.toAddr}: ${label}`;
+  const header = `Ask ${out.askId} to ${out.toAddr}: ${label}${receipt === 'uncertain' ? ' (delivery unconfirmed; check result before resending)' : ''}`;
   const text =
     body === undefined
       ? `${header}${reason && !out.result ? ` (${reason})` : ''}.`
@@ -255,7 +258,7 @@ export default function relay(pi: ExtensionAPI) {
   }
 
   /** Hand a letter to pi (or to a waiting ask). Returns false if the session refused every delivery attempt. */
-  function deliver(letter: Letter): boolean {
+  function deliver(letter: Letter): boolean | 'conflict' {
     // Audited after the delivery attempts below: a 'deliver' record means the
     // session actually accepted the letter; refusal records 'deliver-failed'
     // (the caller requeues, so logging here would duplicate every retry).
@@ -277,26 +280,30 @@ export default function relay(pi: ExtensionAPI) {
       });
     // IDs alone never authorize a transition. Check the original address,
     // not a possibly reassigned alias or display name, even for fast replies.
-    if ((letter.kind === 'reply' || letter.kind === 'decline' || letter.kind === 'cancel') && letter.replyTo) {
+    if (letter.kind === 'cancel' && letter.replyTo) {
+      // A withdrawal concerns the sender's question, never our outgoing one.
+      withdrawIncomingAsk(root, self!.addr, letter.replyTo, letter.from.addr);
+    } else if ((letter.kind === 'reply' || letter.kind === 'decline') && letter.replyTo) {
       const me = self!.addr;
       const id = letter.replyTo;
-      if (letter.kind === 'cancel' && readIncomingAsk(root, me, id)?.from?.addr === letter.from.addr) {
-        clearAsk(root, me, id, 'in');
-      }
       const out = readOutgoingAsk(root, me, id);
       if (out?.toAddr === letter.from.addr) {
-        if (out.result?.consumedDigest === letterDigest(letter)) return true;
+        if (out.result?.consumedDigest === letterDigest(letter)) {
+          askWaiters.get(id)?.('response received', out.result);
+          return true;
+        }
         if (!out.result) {
           const waiter = askWaiters.get(id);
           out.result = {
-            state: letter.kind === 'reply' ? 'answered' : letter.kind === 'decline' ? 'declined' : 'cancelled',
+            state: letter.kind === 'reply' ? 'answered' : 'declined',
             body: letter.body.slice(0, MAX_BODY_CHARS),
             truncated: letter.body.length > MAX_BODY_CHARS,
             ...(waiter && { consumedDigest: letterDigest(letter) }),
           };
-          trackOutgoingAsk(root, me, out);
+          // Once visible, this exact response belongs to the waiter, even if
+          // directory sync fails and the claim must be retried.
+          trackOutgoingAsk(root, me, out, () => waiter?.('response received', out.result));
           if (waiter) {
-            waiter('response received', out.result);
             auditDelivery('deliver');
             return true;
           }
@@ -306,6 +313,8 @@ export default function relay(pi: ExtensionAPI) {
     }
     if (letter.kind === 'ask') {
       const existing = readIncomingAsk(root, self!.addr, letter.id);
+      // Only one pending question can be addressed by a given replyTo.
+      if (existing && letterDigest(existing) !== letterDigest(letter)) return 'conflict';
       if (!existing) trackIncomingAsk(root, self!.addr, letter);
     }
     // details feeds the TUI renderer only (never sent to the LLM); content
@@ -385,12 +394,20 @@ export default function relay(pi: ExtensionAPI) {
         // the digest suppresses the duplicate
       }
     };
+    const retry = (fileToken: string) => {
+      lastDeliveryFailureAt = Date.now();
+      try {
+        requeueClaimedLetter(root, me, claimToken, fileToken);
+      } catch {
+        // The durable claim is still recoverable on the next session_start.
+      }
+    };
     for (const fileToken of fileTokens) {
       let letter: Letter | null = null;
       try {
         letter = readClaimedLetter(root, me, claimToken, fileToken);
       } catch {
-        // transient read failure — keep it claimed rather than discarding
+        retry(fileToken);
         continue;
       }
       if (!letter) {
@@ -403,38 +420,37 @@ export default function relay(pi: ExtensionAPI) {
         }
         continue;
       }
-      if (letter.kind === 'ask' && delivered.has(`withdrawn:${letter.from.addr}:${letter.id}`)) {
-        // The ask may have been requeued before its withdrawal was accepted.
-        try {
-          discardClaimedLetter(root, me, claimToken, fileToken);
-        } catch {
-          /* retry on recovery */
-        }
-        continue;
-      }
       if (delivered.has(letterDigest(letter))) {
         // already-accepted letter: a redelivery (crash between delivery and ack)
         ack(fileToken);
         continue;
       }
-      let accepted = false;
+      let accepted: boolean | 'conflict' | 'discarded' = false;
       try {
-        accepted = deliver(letter);
+        const current = letter;
+        accepted =
+          current.kind === 'message'
+            ? deliver(current)
+            : withAskLock(root, me, () => {
+                if (current.kind === 'ask') {
+                  if (discardClosedAsk(root, me, current, claimToken, fileToken)) return 'discarded' as const;
+                  if (delivered.has(`withdrawn:${current.from.addr}:${current.id}`)) return 'conflict' as const;
+                }
+                return deliver(current);
+              });
+        if (accepted === 'discarded') continue;
+        if (accepted === 'conflict') {
+          discardClaimedLetter(root, me, claimToken, fileToken);
+          continue;
+        }
       } catch {
         // a malformed delivery never blocks the rest of the claim
       }
-      if (accepted) {
+      if (accepted === true) {
         noteDelivered(letter);
         ack(fileToken);
       } else {
-        lastDeliveryFailureAt = Date.now();
-        // Not handed to the session — atomically return it to the live inbox
-        // so the watch/poll retries it.
-        try {
-          requeueClaimedLetter(root, me, claimToken, fileToken);
-        } catch {
-          // stays claimed; the next session_start recovers it
-        }
+        retry(fileToken);
       }
     }
     // claimInbox renamed the watched inbox dir away and created a fresh one,
@@ -513,7 +529,7 @@ export default function relay(pi: ExtensionAPI) {
     kind: Letter['kind'],
     body: string,
     replyTo?: string,
-    beforeDeposit?: (letter: Letter) => void,
+    beforeDeposit?: (letter: Letter) => void | false | (() => void),
     afterDeposit?: () => void,
   ): Promise<{ letter?: Letter; verdict?: string; receipt?: SendReceipt; error?: string }> {
     const presence = presenceOf(target);
@@ -523,15 +539,44 @@ export default function relay(pi: ExtensionAPI) {
     const letter = makeLetter(target.addr, kind, body, replyTo);
     // Runs after the policy gate but before the letter is visible to the
     // peer, so an ask's reply waiter exists before any reply can arrive.
-    beforeDeposit?.(letter);
-    deposit(root, target.addr, letter);
-    policy.recordSend(body, target.addr);
-    afterDeposit?.();
+    const publish = () => {
+      const rollback = beforeDeposit?.(letter);
+      if (rollback === false) return { error: 'The question is no longer outstanding.' };
+      let published = false;
+      let uncertain = false;
+      try {
+        deposit(root, target.addr, letter, () => {
+          published = true;
+        });
+      } catch (error) {
+        if (!published) {
+          rollback?.();
+          throw error;
+        }
+        // The letter is already visible, including to another process.
+        uncertain = true;
+      }
+      policy.recordSend(body, target.addr);
+      try {
+        afterDeposit?.();
+      } catch {
+        return { letter, receipt: 'uncertain' as const, verdict: 'published, local cleanup failed; do not resend' };
+      }
+      if (uncertain)
+        return {
+          letter,
+          receipt: 'uncertain' as const,
+          verdict: 'published, durability unconfirmed; do not blindly resend',
+        };
+    };
+    const early = kind === 'message' ? publish() : withAskLock(root, letter.from.addr, publish);
+    if (early) return early;
     if (presence === 'live') {
       // Grace for a live peer whose fs.watch hasn't fired yet: poll up to
       // ~3s (the watcher's own poll-fallback cadence) before settling on
       // 'queued' — awaitReceipt still resolves early on consumption.
-      const receipt = await awaitReceipt(root, target.addr, letter, 3000);
+      // Publication already succeeded. Receipt observation cannot unsend mail.
+      const receipt = await awaitReceipt(root, target.addr, letter, 3000).catch(() => 'uncertain' as const);
       return {
         letter,
         receipt,
@@ -838,37 +883,39 @@ export default function relay(pi: ExtensionAPI) {
           // an ordinary message while the tool times out.
           const message = params.message;
           let reply: Promise<WaitOutcome> | undefined;
-          let askId: string | undefined;
-          let deposited = false;
-          let sent: Awaited<ReturnType<typeof sendLetter>>;
-          try {
-            sent = await sendLetter(
-              record,
-              'ask',
-              message,
-              undefined,
-              (letter) => {
-                reserveAskSlot(root, senderAddr, askWaiters);
+          let evictions: string[] = [];
+          const sent = await sendLetter(
+            record,
+            'ask',
+            message,
+            undefined,
+            (letter) => {
+              evictions = planAskEvictions(root, senderAddr, askWaiters);
+              const rollback = () => {
+                askWaiters.get(letter.id)?.('send failed');
+                clearAsk(root, senderAddr, letter.id, 'out');
+              };
+              try {
+                const timeoutMs = Math.min(2_147_483_647, Math.max(1000, params.timeoutMs ?? 120_000));
                 trackOutgoingAsk(root, senderAddr, {
                   askId: letter.id,
                   toAddr: record.addr,
                   body: message,
                   ts: letter.ts,
+                  ...(!signal?.aborted && { waitUntil: Date.now() + timeoutMs }),
                 });
-                askId = letter.id;
-                reply = waitForReply(letter.id, Math.max(1000, params.timeoutMs ?? 120_000), signal ?? undefined);
-              },
-              () => {
-                deposited = true;
-              },
-            );
-          } catch (sendError) {
-            if (askId !== undefined) {
-              askWaiters.get(askId)?.('send failed');
-              if (!deposited) clearAsk(root, senderAddr, askId, 'out');
-            }
-            throw sendError;
-          }
+                reply = waitForReply(letter.id, timeoutMs, signal ?? undefined);
+              } catch (error) {
+                // The record may already be visible if the directory sync failed.
+                rollback();
+                throw error;
+              }
+              return rollback;
+            },
+            () => {
+              for (const id of evictions) clearAsk(root, senderAddr, id, 'out');
+            },
+          );
           if (!sent.letter) return toolResult(sent.error!);
           const outcome = await reply;
           if (generation !== sessionGeneration) {
@@ -894,10 +941,21 @@ export default function relay(pi: ExtensionAPI) {
         }
         case 'result': {
           if (!params.messageId) return toolResult("result requires 'messageId'.");
-          const id = resolveOutAskId(root, senderAddr, params.messageId);
-          const out = id && readOutgoingAsk(root, senderAddr, id);
-          if (!out) return toolResult('No unique retained ask matches that ID in this session.');
-          return askResult(out, askWaiters.has(out.askId));
+          const reference = params.messageId;
+          try {
+            return withAskLock(root, senderAddr, () => {
+              const id = resolveOutAskId(root, senderAddr, reference);
+              const out = id && readOutgoingAsk(root, senderAddr, id);
+              if (!out) return toolResult('No unique retained ask matches that ID in this session.');
+              return askResult(out, askWaiters.has(out.askId));
+            });
+          } catch (error) {
+            const cause = error as NodeJS.ErrnoException;
+            if (cause.syscall === 'flock' && (cause.code === 'EAGAIN' || cause.code === 'EWOULDBLOCK')) {
+              return toolResult('Ask history is busy. Retry result with the same messageId.', { retryable: true });
+            }
+            throw error;
+          }
         }
         case 'decline':
         case 'reply': {
@@ -908,10 +966,13 @@ export default function relay(pi: ExtensionAPI) {
               `${params.action} requires 'replyTo' (the ask/message id) — correlation is explicit, not inferred. Use 'pending' to list asks.`,
             );
           }
+          const sender = params.to === undefined ? undefined : resolveTarget(params.to);
+          if (sender && !sender.record) return toolResult(sender.error!);
           const { target, error: resolveError } = resolveReplyTarget(
             params.replyTo,
             pendingAsks(root, self.addr),
             ctx.sessionManager.getBranch(),
+            sender?.record?.addr,
           );
           if (!target) return toolResult(resolveError!);
           if (declining && !target.ask) return toolResult('Only a pending ask can be declined.');
@@ -925,9 +986,19 @@ export default function relay(pi: ExtensionAPI) {
             params.action,
             params.message || `(declined ask ${target.id})`,
             target.id,
-            undefined,
             () => {
-              if (target.ask) clearAsk(root, senderAddr, target.id, 'in');
+              if (target.ask && readIncomingAsk(root, senderAddr, target.id)?.from.addr !== target.addr) return false;
+            },
+            () => {
+              if (target.ask) {
+                try {
+                  clearAsk(root, senderAddr, target.id, 'in');
+                } catch {
+                  // The answer is already in its destination. Retry only local cleanup.
+                  if (readIncomingAsk(root, senderAddr, target.id)?.from.addr === target.addr)
+                    clearAsk(root, senderAddr, target.id, 'in');
+                }
+              }
             },
           );
           if (!sent.letter) return toolResult(sent.error!);
@@ -938,17 +1009,32 @@ export default function relay(pi: ExtensionAPI) {
         }
         case 'cancel': {
           if (!params.messageId) return toolResult("cancel requires 'messageId'.");
-          const askId = resolveOutAskId(root, self.addr, params.messageId);
+          const askId = resolveOutAskId(root, self.addr, params.messageId, true);
           if (!askId) return toolResult(`No outstanding ask matches '${params.messageId}'.`);
           const out = readOutgoingAsk(root, self.addr, askId);
           if (!out || out.result) return toolResult(`No outstanding ask matches '${params.messageId}'.`);
-          const target = listRecords(root).find((r) => r.addr === out.toAddr);
+          const target = readRecord(root, out.toAddr, true);
+          if (target && target.addr !== out.toAddr) return toolResult('Peer address mismatch; ask not cancelled.');
           const cancel = () => {
-            trackOutgoingAsk(root, senderAddr, { ...out, result: { state: 'cancelled' } });
-            askWaiters.get(out.askId)?.('cancelled locally', { state: 'cancelled' });
+            // The initial lookup was for routing only. Decide under the same lock as incoming replies.
+            const current = readOutgoingAsk(root, senderAddr, out.askId);
+            if (!current || current.toAddr !== out.toAddr || current.result) return false;
+            const rollback = () => trackOutgoingAsk(root, senderAddr, current);
+            let written = false;
+            try {
+              trackOutgoingAsk(root, senderAddr, { ...current, result: { state: 'cancelled' } }, () => {
+                written = true;
+              });
+            } catch (error) {
+              if (written) rollback();
+              throw error;
+            }
+            return rollback;
           };
+          const settle = () => askWaiters.get(out.askId)?.('cancelled locally', { state: 'cancelled' });
           if (!target) {
-            cancel();
+            if (!withAskLock(root, senderAddr, cancel)) return toolResult('The question is no longer outstanding.');
+            settle();
             return toolResult(`Cancelled ask ${out.askId} locally; target no longer registered.`);
           }
           const sent = await sendLetter(
@@ -956,8 +1042,8 @@ export default function relay(pi: ExtensionAPI) {
             'cancel',
             `(ask ${out.askId} withdrawn by sender)`,
             out.askId,
-            undefined,
             cancel,
+            settle,
           );
           if (!sent.letter) return toolResult(sent.error!);
           return toolResult(`Cancelled ask ${out.askId} (${sent.verdict}).`, {
@@ -1115,9 +1201,11 @@ export default function relay(pi: ExtensionAPI) {
 }
 
 /** Find an outgoing ask id by exact id or unique prefix (for cancel ergonomics). */
-function resolveOutAskId(root: string, addr: string, idOrPrefix: string): string | undefined {
+function resolveOutAskId(root: string, addr: string, idOrPrefix: string, outstandingOnly = false): string | undefined {
   const ids = outgoingAskIds(root, addr);
   if (ids.includes(idOrPrefix)) return idOrPrefix;
-  const matches = ids.filter((id) => id.startsWith(idOrPrefix));
+  const matches = ids.filter(
+    (id) => id.startsWith(idOrPrefix) && (!outstandingOnly || !readOutgoingAsk(root, addr, id)?.result),
+  );
   return matches.length === 1 ? matches[0] : undefined;
 }

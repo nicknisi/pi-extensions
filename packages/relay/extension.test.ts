@@ -1,9 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, expect, it, vi } from 'vitest';
 import relay from './index.js';
+import { RelayDirectoryHandle } from './filesystem.js';
 import {
   ackClaimedLetter,
   appendAudit,
@@ -12,6 +14,8 @@ import {
   MAX_BODY_CHARS,
   outgoingAskIds,
   trackOutgoingAsk,
+  clearAsk,
+  readIncomingAsk,
   claimInbox,
   deposit,
   pendingAsks,
@@ -411,10 +415,13 @@ it('deduplicates exact deliveries, not unrelated messages sharing an ID, includi
   expect(await awaitReceipt(root, self, first, 3000)).toBe('delivered');
   host.emit('session_shutdown');
   host.emit('session_start');
+  deposit(root, self, first);
   deposit(root, self, second);
   expect(await awaitReceipt(root, self, second, 3000)).toBe('delivered');
   expect(host.sends).toHaveLength(2);
+  await vi.waitFor(() => expect(unreadCount(root, self)).toBe(0));
   expect(host.sends[1]?.message.content).toContain('two');
+  expect(host.sends).toHaveLength(2);
 }, 10000);
 
 it('does not resurrect an undelivered ask after its cancellation', async () => {
@@ -439,6 +446,184 @@ it('does not resurrect an undelivered ask after its cancellation', async () => {
   expect(pendingAsks(root, self)).toEqual([]);
   expect(host.sends).toHaveLength(1);
 }, 15000);
+
+it('keeps the lookup ID and returns an uncertain receipt when ACK observation fails after publication', async () => {
+  const root = fixture();
+  const host = start();
+  const p = { ...peer(), offline: false };
+  writeRecord(root, p);
+  fs.symlinkSync(root, path.join(root, p.addr + '.acks'), 'dir');
+  const result = await host.run({ action: 'ask', to: p.addr, message: 'can you check?' }, AbortSignal.abort());
+  expect(result.details).toMatchObject({ state: 'unanswered', receipt: 'uncertain' });
+  const messageId = result.details.askId as string;
+  expect(messageId).toHaveLength(36);
+  expect(result.content[0]!.text).toContain(messageId);
+  expect((await host.run({ action: 'result', messageId })).details.askId).toBe(messageId);
+  expect((await host.run({ action: 'cancel', messageId })).details.receipt).toBe('uncertain');
+  expect((await host.run({ action: 'result', messageId })).details.state).toBe('cancelled');
+  expect(unreadCount(root, p.addr)).toBe(2);
+});
+
+it.each(['tracking', 'delivery'])(
+  'keeps a withdrawn retry closed across restart and more than 512 subsequent deliveries after failed %s',
+  async (failure) => {
+    const root = fixture();
+    const self = deriveAddr('/work', 'self');
+    const ask: Letter = { ts: Date.now(), id: 'old-question', body: 'question', from: peer(), kind: 'ask' };
+    const cancel: Letter = { ...ask, id: 'withdraw-old', kind: 'cancel', replyTo: ask.id, ts: ask.ts + 1 };
+    let failed = false;
+    const host = start('self', (message) => {
+      if (!failed && failure === 'delivery' && (message.details as Letter).kind === 'ask') {
+        failed = true;
+        throw new Error('not ready');
+      }
+    });
+    const write = RelayDirectoryHandle.prototype.writeFileAtomic;
+    const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomic').mockImplementation(function (
+      this: RelayDirectoryHandle,
+      name,
+      body,
+      notify,
+    ) {
+      if (!failed && failure === 'tracking' && name === ask.id + '.json') {
+        failed = true;
+        throw new Error('tracking unavailable');
+      }
+      write.call(this, name, body, notify);
+    });
+    try {
+      deposit(root, self, ask);
+      deposit(root, self, cancel);
+      expect(await awaitReceipt(root, self, cancel, 3000)).toBe('delivered');
+      expect(failed).toBe(true);
+      expect(await awaitReceipt(root, self, ask, 0)).toBe('queued');
+    } finally {
+      fault.mockRestore();
+    }
+    host.emit('session_shutdown');
+    host.setBranch([
+      delivery(cancel),
+      ...Array.from({ length: 513 }, (_, i) => delivery({ ...ask, kind: 'message', id: 'later-' + i })),
+    ]);
+    host.emit('session_start');
+    await vi.waitFor(() => expect(unreadCount(root, self)).toBe(0), { timeout: 10000 });
+    expect(pendingAsks(root, self)).toEqual([]);
+    expect(host.sends).toHaveLength(1);
+    expect(await awaitReceipt(root, self, ask, 0)).not.toBe('delivered');
+  },
+  15000,
+);
+
+it.each(['cancel', 'reply'])(
+  'excludes a second process until the %s result is published',
+  async (action) => {
+    const root = fixture(),
+      host = start(),
+      self = deriveAddr('/work', 'self'),
+      p = peer();
+    writeRecord(root, p);
+    const id = 'shared-id';
+    trackOutgoingAsk(root, self, { askId: id, ts: 1, body: '?', toAddr: p.addr });
+    const file = 'out-' + id + '.json';
+    const probe = () =>
+      execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+    import { openRelayRoot } from ${JSON.stringify(new URL('./filesystem.ts', import.meta.url).href)};
+    const root=openRelayRoot(${JSON.stringify(root)});
+    const asks=root.openDirectory(${JSON.stringify(self + '.asks')});
+    try {
+      asks.lockExclusive();
+      const ask=JSON.parse(asks.readFile(${JSON.stringify(file)}));
+      process.stdout.write(ask.result?.state ?? 'open');
+    } catch (error) {
+      if (!['EAGAIN','EWOULDBLOCK'].includes(error.code)) throw error;
+      process.stdout.write('locked');
+    } finally { asks.close();root.close(); }
+  `,
+        ],
+        { encoding: 'utf8', timeout: 3000 },
+      );
+    const original = RelayDirectoryHandle.prototype.writeFileAtomic;
+    let observed = '';
+    const spy = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomic').mockImplementation(function (
+      this: RelayDirectoryHandle,
+      name,
+      body,
+      notify,
+    ) {
+      if (name === file) observed = probe();
+      original.call(this, name, body, notify);
+    });
+    try {
+      if (action === 'cancel') await host.run({ action: 'cancel', messageId: id });
+      else {
+        const answer: Letter = { id: 'reply', from: p, ts: 2, kind: 'reply', replyTo: id, body: 'ok' };
+        deposit(root, self, answer);
+        expect(await awaitReceipt(root, self, answer, 4000)).toBe('delivered');
+      }
+      expect(observed).toBe('locked');
+      expect(probe()).toBe(action === 'cancel' ? 'cancelled' : 'answered');
+    } finally {
+      spy.mockRestore();
+    }
+  },
+  10000,
+);
+
+it('rechecks the terminal outcome before publishing a cancellation based on a stale read', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const out = { askId: 'racing', body: 'answer?', ts: 1, toAddr: p.addr };
+  trackOutgoingAsk(root, self, out);
+  const read = RelayDirectoryHandle.prototype.readFile;
+  let raced = false;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'readFile').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+  ) {
+    if (name === p.addr + '.json' && !raced) {
+      raced = true;
+      trackOutgoingAsk(root, self, { ...out, result: { state: 'answered', body: 'first' } });
+    }
+    return read.call(this, name);
+  });
+  try {
+    await host.run({ action: 'cancel', messageId: out.askId });
+    expect(raced).toBe(true);
+    expect((await host.run({ action: 'result', messageId: out.askId })).details).toMatchObject({
+      state: 'answered',
+      body: 'first',
+    });
+    expect(unreadCount(root, p.addr)).toBe(0);
+  } finally {
+    fault.mockRestore();
+  }
+});
+
+it('does not retain a never-sent ask after a post-rename tracking failure', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'sync').mockImplementationOnce(() => {
+    throw new Error('tracking sync');
+  });
+  try {
+    await expect(host.run({ action: 'ask', to: p.addr, message: 'not sent' })).rejects.toThrow('tracking sync');
+  } finally {
+    fault.mockRestore();
+  }
+  expect(outgoingAskIds(root, self)).toEqual([]);
+  expect(unreadCount(root, p.addr)).toBe(0);
+});
 
 it('does not also return a late answer arriving during ACK grace', async () => {
   const root = fixture();
@@ -549,6 +734,478 @@ it('commits cancellation before the receipt wait and keeps a racing reply ordina
   expect((await host.run(lookup)).details.state).toBeUndefined();
   host.switchTo('self');
   expect((await host.run(lookup)).details.state).toBe('cancelled');
+});
+
+it('retries rather than acknowledging an answer after a transient record read failure', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const pending = host.run({ action: 'ask', to: p.addr, message: 'ping', timeoutMs: 14000 });
+  const id = outgoingAskIds(root, self)[0]!;
+  const answer: Letter = { kind: 'reply', id: 'answer', replyTo: id, from: p, ts: Date.now(), body: 'ok' };
+  const read = RelayDirectoryHandle.prototype.readFile;
+  let failed = false;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'readFile').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+  ) {
+    if (!failed && name === 'out-' + id + '.json') {
+      failed = true;
+      throw Object.assign(new Error('disk error'), { code: 'EIO' });
+    }
+    return read.call(this, name);
+  });
+  try {
+    deposit(root, self, answer);
+    await vi.waitFor(() => expect(failed).toBe(true), { timeout: 3500 });
+    expect(await awaitReceipt(root, self, answer, 50)).toBe('queued');
+    expect((await pending).details).toMatchObject({ state: 'answered', body: 'ok' });
+    expect(await awaitReceipt(root, self, answer, 1000)).toBe('delivered');
+    expect(host.sends).toHaveLength(0);
+  } finally {
+    fault.mockRestore();
+  }
+}, 18000);
+
+it('disambiguates a pending ask from same-ID ordinary mail only with explicit sender address', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer(),
+    other = peer('other');
+  writeRecord(root, p);
+  writeRecord(root, other);
+  const ask: Letter = { kind: 'ask', id: 'mixed', from: p, body: 'question', ts: 1 };
+  trackIncomingAsk(root, self, ask);
+  host.setBranch([delivery({ ...ask, kind: 'message', from: other })]);
+  const decline = { action: 'decline', replyTo: ask.id };
+  expect((await host.run(decline)).content[0]?.text).toContain('ambiguous');
+  expect((await host.run({ ...decline, to: other.addr })).details.target).toBeUndefined();
+  expect((await host.run({ ...decline, to: p.addr })).details.target).toBe(p.addr);
+  expect(unreadCount(root, other.addr)).toBe(0);
+});
+
+it('a withdrawal clears only the matching incoming ask, never the opposite waiter', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const ask = host.run({ action: 'ask', to: p.addr, message: 'outgoing', timeoutMs: 10000 });
+  const id = outgoingAskIds(root, self)[0]!;
+  trackIncomingAsk(root, self, { kind: 'ask', id, from: p, body: 'incoming', ts: Date.now() });
+  const cancel: Letter = { kind: 'cancel', id: 'withdraw', from: p, body: 'withdraw', ts: Date.now(), replyTo: id };
+  deposit(root, self, cancel);
+  expect(await awaitReceipt(root, self, cancel, 3000)).toBe('delivered');
+  expect(pendingAsks(root, self)).toEqual([]);
+  expect((await host.run({ action: 'result', messageId: id })).details.state).toBe('waiting');
+  deposit(root, self, { ...cancel, kind: 'reply', id: 'answer', body: 'yes' });
+  expect((await ask).details.state).toBe('answered');
+}, 15000);
+
+it('never redirects a reply to a different peer reusing a closed ask ID', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    a = peer('one'),
+    b = peer('two');
+  writeRecord(root, a);
+  writeRecord(root, b);
+  const first: Letter = { id: 'shared-ask', from: a, kind: 'ask', body: 'first', ts: 1 };
+  host.setBranch([delivery(first)]);
+  const second: Letter = { ...first, from: b, ts: 2, body: 'second' };
+  deposit(root, self, second);
+  expect(await awaitReceipt(root, self, second, 4000)).toBe('delivered');
+  const answer = { action: 'reply', replyTo: first.id, message: 'answer' };
+  expect((await host.run(answer)).content[0]?.text).toContain('ambiguous');
+  expect(unreadCount(root, b.addr)).toBe(0);
+  expect((await host.run({ ...answer, to: b.addr })).details.target).toBe(b.addr);
+}, 10000);
+
+it('does not discard a valid claimed answer on a transient read error', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const pending = host.run({ action: 'ask', to: p.addr, message: 'question', timeoutMs: 14000 });
+  const id = outgoingAskIds(root, self)[0]!;
+  const reply: Letter = { id: 'valid-answer', replyTo: id, kind: 'reply', body: 'yes', from: p, ts: 123 };
+  const read = RelayDirectoryHandle.prototype.readFile;
+  let failed = false;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'readFile').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+  ) {
+    if (!failed && name === '123-valid-answer.json') {
+      failed = true;
+      throw Object.assign(new Error('read failed'), { code: 'EIO' });
+    }
+    return read.call(this, name);
+  });
+  try {
+    deposit(root, self, reply);
+    await vi.waitFor(() => expect(failed).toBe(true), { timeout: 4000 });
+    expect(await awaitReceipt(root, self, reply, 0)).toBe('queued');
+    expect((await pending).details).toMatchObject({ state: 'answered', body: 'yes' });
+    expect(await awaitReceipt(root, self, reply, 1000)).toBe('delivered');
+  } finally {
+    fault.mockRestore();
+  }
+}, 18000);
+
+it('protects an active waiter in another instance from eviction', async () => {
+  const root = fixture(),
+    first = start(),
+    second = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const pending = first.run({ action: 'ask', to: p.addr, message: 'oldest', timeoutMs: 20000 });
+  const id = outgoingAskIds(root, self)[0]!;
+  for (let i = 1; i < ASK_HISTORY_LIMIT; i++)
+    trackOutgoingAsk(root, self, {
+      askId: 'closed-' + i,
+      body: 'old',
+      toAddr: p.addr,
+      ts: Date.now() + i,
+      result: { state: 'answered' },
+    });
+  await second.run({ action: 'ask', to: p.addr, message: 'replacement' }, AbortSignal.abort());
+  expect(outgoingAskIds(root, self)).toContain(id);
+  expect(outgoingAskIds(root, self)).not.toContain('closed-1');
+  second.emit('session_shutdown');
+  deposit(root, self, { id: 'finish-wait', kind: 'reply', replyTo: id, ts: Date.now(), body: 'done', from: p });
+  expect((await pending).details.state).toBe('answered');
+}, 25000);
+
+it('never offers a conflicting same-ID ask with a reply hint for another peer', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self');
+  const one: Letter = { kind: 'ask', id: 'collision', from: peer('a'), body: 'first', ts: Date.now() };
+  const two = { ...one, ts: one.ts + 1, from: peer('b'), body: 'second' };
+  deposit(root, self, one);
+  expect(await awaitReceipt(root, self, one, 3000)).toBe('delivered');
+  deposit(root, self, two);
+  await vi.waitFor(() => expect(unreadCount(root, self)).toBe(0), { timeout: 4000 });
+  expect(await awaitReceipt(root, self, two, 50)).not.toBe('delivered');
+  expect(host.sends).toHaveLength(1);
+  expect(pendingAsks(root, self)).toMatchObject([{ from: { addr: one.from.addr } }]);
+}, 10000);
+
+it('settles an answer already published locally even if directory sync fails', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const waiting = host.run({ action: 'ask', to: p.addr, message: 'sync', timeoutMs: 1800 });
+  const id = outgoingAskIds(root, self)[0]!;
+  const file = path.join(root, self + '.asks', 'out-' + id + '.json');
+  let failed = false;
+  const sync = RelayDirectoryHandle.prototype.sync;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'sync').mockImplementation(function (
+    this: RelayDirectoryHandle,
+  ) {
+    if (!failed && JSON.parse(fs.readFileSync(file, 'utf8')).result) {
+      failed = true;
+      throw new Error('sync failed');
+    }
+    sync.call(this);
+  });
+  try {
+    deposit(root, self, { id: 'response', kind: 'reply', from: p, replyTo: id, body: 'yes', ts: Date.now() });
+    expect((await waiting).details).toMatchObject({ state: 'answered', body: 'yes' });
+    expect(failed).toBe(true);
+    expect(host.sends).toHaveLength(0);
+  } finally {
+    fault.mockRestore();
+  }
+});
+
+it('restores the outgoing ask if cancellation storage fails after rename', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const pending = host.run({ action: 'ask', to: p.addr, message: 'withdraw' });
+  const id = outgoingAskIds(root, self)[0]!;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'sync').mockImplementationOnce(() => {
+    throw new Error('local sync');
+  });
+  try {
+    await expect(host.run({ action: 'cancel', messageId: id })).rejects.toThrow('local sync');
+  } finally {
+    fault.mockRestore();
+  }
+  expect((await host.run({ action: 'result', messageId: id })).details.state).toBe('waiting');
+  expect(unreadCount(root, p.addr)).toBe(1);
+  await host.run({ action: 'cancel', messageId: id });
+  expect((await pending).details.state).toBe('cancelled');
+});
+
+it.each(['reply', 'decline'])(
+  'does not report an already deposited %s as a failed send if cleanup fails',
+  async (action) => {
+    const root = fixture(),
+      host = start(),
+      self = deriveAddr('/work', 'self'),
+      p = peer();
+    writeRecord(root, p);
+    trackIncomingAsk(root, self, { id: 'pending', kind: 'ask', from: p, ts: 1, body: '?' });
+    const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'unlinkFile').mockImplementationOnce(() => {
+      throw new Error('unlink failed');
+    });
+    try {
+      const result = await host.run({ action, replyTo: 'pending', message: 'answer' });
+      expect(result.details.messageId).toBeDefined();
+      expect(unreadCount(root, p.addr)).toBe(1);
+      expect(pendingAsks(root, self)).toEqual([]);
+    } finally {
+      fault.mockRestore();
+    }
+  },
+);
+
+it('leaves an ask outstanding when the target record cannot be read', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const pending = host.run({ action: 'ask', to: p.addr, message: 'record' });
+  const id = outgoingAskIds(root, self)[0]!;
+  const read = RelayDirectoryHandle.prototype.readFile;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'readFile').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+  ) {
+    if (name === p.addr + '.json') throw Object.assign(new Error('unreadable peer'), { code: 'EIO' });
+    return read.call(this, name);
+  });
+  try {
+    await expect(host.run({ action: 'cancel', messageId: id })).rejects.toThrow('unreadable peer');
+  } finally {
+    fault.mockRestore();
+  }
+  expect((await host.run({ action: 'result', messageId: id })).details.state).toBe('waiting');
+  await host.run({ action: 'cancel', messageId: id });
+  expect((await pending).details.state).toBe('cancelled');
+});
+
+it('recognizes old reserved-looking incoming ask names without evicting them as outgoing', () => {
+  const root = fixture(),
+    self = deriveAddr('/work', 'self');
+  const dir = path.join(root, self + '.asks');
+  fs.mkdirSync(dir);
+  const ask = { id: 'out-original', kind: 'ask', body: '?', from: peer(), ts: 1 };
+  fs.writeFileSync(path.join(dir, 'out-original.json'), JSON.stringify(ask));
+  expect(readIncomingAsk(root, self, ask.id)).toMatchObject(ask);
+  expect(outgoingAskIds(root, self)).toEqual([]);
+  expect(pendingAsks(root, self)).toMatchObject([ask]);
+  clearAsk(root, self, 'original', 'out');
+  expect(pendingAsks(root, self)).toMatchObject([ask]);
+  clearAsk(root, self, ask.id, 'in');
+  expect(pendingAsks(root, self)).toHaveLength(0);
+});
+
+it('does not acknowledge a withdrawal until the pending ask was actually removed', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  trackIncomingAsk(root, self, { id: 'question', kind: 'ask', from: p, ts: 1, body: '?' });
+  const cancel: Letter = { id: 'withdraw', replyTo: 'question', kind: 'cancel', from: p, ts: 2, body: 'withdraw' };
+  const unlink = RelayDirectoryHandle.prototype.unlinkFile;
+  let failed = false;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'unlinkFile').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+  ) {
+    if (name === 'question.json' && !failed) {
+      failed = true;
+      throw Object.assign(new Error('I/O'), { code: 'EIO' });
+    }
+    return unlink.call(this, name);
+  });
+  try {
+    deposit(root, self, cancel);
+    await vi.waitFor(() => expect(failed).toBe(true), { timeout: 4000 });
+    expect(await awaitReceipt(root, self, cancel, 50)).toBe('queued');
+    expect(await awaitReceipt(root, self, cancel, 11000)).toBe('delivered');
+    expect(pendingAsks(root, self)).toEqual([]);
+    expect(host.sends).toHaveLength(1);
+  } finally {
+    fault.mockRestore();
+  }
+}, 17000);
+
+it('does not roll back a published cancellation when directory sync fails', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const pending = host.run({ action: 'ask', to: p.addr, message: 'test' });
+  const id = outgoingAskIds(root, self)[0]!;
+  const sync = RelayDirectoryHandle.prototype.sync;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'sync').mockImplementation(function (
+    this: RelayDirectoryHandle,
+  ) {
+    if (fs.readdirSync(path.join(root, p.addr + '.inbox')).filter((f) => f.endsWith('.json')).length === 2)
+      throw new Error('sync failed after publish');
+    sync.call(this);
+  });
+  try {
+    expect((await host.run({ action: 'cancel', messageId: id })).details.receipt).toBe('uncertain');
+    expect(unreadCount(root, p.addr)).toBe(2);
+    expect((await host.run({ action: 'result', messageId: id })).details.state).toBe('cancelled');
+    expect((await pending).details.state).toBe('cancelled');
+  } finally {
+    fault.mockRestore();
+  }
+});
+
+it('commits local withdrawal before publication and rolls it back on deposit failure', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const waiting = host.run({ action: 'ask', to: p.addr, message: 'test', timeoutMs: 10000 });
+  const id = outgoingAskIds(root, self)[0]!;
+  const original = RelayDirectoryHandle.prototype.writeFileAtomic;
+  const cancel = () => host.run({ action: 'cancel', messageId: id });
+  for (const blocked of ['out-', '.json-inbox']) {
+    const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomic').mockImplementation(function (
+      this: RelayDirectoryHandle,
+      file,
+      body,
+    ) {
+      if (blocked === 'out-' ? file.startsWith('out-') : body.includes('"kind":"cancel"')) throw new Error('no write');
+      original.call(this, file, body);
+    });
+    try {
+      await expect(cancel()).rejects.toThrow('no write');
+    } finally {
+      fault.mockRestore();
+    }
+    expect(unreadCount(root, p.addr)).toBe(1);
+    expect((await host.run({ action: 'result', messageId: id })).details.state).toBe('waiting');
+  }
+  await cancel();
+  expect((await waiting).details.state).toBe('cancelled');
+  expect(unreadCount(root, p.addr)).toBe(2);
+});
+
+it('never shows a cancellation that subsequently rolls back', async () => {
+  const root = fixture(),
+    host = start(),
+    other = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const id = 'open';
+  trackOutgoingAsk(root, self, { askId: id, ts: 1, body: '?', toAddr: p.addr });
+  const write = RelayDirectoryHandle.prototype.writeFileAtomic;
+  let seen: Promise<Result> | undefined;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomic').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+    body,
+    notify,
+  ) {
+    if (body.includes('"kind":"cancel"')) {
+      seen = other.run({ action: 'result', messageId: id });
+      throw new Error('no deposit');
+    }
+    write.call(this, name, body, notify);
+  });
+  try {
+    await expect(host.run({ action: 'cancel', messageId: id })).rejects.toThrow('no deposit');
+    expect((await seen!)?.details).toMatchObject({ retryable: true });
+    expect((await other.run({ action: 'result', messageId: id })).details.state).toBe('unanswered');
+  } finally {
+    fault.mockRestore();
+  }
+});
+
+it('rolls back an unsent replacement before releasing the ask lock', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const write = RelayDirectoryHandle.prototype.writeFileAtomic;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomic').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+    body,
+    notify,
+  ) {
+    if (body.includes('"kind":"ask"')) throw new Error('no deposit');
+    write.call(this, name, body, notify);
+  });
+  try {
+    const sent = host.run({ action: 'ask', to: p.addr, message: 'new' });
+    const immediate = outgoingAskIds(root, self);
+    await expect(sent).rejects.toThrow('no deposit');
+    expect(immediate).toEqual([]);
+  } finally {
+    fault.mockRestore();
+  }
+});
+
+it('resolves cancellation prefixes among outstanding asks only', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const out = { toAddr: p.addr, body: '?', ts: 1 };
+  trackOutgoingAsk(root, self, { ...out, askId: 'prefix-done', result: { state: 'answered', body: 'ok' } });
+  trackOutgoingAsk(root, self, { ...out, askId: 'prefix-open' });
+  expect((await host.run({ action: 'result', messageId: 'prefix-' })).details.state).toBeUndefined();
+  expect((await host.run({ action: 'cancel', messageId: 'prefix-' })).details.askId).toBe('prefix-open');
+  expect((await host.run({ action: 'result', messageId: 'prefix-done' })).details.state).toBe('answered');
+});
+
+it('does not evict an answer for a failed replacement ask', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  for (let i = 0; i < ASK_HISTORY_LIMIT; i++)
+    trackOutgoingAsk(root, self, {
+      askId: 'prior-' + i,
+      toAddr: p.addr,
+      body: '?',
+      ts: i,
+      result: { state: 'answered', body: 'kept' },
+    });
+  const original = RelayDirectoryHandle.prototype.writeFileAtomic;
+  for (const failed of ['record', 'deposit']) {
+    const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomic').mockImplementation(function (
+      this: RelayDirectoryHandle,
+      file,
+      body,
+    ) {
+      if (failed === 'record' ? file.startsWith('out-') : body.includes('"kind":"ask"')) throw new Error('full');
+      original.call(this, file, body);
+    });
+    try {
+      await expect(host.run({ action: 'ask', to: p.addr, message: 'new' })).rejects.toThrow('full');
+    } finally {
+      fault.mockRestore();
+    }
+    expect(outgoingAskIds(root, self)).toHaveLength(ASK_HISTORY_LIMIT);
+    expect((await host.run({ action: 'result', messageId: 'prior-0' })).details.body).toBe('kept');
+  }
 });
 
 it('bounds outgoing history independently of incoming asks, including reserved-looking IDs', async () => {

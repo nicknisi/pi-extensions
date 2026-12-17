@@ -654,6 +654,9 @@ describe('audit log', () => {
     expect(resolveAskByRef(root, addr, a1.id)?.id).toBe(a1.id); // exact id
     expect(resolveAskByRef(root, addr, 'bbbb2222')?.id).toBe(a2.id); // prefix
     expect(resolveAskByRef(root, addr, 'nope')).toBeNull(); // no match
+    trackIncomingAsk(root, addr, letter({ id: 'aaaa1111', kind: 'ask' }));
+    expect(resolveAskByRef(root, addr, 'aaaa')).toBeNull();
+    expect(resolveAskByRef(root, addr, 'aaaa1111')?.id).toBe('aaaa1111');
     // one pending ask alone is NOT implicitly the reply target — caller must pass its ref
     expect(resolveAskByRef(root, addr, '')).toBeNull();
   });

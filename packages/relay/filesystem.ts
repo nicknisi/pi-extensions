@@ -53,6 +53,7 @@ const nativeMkdirAt = libc.func('int mkdirat(int, const char *, uint32_t)');
 const nativeUnlinkAt = libc.func('int unlinkat(int, const char *, int)');
 const nativeRenameAt = libc.func('int renameat(int, const char *, int, const char *)');
 const nativeDup = libc.func('int dup(int)');
+const nativeFlock = libc.func('int flock(int, int)');
 // struct dirent parsing below assumes the 64-bit-inode layouts: darwin's
 // INODE64 struct and the generic 64-bit Linux struct. On Intel macOS the plain
 // `readdir`/`fdopendir` symbols are the legacy 32-bit-inode variants, so bind
@@ -366,6 +367,14 @@ export class RelayDirectoryHandle {
     return fd === null ? null : new RelayDirectoryHandle(fd, label);
   }
 
+  /** Do not block the event loop behind a suspended peer. Closing the fd releases the lock. */
+  lockExclusive(): void {
+    this.#assertOpen();
+    const LOCK_EX = 2,
+      LOCK_NB = 4;
+    if (nativeFlock(this.#fd, LOCK_EX | LOCK_NB) < 0) throw syscallError('flock', this.#label);
+  }
+
   readDirectory(): RelayDirent[] {
     this.#assertOpen();
     return readDirectoryFd(this.#fd);
@@ -382,7 +391,7 @@ export class RelayDirectoryHandle {
     }
   }
 
-  writeFileAtomic(fileName: string, contents: string): void {
+  writeFileAtomic(fileName: string, contents: string, onPublished?: () => void): void {
     this.#assertOpen();
     assertPathSegment(fileName, 'relay file name');
 
@@ -410,8 +419,9 @@ export class RelayDirectoryHandle {
       fs.fsyncSync(fd);
       this.verifyFile(fileName);
       renameAt(this.#fd, temporary, this.#fd, fileName);
-      this.sync();
       renamed = true;
+      onPublished?.();
+      this.sync();
     } finally {
       fs.closeSync(fd);
       if (!renamed) {
