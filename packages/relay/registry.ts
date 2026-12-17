@@ -18,7 +18,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { expireQueue, sweepAcknowledgements } from './mailbox.js';
+import { expireQueue, isAskHistoryFile, sweepAcknowledgements } from './mailbox.js';
 import {
   assertPathSegment,
   openRelayRoot,
@@ -322,7 +322,7 @@ export function presenceOf(record: SessionRecord, now: number = Date.now()): Pre
   return now - record.lastSeenAt < HEARTBEAT_STALE_MS ? 'live' : 'stalled';
 }
 
-function dirHasJson(root: string, name: string): boolean {
+function hasMailFiles(root: string, name: string): boolean {
   const relay = openRelayRoot(root);
   if (relay === null) return false;
   try {
@@ -330,7 +330,7 @@ function dirHasJson(root: string, name: string): boolean {
     if (directory === null) return false;
     try {
       return directory.readDirectory().some((entry) => {
-        if (!entry.name.endsWith('.json')) return false;
+        if (!(name.endsWith('.asks') ? isAskHistoryFile(entry.name) : entry.name.endsWith('.json'))) return false;
         if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay entry: ${entry.name}`);
         return entry.isFile();
       });
@@ -339,7 +339,8 @@ function dirHasJson(root: string, name: string): boolean {
     }
   } catch (error) {
     rethrowFilesystemError(error);
-    return false;
+    // An unreadable directory is not evidence of an empty mailbox.
+    return true;
   } finally {
     relay.close();
   }
@@ -433,8 +434,8 @@ export function sweep(root: string, now: number = Date.now(), sessionExists?: (s
     const retainedAcknowledgements = sweepAcknowledgements(root, record.addr, now, SWEEP_MAIL_KEEP_MS, expired);
     if (!offline) continue;
     const hasMail =
-      dirHasJson(root, `${record.addr}.inbox`) ||
-      dirHasJson(root, `${record.addr}.asks`) ||
+      hasMailFiles(root, `${record.addr}.inbox`) ||
+      hasMailFiles(root, `${record.addr}.asks`) ||
       claimsHaveJson(root, record.addr);
     // Recent proof keeps a resumable record around, but never past expiry —
     // otherwise one unreadable ack would pin a dead session (and its alias) forever.

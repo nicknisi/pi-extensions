@@ -9,6 +9,7 @@ import {
   clearAsk,
   deposit,
   letterDigest,
+  prepareResponse,
   readOutgoingAsk,
   recoverOutgoingAsk,
   sweepAcknowledgements,
@@ -223,7 +224,8 @@ function interrupted(phase: 'queued' | 'claimed' | 'acked' | 'legacy') {
     if (phase !== 'claimed') {
       ackClaimedLetter(root, addr, claim.claimToken, token);
       if (phase === 'legacy') {
-        // The previous receiver hashed only the original fields and stored no sender hint.
+        // The previous receiver had neither publication archival nor a sender hint.
+        fs.unlinkSync(path.join(acks, `${letterDigest(cancel)}.published`));
         const { askDigest: _binding, ...legacy } = cancel;
         fs.writeFileSync(
           path.join(acks, token),
@@ -235,6 +237,102 @@ function interrupted(phase: 'queued' | 'claimed' | 'acked' | 'legacy') {
   const recover = () => withAskLock(root, sender, () => recoverOutgoingAsk(root, sender, cancel.replyTo));
   return { root, cancel, sender, recover, acks, token };
 }
+
+it('core rolls back an unpublished withdrawal on read', () => {
+  const { root, sender, cancel, token } = interrupted('queued');
+  fs.unlinkSync(path.join(root, `${addr}.inbox`, token));
+  const out = core.readOutgoingAsk(root, sender, cancel.replyTo);
+  expect(out?.askId).toBe(cancel.replyTo);
+  expect(out?.withdrawing).toBeUndefined();
+  expect(out?.result).toBeUndefined();
+});
+
+it.each(['before', 'queued', 'replaced ACK', 'legacy ACK'])(
+  'recovers response publication after a crash: %s',
+  (phase) => {
+    const root = fixture();
+    const ask = { ...letter('question'), kind: 'ask' as const };
+    const target = ask.from.addr;
+    const response: Letter = { ...letter('answer'), kind: 'reply', from: { ...ask.from, addr }, replyTo: ask.id };
+    core.trackIncomingAsk(root, addr, ask);
+    withAskLock(root, addr, (asks) => {
+      prepareResponse(root, addr, asks, ask, response);
+    });
+    if (phase !== 'before') deposit(root, target, response);
+    if (phase === 'replaced ACK') {
+      const first = claimInbox(root, target)!;
+      deposit(root, target, { ...response, body: 'different' });
+      const second = claimInbox(root, target)!;
+      for (const claim of [first, second]) ackClaimedLetter(root, target, claim.claimToken, claim.fileTokens[0]!);
+    }
+    if (phase === 'legacy ACK') {
+      const fileName = `${response.ts}-${response.id}.json`;
+      const dir = path.join(root, `${target}.acks`);
+      fs.mkdirSync(dir);
+      const { askDigest: _binding, ...legacy } = response;
+      fs.writeFileSync(
+        path.join(dir, fileName),
+        JSON.stringify({ fileName, digest: letterDigest(legacy), acknowledgedAt: 1 }),
+      );
+      fs.unlinkSync(path.join(root, `${target}.inbox`, fileName));
+    }
+    sweep(root);
+    expect(core.readIncomingAsk(root, addr, ask.id)).toEqual(phase === 'before' ? ask : null);
+    expect(core.pendingAsks(root, addr)).toEqual(phase === 'before' ? [ask] : []);
+  },
+);
+
+it.each(['queued', 'acked'] as const)('core reconciles %s withdrawal even after ACK token reuse', (phase) => {
+  const { root, sender, cancel, token } = interrupted(phase);
+  if (phase === 'acked') {
+    deposit(root, addr, { ...cancel, body: 'different' });
+    const claim = claimInbox(root, addr)!;
+    ackClaimedLetter(root, addr, claim.claimToken, token);
+  }
+  expect(core.readOutgoingAsk(root, sender, cancel.replyTo)?.result?.state).toBe('cancelled');
+});
+
+it('does not interpret transient history enumeration failure as empty during sweep', () => {
+  const root = fixture();
+  const record = core.register(root, { cwd: '/receiver', sessionId: 'receiver', name: 'receiver' });
+  writeRecord(root, { ...record, offline: true });
+  const out = { askId: 'history', body: '?', ts: 1, toAddr: letter().from.addr };
+  core.trackOutgoingAsk(root, addr, out);
+  const list = RelayDirectoryHandle.prototype.readDirectory;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'readDirectory').mockImplementation(function (
+    this: RelayDirectoryHandle,
+  ) {
+    const entries = list.call(this);
+    if (entries.some((e) => e.name === 'out-history.json')) {
+      fault.mockRestore();
+      throw new Error('transient');
+    }
+    return entries;
+  });
+  try {
+    sweep(root, Date.now(), () => false);
+  } finally {
+    fault.mockRestore();
+  }
+  expect(core.readOutgoingAsk(root, addr, out.askId)).toEqual(out);
+});
+
+it.each(['out-prepared', 'out-committed'])('sweep protects first registration in %s', (name) => {
+  const root = fixture();
+  const record = core.register(root, { cwd: '/receiver', sessionId: 'receiver', name: 'receiver' });
+  writeRecord(root, { ...record, offline: true });
+  const ask = { ...letter(), kind: 'ask' as const, from: record };
+  const target = deriveAddr('/peer', 'peer');
+  const dir = path.join(root, `${record.addr}.asks`);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(
+    path.join(dir, name),
+    JSON.stringify({ askId: ask.id, toAddr: target, ts: ask.ts, body: ask.body, askDigest: letterDigest(ask) }),
+  );
+  deposit(root, target, ask);
+  sweep(root, Date.now(), () => false);
+  expect(core.readOutgoingAsk(root, record.addr, ask.id)?.askId).toBe(ask.id);
+});
 
 it('accepts the old cancellation digest only for a matching legacy receipt', async () => {
   const { root, cancel, recover } = interrupted('legacy');

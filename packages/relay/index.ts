@@ -35,7 +35,7 @@ import {
   appendAudit,
   awaitReceipt,
   claimInbox,
-  clearAsk,
+  auditWaiterDelivery,
   deposit,
   discardClaimedLetter,
   discardClosedAsk,
@@ -51,7 +51,9 @@ import {
   readAudit,
   readIncomingAsk,
   readOutgoingAsk,
+  readHistoryAsk,
   recoverOutgoingAsk,
+  prepareResponse,
   prepareOutgoingAsk,
   recoverInboxClaims,
   requeueClaimedLetter,
@@ -290,7 +292,10 @@ export default function relay(pi: ExtensionAPI) {
       const me = self!.addr;
       const id = letter.replyTo;
       const out = recoverOutgoingAsk(root, me, id);
-      if (out?.toAddr === letter.from.addr) {
+      if (
+        out?.toAddr === letter.from.addr &&
+        (out.askDigest && letter.askDigest ? out.askDigest === letter.askDigest : letter.ts >= out.ts)
+      ) {
         const digest = letterDigest(letter);
         if (out.result?.consumedDigest === digest) return true;
         if (!out.result) {
@@ -304,12 +309,12 @@ export default function relay(pi: ExtensionAPI) {
             ...(waiter ? { consumedDigest: digest } : waiting ? { offeredDigest: digest } : {}),
           };
           trackOutgoingAsk(root, me, out, () => {
-            if (waiter) waiter('response received', out.result);
+            if (waiter) {
+              waiter('response received', out.result);
+              auditWaiterDelivery(root, me, out);
+            }
           });
-          if (waiter) {
-            auditDelivery('deliver');
-            return true;
-          }
+          if (waiter) return true;
         }
         // A different process may time out while we are saving the answer.
         // Keep the letter queued until that waiter confirms it or releases its lock.
@@ -631,7 +636,10 @@ export default function relay(pi: ExtensionAPI) {
               if (!current?.result?.offeredDigest || !activeWaiter(root, me, current)) return false;
               current.result.consumedDigest = current.result.offeredDigest;
               delete current.result.offeredDigest;
-              trackOutgoingAsk(root, me, current, () => settle('response received', current.result));
+              trackOutgoingAsk(root, me, current, () => {
+                settle('response received', current.result);
+                auditWaiterDelivery(root, me, current);
+              });
               return true;
             });
           }
@@ -658,6 +666,7 @@ export default function relay(pi: ExtensionAPI) {
 
   pi.on('session_start', (_event, ctx: ExtensionContext) => {
     sessionGeneration++;
+    retryAfter = 0;
     for (const settle of askWaiters.values()) settle('session switched');
     try {
       startupError = undefined;
@@ -1030,27 +1039,20 @@ export default function relay(pi: ExtensionAPI) {
             return toolResult(
               `The sender at ${target.addr} is no longer registered. No reply was sent; pending asks were not changed.`,
             );
+          let finish: ((published: boolean) => void) | undefined;
           const sent = await sendLetter(
             asker,
             params.action,
             params.message || `(declined ask ${target.id})`,
             target.id,
-            () => {
+            (letter, asks) => {
               const current = readIncomingAsk(root, senderAddr, target.id);
               if (!target.ask) return current?.from.addr === target.addr ? false : undefined;
               if (!current || !original || letterDigest(current) !== letterDigest(original)) return false;
+              finish = prepareResponse(root, senderAddr, asks, current, letter);
+              return () => finish!(false);
             },
-            () => {
-              if (target.ask) {
-                try {
-                  clearAsk(root, senderAddr, target.id, 'in');
-                } catch {
-                  // The answer is already in its destination. Retry only local cleanup.
-                  if (readIncomingAsk(root, senderAddr, target.id)?.from.addr === target.addr)
-                    clearAsk(root, senderAddr, target.id, 'in');
-                }
-              }
-            },
+            () => finish?.(true),
           );
           if (!sent.letter) return toolResult(sent.error!);
           return toolResult(
@@ -1062,7 +1064,7 @@ export default function relay(pi: ExtensionAPI) {
           if (!params.messageId) return toolResult("cancel requires 'messageId'.");
           const askId = resolveOutAskId(root, self.addr, params.messageId, true);
           if (!askId) return toolResult(`No outstanding ask matches '${params.messageId}'.`);
-          const out = readOutgoingAsk(root, self.addr, askId);
+          const out = readHistoryAsk(root, self.addr, askId);
           if (!out || out.result) return toolResult(`No outstanding ask matches '${params.messageId}'.`);
           const target = readRecord(root, out.toAddr, true);
           if (target && target.addr !== out.toAddr) return toolResult('Peer address mismatch; ask not cancelled.');
@@ -1070,7 +1072,13 @@ export default function relay(pi: ExtensionAPI) {
           // after a crash the queue or exact acknowledgement decides its fate.
           const outstanding = () => {
             const current = recoverOutgoingAsk(root, senderAddr, out.askId);
-            return current?.toAddr === out.toAddr && !current.result ? current : undefined;
+            return current?.toAddr === out.toAddr &&
+              current.ts === out.ts &&
+              current.body === out.body &&
+              current.askDigest === out.askDigest &&
+              !current.result
+              ? current
+              : undefined;
           };
           const commit = (current: OutAsk) => {
             trackOutgoingAsk(root, senderAddr, { ...current, result: { state: 'cancelled' } }, () =>
@@ -1263,7 +1271,7 @@ function resolveOutAskId(root: string, addr: string, idOrPrefix: string, outstan
   const ids = outgoingAskIds(root, addr);
   if (ids.includes(idOrPrefix)) return idOrPrefix;
   const matches = ids.filter(
-    (id) => id.startsWith(idOrPrefix) && (!outstandingOnly || !readOutgoingAsk(root, addr, id)?.result),
+    (id) => id.startsWith(idOrPrefix) && (!outstandingOnly || !readHistoryAsk(root, addr, id)?.result),
   );
   return matches.length === 1 ? matches[0] : undefined;
 }

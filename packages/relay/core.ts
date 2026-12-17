@@ -11,15 +11,14 @@ import {
   readAudit as readAuditInternal,
   readClaimedLetter as readClaimedLetterInternal,
   readIncomingAsk as readIncomingAskInternal,
-  readOutgoingAsk as readOutgoingAskInternal,
+  readHistoryAsk,
   recoverInboxClaims as recoverInboxClaimsInternal,
   requeueClaimedLetter as requeueClaimedLetterInternal,
   resolveAskByRef as resolveAskByRefInternal,
   trackIncomingAsk as trackIncomingAskInternal,
   withAskLock,
   registerOutgoingAsk,
-  recoverRegistrationIfNeeded,
-  activeWaiter,
+  recoverResponseIfNeeded,
   unreadCount as unreadCountInternal,
   watchInbox as watchInboxInternal,
   type AuditRecord,
@@ -405,6 +404,7 @@ export function trackOutgoingAsk(root: string, addr: string, out: OutAsk): void 
 export function readIncomingAsk(root: string, addr: string, askId: string): Letter | null {
   assertAddress(addr);
   assertAskId(askId);
+  recoverResponseIfNeeded(root, addr);
   const letter = readIncomingAskInternal(root, addr, askId);
   return letter && isSafeLetter(letter) ? letter : null;
 }
@@ -412,19 +412,14 @@ export function readIncomingAsk(root: string, addr: string, askId: string): Lett
 export function readOutgoingAsk(root: string, addr: string, askId: string): OutAsk | null {
   assertAddress(addr);
   assertAskId(askId);
-  recoverRegistrationIfNeeded(root, addr);
-  const out = readOutgoingAskInternal(root, addr, askId);
+  const out = readHistoryAsk(root, addr, askId);
   return out && isSafeOutAsk(out) ? out : null;
 }
 
 export function clearAsk(root: string, addr: string, askId: string): void {
   assertAddress(addr);
   assertAskId(askId);
-  withAskLock(root, addr, () => {
-    const out = readOutgoingAskInternal(root, addr, askId);
-    if (out && activeWaiter(root, addr, out)) throw new Error('Active relay ask waiter');
-    clearAskInternal(root, addr, askId);
-  });
+  withAskLock(root, addr, () => clearAskInternal(root, addr, askId));
 }
 
 export function resolveAskByRef(root: string, addr: string, replyTo: string): Letter | null {

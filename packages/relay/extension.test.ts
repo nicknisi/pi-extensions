@@ -5,12 +5,14 @@ import * as path from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, expect, it, vi } from 'vitest';
 import relay from './index.js';
+import * as core from './core.js';
 import { RelayDirectoryHandle } from './filesystem.js';
 import {
   ackClaimedLetter,
   appendAudit,
   ASK_HISTORY_LIMIT,
   awaitReceipt,
+  letterDigest,
   MAX_BODY_CHARS,
   outgoingAskIds,
   trackOutgoingAsk,
@@ -724,6 +726,114 @@ it.each(['cancel', 'reply'])(
   10000,
 );
 
+it('does not cancel a replacement with the same ID and peer', async () => {
+  const root = fixture(),
+    host = start(),
+    self = peer('self').addr,
+    p = peer();
+  writeRecord(root, p);
+  const out = { askId: 'swap', body: '?', ts: 1, toAddr: p.addr, askDigest: 'a'.repeat(64) };
+  trackOutgoingAsk(root, self, out);
+  const lock = RelayDirectoryHandle.prototype.lockExclusive;
+  const swap = vi.spyOn(RelayDirectoryHandle.prototype, 'lockExclusive').mockImplementationOnce(function (
+    this: RelayDirectoryHandle,
+  ) {
+    trackOutgoingAsk(root, self, { ...out, askDigest: 'b'.repeat(64) });
+    lock.call(this);
+  });
+  try {
+    await host.run({ action: 'cancel', messageId: out.askId });
+    expect(unreadCount(root, p.addr)).toBe(0);
+    expect(core.readOutgoingAsk(root, self, out.askId)?.result).toBeUndefined();
+  } finally {
+    swap.mockRestore();
+  }
+});
+
+it('does not inherit retry delay after session switch', async () => {
+  const root = fixture(),
+    p = peer();
+  const watch = vi.spyOn(RelayDirectoryHandle.prototype, 'watch');
+  const host = start(
+    'self',
+    vi.fn().mockImplementationOnce(() => {
+      throw new Error('offline');
+    }),
+  );
+  const drain = watch.mock.calls[0]![0];
+  watch.mockRestore();
+  const msg: Letter = { id: 'retry', kind: 'message', ts: 1, body: 'hi', from: p };
+  deposit(root, peer('self').addr, msg);
+  drain();
+  deposit(root, peer('next').addr, msg);
+  host.switchTo('next');
+  await vi.waitFor(() => expect(host.sends).toHaveLength(1), { timeout: 3000 });
+});
+
+it.each(['reply', 'decline'] as const)('does not settle a replacement ask from stale %s', async (kind) => {
+  const root = fixture(),
+    host = start(),
+    self = peer('self').addr,
+    p = peer();
+  const out = { askId: 'reuse', toAddr: p.addr, ts: 10, body: '?', askDigest: 'b'.repeat(64) };
+  core.trackOutgoingAsk(root, self, out);
+  const stale = { id: 'old', kind, from: p, replyTo: out.askId, body: 'old', ts: 9 };
+  deposit(root, self, stale);
+  deposit(root, self, { ...stale, id: 'bound', ts: 11, askDigest: 'a'.repeat(64) });
+  await vi.waitFor(() => expect(host.sends).toHaveLength(2), { timeout: 4000 });
+  expect(core.readOutgoingAsk(root, self, out.askId)?.result).toBeUndefined();
+});
+
+it.each(['reply', 'decline'] as const)('recovers a published %s after persistent cleanup failure', async (action) => {
+  const root = fixture(),
+    host = start(),
+    self = peer('self').addr,
+    p = peer();
+  writeRecord(root, p);
+  const ask: Letter = { id: 'pending', kind: 'ask', ts: 1, body: '?', from: p };
+  trackIncomingAsk(root, self, ask);
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'unlinkFile').mockImplementation(() => {
+    throw new Error('cleanup');
+  });
+  try {
+    await host.run({ action, replyTo: ask.id, message: 'one' });
+  } finally {
+    fault.mockRestore();
+  }
+  const [sent] = core.drain(root, p.addr);
+  host.switchTo('self');
+  writeRecord(root, p);
+  await host.run({ action: 'reply', replyTo: ask.id, message: 'two' });
+  expect(unreadCount(root, p.addr)).toBe(0);
+  expect(sent?.askDigest).toBe(letterDigest(ask));
+  expect(core.pendingAsks(root, self)).toEqual([]);
+});
+
+it('core cleanup requires the exact stored ID in either direction', () => {
+  const root = fixture(),
+    self = peer('self').addr,
+    p = peer();
+  trackOutgoingAsk(root, self, { askId: 'Question', ts: 1, body: '?', toAddr: p.addr });
+  trackIncomingAsk(root, self, { id: 'Question', kind: 'ask', from: p, ts: 1, body: '?' });
+  const read = RelayDirectoryHandle.prototype.readFile;
+  const alias = vi.spyOn(RelayDirectoryHandle.prototype, 'readFile').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    name,
+  ) {
+    return read.call(this, name.replace('question.json', 'Question.json'));
+  });
+  const unlink = vi.spyOn(RelayDirectoryHandle.prototype, 'unlinkFile');
+  try {
+    core.clearAsk(root, self, 'question');
+    expect(unlink).not.toHaveBeenCalled();
+    expect(core.readOutgoingAsk(root, self, 'Question')?.askId).toBe('Question');
+    expect(core.readIncomingAsk(root, self, 'Question')?.id).toBe('Question');
+  } finally {
+    alias.mockRestore();
+    unlink.mockRestore();
+  }
+});
+
 it('rechecks the terminal outcome before publishing a cancellation based on a stale read', async () => {
   const root = fixture(),
     host = start(),
@@ -985,7 +1095,9 @@ it('does not discard a valid claimed answer on a transient read error', async ()
   writeRecord(root, p);
   const pending = host.run({ action: 'ask', to: p.addr, message: 'question', timeoutMs: 14000 });
   const id = outgoingAskIds(root, self)[0]!;
-  const reply: Letter = { id: 'valid-answer', replyTo: id, kind: 'reply', body: 'yes', from: p, ts: 123 };
+  // An intentionally old timestamp is valid only with exact correlation.
+  const askDigest = core.readOutgoingAsk(root, self, id)!.askDigest!;
+  const reply: Letter = { id: 'valid-answer', replyTo: id, kind: 'reply', body: 'yes', from: p, ts: 123, askDigest };
   const read = RelayDirectoryHandle.prototype.readFile;
   let failed = false;
   const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'readFile').mockImplementation(function (
@@ -1236,6 +1348,7 @@ it.each(['reply', 'decline', 'cancel'] as const)(
       expect(await awaitReceipt(root, self, response, 6000)).toBe('delivered');
       expect(first.sends).toHaveLength(0);
       expect(second.sends).toHaveLength(0);
+      expect(core.readAudit(root).filter((r) => r.event === 'deliver' && r.messageId === response.id)).toHaveLength(1);
       expect(answer.details.body).toBe('done');
       expect(answer.content[0]?.text).toContain(BOUNDARY_PREAMBLE);
     }

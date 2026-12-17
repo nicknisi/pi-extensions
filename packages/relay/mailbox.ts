@@ -35,7 +35,7 @@ export interface Letter {
   kind: LetterKind;
   body: string;
   replyTo?: string;
-  /** Withdraw only this exact question, not a later reuse of its ID. */
+  /** Bind a reply, decline or withdrawal to the exact original question. */
   askDigest?: string;
   /**
    * `false` delivers quietly: the letter still lands in the receiving
@@ -411,9 +411,10 @@ export function letterDigest(letter: Letter): string {
 function confirms(proof: DeliveryAcknowledgement | null, letter: Letter): boolean {
   if (!proof || proof.fileName !== letterFileName(letter)) return false;
   if (proof.digest === letterDigest(letter)) return true;
-  // Older receivers acknowledged the cancellation, not its new ask binding.
+  // Older receivers acknowledged the original fields, not the ask binding.
   // Never downgrade a modern proof or the queued-letter comparison.
-  if (proof.withdrawal !== undefined || letter.kind !== 'cancel' || !letter.askDigest) return false;
+  if (proof.withdrawal !== undefined || !['cancel', 'reply', 'decline'].includes(letter.kind) || !letter.askDigest)
+    return false;
   const { askDigest: _binding, ...legacy } = letter;
   return proof.digest === letterDigest(legacy);
 }
@@ -467,7 +468,9 @@ function finishClaimedLetter(
           // Persist proof before deleting the exact letter. Corrupt payloads are discarded without proof.
           // Rejected letters (mode 'discard') are deleted without proof.
           const parsed = storedAsk(claim, fileToken);
-          if (mode === 'discard' || parsed?.kind === 'ask') preservePublication(root, relay, addr, fileToken, parsed);
+          // The token-keyed ACK may be replaced by a different claim. Keep
+          // digest-specific proof until the sender commits its transition.
+          preservePublication(root, relay, addr, fileToken, parsed);
           if (mode === 'ack') {
             if (
               parsed &&
@@ -556,6 +559,11 @@ function pendingWithdrawal(root: string, addr: string, sender: string, id: strin
     return letter;
 }
 
+function pendingResponse(root: string, addr: string, sender: string): Letter | undefined {
+  const intent = readAskFile(root, sender, RESPONDING) as ResponseIntent | null;
+  if (intent?.toAddr === addr && intent.letter?.from?.addr === sender) return intent.letter;
+}
+
 function publicationFile(root: string, addr: string, letter: Letter | null): string | undefined {
   if (!letter?.from || typeof letter.from.addr !== 'string' || !/^[a-f0-9]{12}$/.test(letter.from.addr)) return;
   if (letter.kind === 'ask') {
@@ -564,8 +572,11 @@ function publicationFile(root: string, addr: string, letter: Letter | null): str
       return `${prepared.askDigest}.published`;
     return;
   }
-  if (letter.kind !== 'cancel' || !letter.replyTo) return;
-  const intent = pendingWithdrawal(root, addr, letter.from.addr, letter.replyTo);
+  if (!letter.replyTo) return;
+  let intent: Letter | undefined;
+  if (letter.kind === 'cancel') intent = pendingWithdrawal(root, addr, letter.from.addr, letter.replyTo);
+  else if ((letter.kind === 'reply' || letter.kind === 'decline') && letter.askDigest)
+    intent = pendingResponse(root, addr, letter.from.addr);
   if (!intent) return;
   const digest = letterDigest(intent);
   // Different claims can reuse a file token. Keep their exact evidence distinct.
@@ -636,6 +647,8 @@ function legacyCandidates(root: string, relay: RelayDirectoryHandle, addr: strin
   for (const entry of relay.readDirectory()) {
     const sender = /^([a-f0-9]{12})\.asks$/.exec(entry.name)?.[1];
     if (!sender) continue;
+    const response = pendingResponse(root, addr, sender);
+    if (response) candidates.push(response);
     for (const id of retainedAskIds(root, sender)) {
       const letter = pendingWithdrawal(root, addr, sender, id);
       if (letter) candidates.push(letter);
@@ -809,6 +822,7 @@ export function withAskLock<T>(root: string, addr: string, update: (asks: RelayD
     try {
       asks.lockExclusive();
       recoverRegistration(root, addr, asks);
+      recoverResponse(root, addr, asks);
       return update(asks);
     } finally {
       asks.close();
@@ -1028,6 +1042,50 @@ export function planAskEvictions(root: string, addr: string, active: ReadonlyMap
 // history slot. Rename the ready record into history only after making room.
 const PREPARED = 'out-prepared';
 const COMMITTED = 'out-committed';
+const RESPONDING = 'in-responding';
+
+export function isAskHistoryFile(name: string): boolean {
+  return name.endsWith('.json') || name === PREPARED || name === COMMITTED || name === RESPONDING;
+}
+
+// One response at a time under the session lock. Keep the intent until
+// pending cleanup is durable; a failed deposit leaves the question open.
+interface ResponseIntent {
+  toAddr: string;
+  letter: Letter;
+}
+
+export function prepareResponse(root: string, addr: string, asks: RelayDirectoryHandle, ask: Letter, letter: Letter) {
+  letter.askDigest = letterDigest(ask);
+  asks.writeFileAtomic(RESPONDING, JSON.stringify({ toAddr: ask.from.addr, letter }));
+  return (published: boolean) => finishResponse(root, addr, asks, published ? ask : null);
+}
+
+function finishResponse(root: string, addr: string, asks: RelayDirectoryHandle, answered: Letter | null) {
+  if (answered) clearAsk(root, addr, answered.id, 'in');
+  // Commit removal of the pending question before forgetting publication.
+  asks.sync();
+  asks.unlinkFile(RESPONDING);
+  asks.sync();
+}
+
+function recoverResponse(root: string, addr: string, asks: RelayDirectoryHandle) {
+  const intent: ResponseIntent | null = storedAsk(asks, RESPONDING);
+  if (!intent) return;
+  const { toAddr, letter } = intent;
+  const ask = readIncomingAsk(root, addr, letter.replyTo!);
+  const published =
+    ask?.from.addr === toAddr &&
+    letter.from.addr === addr &&
+    (letter.kind === 'reply' || letter.kind === 'decline') &&
+    letter.askDigest === letterDigest(ask) &&
+    wasPublished(root, toAddr, letterFileName(letter), letterDigest(letter), letter);
+  finishResponse(root, addr, asks, published ? ask : null);
+}
+
+export function recoverResponseIfNeeded(root: string, addr: string) {
+  if (readAskFile(root, addr, RESPONDING)) withAskLock(root, addr, () => {});
+}
 
 function installRegistration(root: string, addr: string, asks: RelayDirectoryHandle, out: OutAsk, evictions: string[]) {
   let cleanupError;
@@ -1156,10 +1214,9 @@ export function readIncomingAsk(root: string, addr: string, askId: string): Lett
   return slot?.id === askId ? slot : null;
 }
 
-export function readOutgoingAsk(root: string, addr: string, askId: string): OutAsk | null {
-  const parsed = readAskFile(root, addr, outAskFileName(askId));
+function outgoingSlot(parsed: unknown, askId: string): OutAsk | null {
   const out = parsed as OutAsk | null;
-  if (out?.askId !== askId || typeof out.toAddr !== 'string') return null;
+  if (out?.askId !== askId || typeof out.toAddr !== 'string' || ('kind' in out && out.kind === 'ask')) return null;
   if (
     out.result !== undefined &&
     (!out.result ||
@@ -1169,6 +1226,10 @@ export function readOutgoingAsk(root: string, addr: string, askId: string): OutA
   )
     return null;
   return out;
+}
+
+export function readOutgoingAsk(root: string, addr: string, askId: string): OutAsk | null {
+  return outgoingSlot(readAskFile(root, addr, outAskFileName(askId)), askId);
 }
 
 /** Under the ask lock, finish a withdrawal interrupted between intent and commit. */
@@ -1183,7 +1244,14 @@ export function recoverOutgoingAsk(root: string, addr: string, id: string): OutA
   return out;
 }
 
-function wasPublished(root: string, addr: string, token: string, digest: string, withdrawal?: Letter): boolean {
+/** Public history snapshots need the same crash reconciliation as result. */
+export function readHistoryAsk(root: string, addr: string, id: string): OutAsk | null {
+  recoverRegistrationIfNeeded(root, addr);
+  const out = readOutgoingAsk(root, addr, id);
+  return out?.withdrawing ? withAskLock(root, addr, () => recoverOutgoingAsk(root, addr, id)) : out;
+}
+
+function wasPublished(root: string, addr: string, token: string, digest: string, intent?: Letter): boolean {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root)!;
   try {
@@ -1194,7 +1262,7 @@ function wasPublished(root: string, addr: string, token: string, digest: string,
     if (!acks) return false;
     try {
       const proof = readAcknowledgement(acks.readFile(token), token);
-      if (withdrawal ? confirms(proof, withdrawal) : proof?.digest === digest) return true;
+      if (intent ? confirms(proof, intent) : proof?.digest === digest) return true;
       return matches(storedAsk(acks, `${digest}.published`));
     } finally {
       acks.close();
@@ -1214,19 +1282,25 @@ export function clearAsk(root: string, addr: string, askId: string, side?: 'in' 
     if (asks === null) return;
     try {
       const files = [];
-      if (side === 'in') {
+      // Match IDs through the same pinned directory used for unlink. On a
+      // case-folding volume a successful lookup alone isn't an exact match.
+      const out = side === 'in' ? null : outgoingSlot(storedAsk(asks, outAskFileName(askId)), askId);
+      if (out && (activeWaiter(root, addr, out) || responseInFlight(root, addr, out)))
+        throw new Error('Active relay ask waiter');
+      if (side !== 'out') {
+        const name = askFileName(askId);
+        const incoming = storedAsk(asks, name);
+        const legacy = legacyIncoming(asks, askId + '.json');
+        if (incoming?.id === askId) files.push(name);
+        if (legacy?.id === askId) files.push(askId + '.json');
         // A failed delivery can be answered or withdrawn during its retry backoff.
         // Keep the exact digest on disk until the queued copy is discarded.
-        const incoming = readIncomingAsk(root, addr, askId);
-        if (incoming && receiptFileExists(relay, addr, letterFileName(incoming))) {
-          asks.writeFileAtomic(closedFile(incoming), 'closed');
+        const ask = incoming ?? legacy;
+        if (ask?.kind === 'ask' && ask.id === askId && receiptFileExists(relay, addr, letterFileName(ask))) {
+          asks.writeFileAtomic(closedFile(ask), 'closed');
         }
       }
-      if (side !== 'out') {
-        files.push(askFileName(askId));
-        if (legacyIncoming(asks, askId + '.json')) files.push(askId + '.json');
-      }
-      if (side !== 'in' && !legacyIncoming(asks, outAskFileName(askId))) files.push(outAskFileName(askId));
+      if (out) files.push(outAskFileName(askId));
       for (const fileName of files) {
         try {
           asks.unlinkFile(fileName);
@@ -1244,7 +1318,7 @@ export function clearAsk(root: string, addr: string, askId: string, side?: 'in' 
           // Only legacy cleanup is best effort.
         }
       }
-      if (side !== 'in') asks.unlinkFile(`wait-${askId}.lock`);
+      if (out) asks.unlinkFile(`wait-${askId}.lock`);
     } finally {
       asks.close();
     }
@@ -1280,6 +1354,22 @@ export function previewBody(body: string): string {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, AUDIT_PREVIEW_CHARS);
+}
+
+/** Audit acceptance by the waiter, never a speculative cross-process offer. */
+export function auditWaiterDelivery(root: string, addr: string, out: OutAsk): void {
+  const result = out.result;
+  const token = result?.responseToken && inboxFileTokenParts(result.responseToken);
+  if (!token) return;
+  appendAudit(root, {
+    ts: Date.now(),
+    event: 'deliver',
+    kind: result.state === 'declined' ? 'decline' : 'reply',
+    from: out.toAddr,
+    to: addr,
+    messageId: token.id,
+    preview: previewBody(result.body ?? ''),
+  });
 }
 
 export function auditLogPath(root: string): string {
@@ -1349,6 +1439,7 @@ export function resolveAskByRef(root: string, addr: string, replyTo: string): Le
 /** Asks we have received and not yet answered, oldest first. */
 export function pendingAsks(root: string, addr: string): Letter[] {
   assertPathSegment(addr, 'relay address');
+  recoverResponseIfNeeded(root, addr);
   const relay = openRelayRoot(root);
   if (relay === null) return [];
   try {
@@ -1398,7 +1489,7 @@ export function outgoingAskIds(root: string, addr: string): string[] {
   return retainedAskIds(root, addr);
 }
 
-export function recoverRegistrationIfNeeded(root: string, addr: string): void {
+function recoverRegistrationIfNeeded(root: string, addr: string): void {
   if (readAskFile(root, addr, PREPARED) || readAskFile(root, addr, COMMITTED)) withAskLock(root, addr, () => {});
 }
 
