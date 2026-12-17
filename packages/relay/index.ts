@@ -49,6 +49,7 @@ import {
   readAudit,
   readIncomingAsk,
   readOutgoingAsk,
+  recoverOutgoingAsk,
   planAskEvictions,
   recoverInboxClaims,
   requeueClaimedLetter,
@@ -234,7 +235,6 @@ export default function relay(pi: ExtensionAPI) {
     const digest = letterDigest(letter);
     delivered.delete(digest);
     delivered.add(digest);
-    if (letter.kind === 'cancel' && letter.replyTo) delivered.add(`withdrawn:${letter.from.addr}:${letter.replyTo}`);
     while (delivered.size > 512) delivered.delete(delivered.values().next().value!);
   };
   // Presence watch: addr → last observed `${presence}:${status}`. A poller
@@ -286,7 +286,7 @@ export default function relay(pi: ExtensionAPI) {
     } else if ((letter.kind === 'reply' || letter.kind === 'decline') && letter.replyTo) {
       const me = self!.addr;
       const id = letter.replyTo;
-      const out = readOutgoingAsk(root, me, id);
+      const out = recoverOutgoingAsk(root, me, id);
       if (out?.toAddr === letter.from.addr) {
         if (out.result?.consumedDigest === letterDigest(letter)) {
           askWaiters.get(id)?.('response received', out.result);
@@ -311,12 +311,7 @@ export default function relay(pi: ExtensionAPI) {
         }
       }
     }
-    if (letter.kind === 'ask') {
-      const existing = readIncomingAsk(root, self!.addr, letter.id);
-      // Only one pending question can be addressed by a given replyTo.
-      if (existing && letterDigest(existing) !== letterDigest(letter)) return 'conflict';
-      if (!existing) trackIncomingAsk(root, self!.addr, letter);
-    }
+    if (letter.kind === 'ask' && !trackIncomingAsk(root, self!.addr, letter)) return 'conflict';
     // details feeds the TUI renderer only (never sent to the LLM); content
     // remains the full model-facing delivery text.
     const details: DeliveryDetails = {
@@ -432,10 +427,8 @@ export default function relay(pi: ExtensionAPI) {
           current.kind === 'message'
             ? deliver(current)
             : withAskLock(root, me, () => {
-                if (current.kind === 'ask') {
-                  if (discardClosedAsk(root, me, current, claimToken, fileToken)) return 'discarded' as const;
-                  if (delivered.has(`withdrawn:${current.from.addr}:${current.id}`)) return 'conflict' as const;
-                }
+                if (current.kind === 'ask' && discardClosedAsk(root, me, current, claimToken, fileToken))
+                  return 'discarded' as const;
                 return deliver(current);
               });
         if (accepted === 'discarded') continue;
@@ -596,15 +589,38 @@ export default function relay(pi: ExtensionAPI) {
   }
 
   /** Block until a reply/cancel letter for askId arrives, the timeout hits, or the tool aborts. */
-  function waitForReply(askId: string, timeoutMs: number, signal: AbortSignal | undefined): Promise<WaitOutcome> {
+  function waitForReply(
+    me: string,
+    askId: string,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<WaitOutcome> {
     return new Promise((resolve) => {
       const settle = (reason: string, result?: OutAsk['result']) => {
+        clearInterval(poll);
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         askWaiters.delete(askId);
         resolve({ reason, result });
       };
-      const timer = setTimeout(() => settle(`no reply within ${Math.round(timeoutMs / 1000)}s`), timeoutMs);
+      // Another instance may have claimed the only copy of the response. Read
+      // atomic snapshots, including one final check at the timeout boundary.
+      const observe = () => {
+        try {
+          const out = readOutgoingAsk(root, me, askId);
+          const result = out?.withdrawing
+            ? withAskLock(root, me, () => recoverOutgoingAsk(root, me, askId)?.result)
+            : out?.result;
+          if (result) settle('outcome recorded', result);
+          return !!result;
+        } catch {
+          return false;
+        }
+      };
+      const poll = setInterval(observe, 100);
+      const timer = setTimeout(() => {
+        if (!observe()) settle(`no reply within ${Math.round(timeoutMs / 1000)}s`);
+      }, timeoutMs);
       const onAbort = () => settle('aborted');
       askWaiters.set(askId, settle);
       if (signal?.aborted) onAbort();
@@ -904,7 +920,7 @@ export default function relay(pi: ExtensionAPI) {
                   ts: letter.ts,
                   ...(!signal?.aborted && { waitUntil: Date.now() + timeoutMs }),
                 });
-                reply = waitForReply(letter.id, timeoutMs, signal ?? undefined);
+                reply = waitForReply(senderAddr, letter.id, timeoutMs, signal ?? undefined);
               } catch (error) {
                 // The record may already be visible if the directory sync failed.
                 rollback();
@@ -945,7 +961,7 @@ export default function relay(pi: ExtensionAPI) {
           try {
             return withAskLock(root, senderAddr, () => {
               const id = resolveOutAskId(root, senderAddr, reference);
-              const out = id && readOutgoingAsk(root, senderAddr, id);
+              const out = id && recoverOutgoingAsk(root, senderAddr, id);
               if (!out) return toolResult('No unique retained ask matches that ID in this session.');
               return askResult(out, askWaiters.has(out.askId));
             });
@@ -1015,35 +1031,41 @@ export default function relay(pi: ExtensionAPI) {
           if (!out || out.result) return toolResult(`No outstanding ask matches '${params.messageId}'.`);
           const target = readRecord(root, out.toAddr, true);
           if (target && target.addr !== out.toAddr) return toolResult('Peer address mismatch; ask not cancelled.');
-          const cancel = () => {
-            // The initial lookup was for routing only. Decide under the same lock as incoming replies.
-            const current = readOutgoingAsk(root, senderAddr, out.askId);
-            if (!current || current.toAddr !== out.toAddr || current.result) return false;
-            const rollback = () => trackOutgoingAsk(root, senderAddr, current);
-            let written = false;
-            try {
-              trackOutgoingAsk(root, senderAddr, { ...current, result: { state: 'cancelled' } }, () => {
-                written = true;
-              });
-            } catch (error) {
-              if (written) rollback();
-              throw error;
-            }
-            return rollback;
+          // Recheck under the reply lock. Only an intent precedes publication;
+          // after a crash the queue or exact acknowledgement decides its fate.
+          const outstanding = () => {
+            const current = recoverOutgoingAsk(root, senderAddr, out.askId);
+            return current?.toAddr === out.toAddr && !current.result ? current : undefined;
           };
-          const settle = () => askWaiters.get(out.askId)?.('cancelled locally', { state: 'cancelled' });
+          const commit = (current: OutAsk) => {
+            trackOutgoingAsk(root, senderAddr, { ...current, result: { state: 'cancelled' } }, () =>
+              askWaiters.get(out.askId)?.('cancelled locally', { state: 'cancelled' }),
+            );
+          };
           if (!target) {
-            if (!withAskLock(root, senderAddr, cancel)) return toolResult('The question is no longer outstanding.');
-            settle();
+            const cancelled = withAskLock(root, senderAddr, () => {
+              const current = outstanding();
+              if (!current) return false;
+              commit(current);
+              return true;
+            });
+            if (!cancelled) return toolResult('The question is no longer outstanding.');
             return toolResult(`Cancelled ask ${out.askId} locally; target no longer registered.`);
           }
+          let prepared: OutAsk;
           const sent = await sendLetter(
             target,
             'cancel',
             `(ask ${out.askId} withdrawn by sender)`,
             out.askId,
-            cancel,
-            settle,
+            (letter) => {
+              const current = outstanding();
+              if (!current) return false;
+              prepared = current;
+              trackOutgoingAsk(root, senderAddr, { ...current, withdrawing: letter });
+              return () => trackOutgoingAsk(root, senderAddr, current);
+            },
+            () => commit(prepared),
           );
           if (!sent.letter) return toolResult(sent.error!);
           return toolResult(`Cancelled ask ${out.askId} (${sent.verdict}).`, {

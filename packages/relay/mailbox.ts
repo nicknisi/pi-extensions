@@ -730,6 +730,8 @@ export interface OutAsk {
   body: string;
   ts: number;
   result?: AskResult;
+  /** Nonterminal until the exact withdrawal is visible in the peer mailbox. */
+  withdrawing?: Letter;
   /** Other instances of the same session cannot see our in-memory waiter. */
   waitUntil?: number;
 }
@@ -759,7 +761,7 @@ function storedAsk(asks: RelayDirectoryHandle, fileName: string) {
 function legacyIncoming(asks: RelayDirectoryHandle, name: string): Letter | undefined {
   if (!/^out-/i.test(name)) return;
   const value = storedAsk(asks, name);
-  if (value?.kind === 'ask' && value.id + '.json' === name) return value;
+  if (value?.kind === 'ask' && (value.id + '.json').toLowerCase() === name.toLowerCase()) return value;
 }
 
 function writeAskJson(root: string, addr: string, fileName: string, value: unknown, onPublished?: () => void): void {
@@ -783,8 +785,12 @@ function writeAskJson(root: string, addr: string, fileName: string, value: unkno
   }
 }
 
-export function trackIncomingAsk(root: string, addr: string, letter: Letter): void {
+/** A replyTo can address only one pending question. Never replace a conflicting slot. */
+export function trackIncomingAsk(root: string, addr: string, letter: Letter): boolean {
+  const existing = incomingAskSlot(root, addr, letter.id);
+  if (existing) return letterDigest(existing) === letterDigest(letter);
   writeAskJson(root, addr, askFileName(letter.id), letter);
+  return true;
 }
 
 /** Choose old records now, but do not evict until the replacement is on disk and deposited. */
@@ -795,7 +801,8 @@ export function planAskEvictions(root: string, addr: string, active: ReadonlyMap
     .filter((id) => !active.has(id))
     .flatMap((id) => {
       const out = readOutgoingAsk(root, addr, id);
-      if (!out || (!out.result && (out.waitUntil ?? 0) > Date.now())) return [];
+      // Even a terminal result may still be in transit to another instance's waiter.
+      if (!out || (out.waitUntil !== undefined && out.waitUntil + 1000 > Date.now())) return [];
       return [{ id, ts: out.ts }];
     })
     .sort((a, b) => a.ts - b.ts);
@@ -827,11 +834,16 @@ function readAskFile(root: string, addr: string, fileName: string): unknown | nu
   }
 }
 
+/** For admission only: a case-folding filesystem may return another spelling. */
+function incomingAskSlot(root: string, addr: string, askId: string): Letter | null {
+  const parsed = (readAskFile(root, addr, askFileName(askId)) ??
+    (/^out-/i.test(askId) ? readAskFile(root, addr, askId + '.json') : null)) as Letter | null;
+  return parsed?.kind === 'ask' ? parsed : null;
+}
+
 export function readIncomingAsk(root: string, addr: string, askId: string): Letter | null {
-  const parsed =
-    readAskFile(root, addr, askFileName(askId)) ??
-    (/^out-/i.test(askId) ? readAskFile(root, addr, askId + '.json') : null);
-  return parsed && (parsed as Letter).id === askId ? (parsed as Letter) : null;
+  const slot = incomingAskSlot(root, addr, askId);
+  return slot?.id === askId ? slot : null;
 }
 
 export function readOutgoingAsk(root: string, addr: string, askId: string): OutAsk | null {
@@ -847,6 +859,38 @@ export function readOutgoingAsk(root: string, addr: string, askId: string): OutA
   )
     return null;
   return out;
+}
+
+/** Under the ask lock, finish a withdrawal interrupted between intent and commit. */
+export function recoverOutgoingAsk(root: string, addr: string, id: string): OutAsk | null {
+  const out = readOutgoingAsk(root, addr, id);
+  if (!out?.withdrawing || out.result) return out;
+  const letter = out.withdrawing;
+  const token = letterFileName(letter);
+  const digest = letterDigest(letter);
+  assertPathSegment(out.toAddr, 'relay address');
+  const relay = openRelayRoot(root)!;
+  try {
+    // Check the queue first. The receiver persists its proof before removing the claim.
+    let published = matchesQueue(relay, out.toAddr, (dir) => {
+      const queued = storedAsk(dir, token);
+      return !!queued && letterDigest(queued) === digest;
+    });
+    if (!published) {
+      const acks = relay.openDirectory(`${out.toAddr}.acks`);
+      try {
+        published = !!acks && readAcknowledgement(acks.readFile(token), token)?.digest === digest;
+      } finally {
+        acks?.close();
+      }
+    }
+    delete out.withdrawing;
+    if (published) out.result = { state: 'cancelled' };
+    trackOutgoingAsk(root, addr, out);
+    return out;
+  } finally {
+    relay.close();
+  }
 }
 
 /** Remove one direction, or both for the legacy core API. Idempotent. */
@@ -879,7 +923,14 @@ export function clearAsk(root: string, addr: string, askId: string, side?: 'in' 
           // Never acknowledge a withdrawal while the question is still answerable.
           if (side === 'in') throw error;
           rethrowFilesystemError(error);
-          // History eviction and legacy cleanup are best effort.
+          if (side === 'out') {
+            // Keep a failed rollback out of result/cancel and bound failed evictions.
+            // One non-record quarantine slot, replaced on the next unlink failure.
+            asks.renameFile(fileName, 'discarded.out');
+            asks.sync();
+            throw error;
+          }
+          // Only legacy cleanup is best effort.
         }
       }
     } finally {

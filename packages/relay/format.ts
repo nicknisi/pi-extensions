@@ -48,7 +48,7 @@ export function formatListing(
 }
 
 export function formatPendingAsk(letter: Letter, now: number = Date.now()): string {
-  return `• ${letter.id.slice(0, 8)} from "${letter.from.name}" (${age(letter.ts, now)}): ${letter.body.replace(/\s+/g, ' ').slice(0, 80)}`;
+  return `• ${letter.id} from ${JSON.stringify(letter.from.name)} (${letter.from.addr}) (${age(letter.ts, now)}): ${letter.body.replace(/\s+/g, ' ').slice(0, 80)}`;
 }
 
 /** Render recent audit entries for `/relay log`. */

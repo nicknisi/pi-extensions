@@ -60,18 +60,25 @@ export function resolveReplyTarget(
   for (const candidate of exact.length ? exact : scoped) {
     if (!candidate.id.startsWith(reference)) continue;
     const key = `${candidate.id}\0${candidate.addr}`;
-    matches.set(key, { ...candidate, ask: candidate.ask || matches.get(key)?.ask === true });
+    const prior = matches.get(key);
+    if (prior && prior.ask !== candidate.ask)
+      return {
+        error: `Reply ID ${candidate.id} is ambiguous: ${candidate.addr} used it for both an ask and ordinary mail. No reply sent.`,
+      };
+    matches.set(key, candidate);
   }
   if (!matches.size)
     return {
       error: `No received message or pending ask matches ${JSON.stringify(reference)} in the active conversation. Use its full ID or list pending asks.`,
     };
-  // Closed asks are never destinations. They can only disqualify an ID
-  // reused by another peer until the sender is explicitly selected.
-  if (!senderAddr && matches.size === 1) {
+  // A closed ask is never a destination, but its full ID must not silently
+  // become a prefix for another thread, even with the same sender.
+  if (matches.size === 1) {
     const target = matches.values().next().value!;
     for (const old of historicalAsks) {
-      if (old.id === target.id && old.addr !== target.addr) matches.set(`${old.id}\0${old.addr}`, old);
+      if (senderAddr && old.addr !== senderAddr) continue;
+      if ((old.id === reference && target.id !== reference) || (old.id === target.id && old.addr !== target.addr))
+        matches.set(`${old.id}\0${old.addr}`, old);
     }
   }
   if (matches.size !== 1)
