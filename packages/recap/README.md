@@ -20,9 +20,13 @@ Idle is tracked via `lastActivity`, reset by `before_agent_start` and `agent_set
 4. Branch has >= 4 message entries (skips trivial sessions; non-message entries don't count)
 5. The last message-bearing branch entry is not already a `recap` entry (so reopening a session that ended with a recap doesn't fire another one)
 
-If all pass, it builds a plain-text transcript of the active context — the same compacted view pi sends the model (`buildSessionContext`), so history before a compaction is represented only by its summary. It includes user/assistant text plus one line per tool call: `Tool <name> called with <args JSON>`, with the args JSON capped at 200 characters. It sends it to the model with a "summarize tersely, 6-8 lines, short markdown headings" prompt, and appends the result as a `recap` entry via `pi.appendEntry`.
+Recap uses only the active conversation branch (`buildSessionContext`). Earlier history is represented by the compaction summary. It makes no project queries, runs no tools, and doesn't check other sessions, Git, CI or review state. The timestamp is when the recap was generated, not when you last read it.
 
-The renderer draws a `Box` containing a bold "Recap · <time>" header and the summary as Markdown, capped at 5 lines (truncated with ` …`) when collapsed; expanding the transcript (pi's expand toggle) shows the full summary. The card is dimmed and uses the theme's `customMessageBg` background so it reads as distinct from user/assistant messages.
+The prompt asks for five short lines: the goal, latest change, verification, anything needing your decision, and the next step. It skips empty items and allows up to three extra lines of detail. Assistant reports and attempted calls aren't verification. External state is historical, not rechecked.
+
+The transcript includes user and assistant text and tool names with up to 200 characters of arguments. Results are paired by call ID and tool name within the same turn. A missing result is only an attempt. A matched result says whether the tool returned or reported an error, not whether the task succeeded. For bash, recap also includes a recorded exit code when available and up to three numeric passed/failed/skipped mentions from the last 1,024 characters of the final text block. These are hints, not test verdicts. It doesn't copy raw tool results, but the existing conversation and arguments may themselves contain sensitive text.
+
+The dimmed `Recap · <time> · session only` card shows up to five non-empty content rows, truncating long lines to terminal width. Expand the transcript to read the full Markdown summary. The extension stores only the summary and its timestamp via `pi.appendEntry`.
 
 ## Usage
 
@@ -66,7 +70,7 @@ Peer deps (all `@earendil-works/*`, provided by the pi host):
 
 - `@earendil-works/pi-ai` — `uuidv7` (session id for the completion call)
 - `@earendil-works/pi-coding-agent` — `ExtensionAPI`, `getMarkdownTheme`; uses `pi.registerCommand`, `pi.registerEntryRenderer`, `pi.appendEntry`, `pi.on`, `buildSessionContext`, `convertToLlm`, `ctx.sessionManager.getBranch`, `ctx.modelRegistry.streamSimple`, `ctx.isIdle`, `ctx.ui.notify`
-- `@earendil-works/pi-tui` — `Box`, `Text`, `Markdown` for the card renderer
+- `@earendil-works/pi-tui` — `Box`, `TruncatedText`, `Markdown` for the card renderer
 
 Workspace dependency: `@nicknisi/pi-shared` for optional side-model selection. Hosts without `getAvailableOfType()` use `find()` plus `getApiKeyAndHeaders()`.
 
@@ -77,7 +81,7 @@ Workspace dependency: `@nicknisi/pi-shared` for optional side-model selection. H
 - A configured model is resolved and completed through `ctx.modelRegistry`, so registered custom providers work. An omitted or unresolved override falls back to the current session model.
 - Recap failures (including provider/auth errors returned with `stopReason: "error"`) and empty model output are reported as warnings and never terminate the pi process. `/recap` on an empty conversation reports "nothing to summarize yet".
 - An in-flight recap request is aborted on `session_shutdown` and when a new agent run starts (`before_agent_start`), so a stale recap is never appended to a replaced session or mid-run.
-- Entry content extraction is structural (filters blocks by `type === "text"` / `type === "toolCall"`), so changes to pi's message block shape would silently empty the transcript it summarizes.
+- Result matching depends on Pi's tool call IDs and tool names. Unmatched results, including those separated from their calls by compaction, cannot establish an outcome.
 - The timer is cleared on `session_shutdown`; if a session never shuts down cleanly the interval lives until process exit.
 
 ## Install

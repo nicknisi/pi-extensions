@@ -1,5 +1,5 @@
 import type { Api, AssistantMessage, Model } from '@earendil-works/pi-ai';
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { initTheme, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -41,6 +41,7 @@ function harness(entries: BranchEntry[] = messages(4)) {
   const handlers = new Map<string, EventHandler>();
   const commands = new Map<string, CommandHandler>();
   const appendEntry = vi.fn();
+  const registerEntryRenderer = vi.fn();
   const notify = vi.fn();
   const model = {
     provider: 'custom-provider',
@@ -68,7 +69,7 @@ function harness(entries: BranchEntry[] = messages(4)) {
     registerCommand(name: string, command: { handler: CommandHandler }) {
       commands.set(name, command.handler);
     },
-    registerEntryRenderer() {},
+    registerEntryRenderer,
   } as unknown as ExtensionAPI;
   const ctx = {
     mode: 'tui',
@@ -80,7 +81,7 @@ function harness(entries: BranchEntry[] = messages(4)) {
   } as unknown as ExtensionContext;
 
   recap(pi);
-  return { appendEntry, commands, complete, ctx, handlers, model, notify };
+  return { appendEntry, commands, complete, ctx, handlers, model, notify, registerEntryRenderer };
 }
 
 let agentDir: string;
@@ -331,6 +332,98 @@ describe('recap extension', () => {
     expect(text).toContain('Tool write called with {"path":"a.ts"');
     expect(text).not.toContain(body);
     expect(text.length).toBeLessThan(1_000);
+  });
+
+  it('distinguishes a failed check from the same call returning without error', async () => {
+    const prompts: string[] = [];
+    for (const isError of [true, false]) {
+      const h = harness([
+        ...messages(2),
+        {
+          type: 'message',
+          message: {
+            role: 'assistant',
+            content: [{ type: 'toolCall', name: 'bash', id: 'check', arguments: { command: 'run-checks' } }],
+          },
+        },
+        {
+          type: 'message',
+          message: {
+            role: 'toolResult',
+            toolCallId: 'check',
+            toolName: 'bash',
+            isError,
+            content: [{ type: 'text', text: isError ? '1 failed\nCommand exited with code 1' : '1 passed' }],
+          },
+        },
+      ]);
+      h.complete.mockResolvedValue({ content: [{ type: 'text', text: 'brief' }] } as AssistantMessage);
+      await idleTick(h.ctx, h.handlers);
+      expect(h.complete).toHaveBeenCalledTimes(1);
+      prompts.push(promptText(h.complete));
+    }
+
+    expect(prompts[0]).toContain('result: tool error, exit 1, output mentions 1 failed');
+    expect(prompts[1]).toContain('result: returned, output mentions 1 passed');
+    expect(prompts[1]).toContain('not proof');
+    expect(prompts[1]).toContain('not rechecked');
+  });
+
+  it('pairs parallel results by ID and name without exposing logs or borrowing evidence from another turn', async () => {
+    const call = (id: string, command: string) => ({ type: 'toolCall', name: 'bash', id, arguments: { command } });
+    const result = (toolCallId: string, toolName: string, isError: boolean, exitCode: number) => ({
+      type: 'message',
+      message: {
+        role: 'toolResult',
+        toolCallId,
+        toolName,
+        isError,
+        content: [{ type: 'text', text: 'private log 99 failed' + 'x'.repeat(5000) }],
+        details: { exitCode, secret: 'private metadata' },
+      },
+    });
+    const h = harness([
+      {
+        type: 'message',
+        message: {
+          role: 'assistant',
+          content: [call('a', 'first'), call('b', 'second'), call('c', 'missing'), call('d', 'mismatch')],
+        },
+      },
+      result('b', 'bash', true, 2),
+      result('a', 'bash', false, 0),
+      result('d', 'read', false, 9),
+      { type: 'message', message: { role: 'user', content: 'Next question' } },
+      result('c', 'bash', false, 7),
+      { type: 'message', message: { role: 'assistant', content: [call('a', 'retry')] } },
+    ]);
+    h.complete.mockResolvedValue({ content: [{ type: 'text', text: 'brief' }] } as AssistantMessage);
+    await h.commands.get('recap')!('', h.ctx);
+
+    const prompt = promptText(h.complete);
+    expect(prompt).toContain('{"command":"first"} | result: returned, exit 0');
+    expect(prompt).toContain('{"command":"second"} | result: tool error, exit 2');
+    expect(prompt.match(/\| result:/g)).toHaveLength(2);
+    expect(prompt).not.toMatch(/private|99 failed|xxx/);
+  });
+
+  it('keeps five content rows even at narrow widths, with details available on expansion', async () => {
+    initTheme('dark', false);
+    const h = harness();
+    await h.handlers.get('session_start')!({}, h.ctx);
+    const render = h.registerEntryRenderer.mock.calls[0]![1];
+    const data = {
+      summary: ['Goal ' + 'wide '.repeat(20), 'Change', 'Evidence', 'Blocker', 'Next', 'Detail'].join('\n'),
+      ts: 0,
+    };
+    const theme = { bold: String, fg: (_: string, text: string) => text, bg: (_: string, text: string) => text };
+    const collapsed = render({ data }, { expanded: false }, theme).render(32);
+    expect(collapsed).toHaveLength(6); // Header and five rows
+    expect(collapsed[5]).toContain('Next');
+    expect(collapsed.join('')).not.toContain('Detail');
+    const expanded = render({ data }, { expanded: true }, theme).render(32);
+    expect(expanded.join('')).toContain('Detail');
+    await h.handlers.get('session_shutdown')!({}, h.ctx);
   });
 
   it('does not re-fire when the branch already ends with a recap', async () => {
