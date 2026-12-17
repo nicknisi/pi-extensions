@@ -1595,28 +1595,25 @@ export function createSubagentRuntime(options: {
     //   doesn't lose its work.
     // - The worktree itself is kept on disk for the 7-day inspection window
     //   and removed by sweepRunArtifacts alongside the aged-out artifact.
-    // - A run the caller cancelled (opts.signal: cancel/host-shutdown) has its
-    //   worktree removed immediately so an interrupt or parent exit can never
-    //   leak a detached worktree; its patch (if any) stays at
-    //   <artifactsDir>/<namespace>/<runId>.patch. The worktree is dropped from
-    //   the record so /fleet never advertises a path that no longer exists.
+    // - Keep a cancelled checkout if the requested export failed.
     if (record.worktree) {
+      let canRemove = !artifactsDir;
       if (artifactsDir) {
         try {
           const dir = path.join(artifactsDir, namespace);
-          fs.mkdirSync(dir, { recursive: true });
           const handoff = captureHandoff(
             record.worktree.path,
             path.join(dir, `${runId}.patch`),
             record.worktree.baseCommit,
           );
-          if (handoff.patchPath) record.worktree.patchPath = handoff.patchPath;
+          record.worktree.patchPath = handoff.patchPath ?? undefined;
           record.worktree.changedFiles = handoff.changedFiles;
+          canRemove = handoff.patchPath !== null || handoff.changedFiles === 0;
         } catch {
           // handoff capture is best-effort; the worktree path on the record is the fallback
         }
       }
-      if (opts.signal?.aborted && !interrupted) {
+      if (opts.signal?.aborted && !interrupted && canRemove) {
         removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
         record.worktree = undefined;
       }

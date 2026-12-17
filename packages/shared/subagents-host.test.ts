@@ -425,6 +425,45 @@ describe('durable runs', () => {
     expect(JSON.stringify(entries.at(-1).message.content)).toContain('stub reply');
   });
 
+  it('clears the interrupted patch when a resumed child reverts its commit', { timeout: 30000 }, async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const options = { namespace: 'revert', artifactsDir, parent: () => ({ modelRegistry: registry, model }) };
+    const runtime = createSubagentRuntime(options);
+    const stop = new AbortController();
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@test', ...args], { cwd });
+    await runtime.spawn({
+      prompt: 'build',
+      cwd: repo,
+      worktree: true,
+      tools: [],
+      parentSession: path.join(repo, 'parent.jsonl'),
+      signal: stop.signal,
+      onUsage: () => {
+        const cwd = runtime.listRuns()[0]!.worktree!.path;
+        fs.writeFileSync(path.join(cwd, 'draft'), 'first attempt');
+        git(cwd, 'add', 'draft');
+        git(cwd, 'commit', '-qm', 'draft');
+        stop.abort(HOST_EXIT);
+      },
+    });
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    const { path: cwd, patchPath } = saved.worktree!;
+    worktrees.push(cwd);
+    expect(saved.interrupted).toBe(true);
+    expect(fs.readFileSync(patchPath!, 'utf8')).toContain('+first attempt');
+    const next = createSubagentRuntime(options);
+    const result = await next.resumeDetached(saved, { onUsage: () => git(cwd, 'revert', '--no-edit', 'HEAD') }).done;
+    expect(result.ok).toBe(true);
+    expect(git(cwd, 'rev-parse', 'HEAD^{tree}')).toEqual(git(repo, 'rev-parse', 'HEAD^{tree}'));
+    expect(fs.existsSync(patchPath!)).toBe(false);
+    expect(next.listRuns()[0]!.worktree?.patchPath).toBeUndefined();
+    const final = readRunArtifacts(artifactsDir)[0]!;
+    expect(final.worktree?.changedFiles).toBe(0);
+    expect(final.worktree?.patchPath).toBeUndefined();
+  });
+
   it('a plain cancel is not resumable and removes the worktree', { timeout: 30_000 }, async () => {
     const { registry, model } = await parentRegistry();
     const runtime = createSubagentRuntime({
