@@ -13,12 +13,13 @@ import {
   outgoingAskIds,
   pendingAsks,
   readClaimedLetter,
+  readOutgoingAsk,
   recoverInboxClaims,
   trackIncomingAsk,
   unreadCount,
   type Letter,
 } from './mailbox.js';
-import { deriveAddr, writeRecord, type SessionRecord } from './registry.js';
+import { deriveAddr, removeRecord, writeRecord, type SessionRecord } from './registry.js';
 
 vi.mock('@earendil-works/pi-coding-agent', () => ({
   getAgentDir: () => process.env.PI_RELAY_DIR!,
@@ -334,6 +335,42 @@ it('replying locally clears only the incoming side, and cancelling clears only t
   expect(outgoingAskIds(root, self)).toEqual([]);
 });
 
+it('keeps incoming out-prefixed IDs separate from live outgoing asks', async () => {
+  const { root, self, p, waiting, id, incoming } = oppositeAsks();
+  const collision = { ...incoming, id: 'out-' + id, ts: 2 };
+  deposit(root, self, collision);
+  expect(await awaitReceipt(root, self, collision, 4000)).toBe('delivered');
+  expect(readOutgoingAsk(root, self, id)).toMatchObject({ askId: id, toAddr: p.addr });
+  deposit(root, self, { id: 'right', kind: 'reply', replyTo: id, from: p, body: 'yes', ts: 3 });
+  expect((await waiting).content[0]!.text).toContain('replied:\n\nyes');
+  expect(pendingAsks(root, self)).toEqual([incoming, collision]);
+}, 15000);
+
+it('uses the original waiter peer when an older receiver overwrote its tracking file', async () => {
+  const { root, self, p, host, waiting, id, incoming } = oppositeAsks();
+  const slot = path.join(root, self + '.asks', 'out-' + id + '.json');
+  const old = { ...incoming, id: 'out-' + id };
+  fs.writeFileSync(slot, JSON.stringify(old));
+  const wrong: Letter = { id: 'wrong', kind: 'reply', replyTo: id, from: peer('other'), body: 'wrong', ts: 2 };
+  deposit(root, self, wrong);
+  expect(await awaitReceipt(root, self, wrong, 4000)).toBe('delivered');
+  const right = { ...wrong, id: 'right', from: p, body: 'correct', ts: 3 };
+  deposit(root, self, right);
+  expect(await awaitReceipt(root, self, right, 4000)).toBe('delivered');
+  expect(host.sends).toHaveLength(1);
+  expect((await waiting).content[0]!.text).toContain('replied:\n\ncorrect');
+  expect(JSON.parse(fs.readFileSync(slot, 'utf8'))).toEqual(old);
+}, 15000);
+
+it('settles local cancellation after the target unregisters without clearing the incoming ask', async () => {
+  const { root, self, p, host, waiting, id, incoming } = oppositeAsks();
+  removeRecord(root, p.addr);
+  await host.run({ action: 'cancel', messageId: id });
+  expect((await waiting).content[0]!.text).toContain('cancelled locally');
+  expect(pendingAsks(root, self)).toEqual([incoming]);
+  expect(outgoingAskIds(root, self)).toEqual([]);
+});
+
 it('only the addressed peer can answer, and its reply leaves a same-ID incoming ask alone', async () => {
   const { root, self, host, p, waiting, id, incoming } = oppositeAsks();
   const wrong: Letter = { id: 'wrong', kind: 'reply', from: peer('other'), body: 'not yours', ts: 2, replyTo: id };
@@ -348,11 +385,12 @@ it('only the addressed peer can answer, and its reply leaves a same-ID incoming 
 }, 15000);
 
 it('only the original asker can withdraw, without cancelling our same-ID question', async () => {
-  const { root, self, p, waiting, id, incoming } = oppositeAsks();
+  const { root, self, p, host, waiting, id, incoming } = oppositeAsks();
   const cancel: Letter = { id: 'withdraw', kind: 'cancel', replyTo: id, from: p, body: 'withdraw', ts: 2 };
   const wrong = { ...cancel, id: 'wrong', from: peer('other') };
   deposit(root, self, wrong);
   expect(await awaitReceipt(root, self, wrong, 4000)).toBe('delivered');
+  expect(host.sends).toMatchObject([{ message: { details: wrong } }]);
   expect(pendingAsks(root, self)).toEqual([incoming]);
   deposit(root, self, cancel);
   expect(await awaitReceipt(root, self, cancel, 4000)).toBe('delivered');
