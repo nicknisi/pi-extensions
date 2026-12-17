@@ -1,5 +1,6 @@
 /** Helpers behind /patches: which patches to offer, single-hunk sub-patches, and decision persistence. */
 
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { ParsedPatch, PatchHunk, RunArtifact } from '@nicknisi/pi-shared';
@@ -67,6 +68,21 @@ export function recordPatchDecision(
   return state;
 }
 
+/** A resumed child can replace the export at the same path. */
+export function patchDecisionKey(file: string, bytes: Buffer): string {
+  return file + '#' + createHash('sha256').update(bytes).digest('hex');
+}
+
+function legacyDecisionApplies(file: string, decision: unknown): boolean {
+  if (!decision) return false;
+  if (!isRecord(decision) || typeof decision.at !== 'number') return true;
+  try {
+    return Math.floor(fs.statSync(file).mtimeMs) <= decision.at;
+  } catch {
+    return true;
+  }
+}
+
 export interface PatchFileRef {
   runId: string;
   patchPath: string;
@@ -88,8 +104,9 @@ export function selectPendingPatches(
   decisions: Record<string, unknown>,
 ): PatchCandidate[] {
   return files
-    .filter((file) => !decisions[file.patchPath])
-    .map((file) => ({ ...file, run: artifacts.get(file.runId) }));
+    .filter((file) => !legacyDecisionApplies(file.patchPath, decisions[file.patchPath]))
+    .map((file) => ({ ...file, run: artifacts.get(file.runId) }))
+    .filter(({ run, patchPath }) => !run?.worktree?.baseCommit || run.worktree.patchPath === patchPath);
 }
 
 /** A standalone patch holding one hunk under its owning file's header, for `git apply`. */

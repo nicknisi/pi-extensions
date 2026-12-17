@@ -425,7 +425,7 @@ describe('durable runs', () => {
     expect(JSON.stringify(entries.at(-1).message.content)).toContain('stub reply');
   });
 
-  it('clears the interrupted patch when a resumed child reverts its commit', { timeout: 30000 }, async () => {
+  async function interruptedHandoff(committed = true) {
     const { registry, model } = await parentRegistry();
     const artifactsDir = path.join(agentDir, 'runs');
     const options = { namespace: 'revert', artifactsDir, parent: () => ({ modelRegistry: registry, model }) };
@@ -444,7 +444,7 @@ describe('durable runs', () => {
         const cwd = runtime.listRuns()[0]!.worktree!.path;
         fs.writeFileSync(path.join(cwd, 'draft'), 'first attempt');
         git(cwd, 'add', 'draft');
-        git(cwd, 'commit', '-qm', 'draft');
+        if (committed) git(cwd, 'commit', '-qm', 'draft');
         stop.abort(HOST_EXIT);
       },
     });
@@ -453,7 +453,39 @@ describe('durable runs', () => {
     worktrees.push(cwd);
     expect(saved.interrupted).toBe(true);
     expect(fs.readFileSync(patchPath!, 'utf8')).toContain('+first attempt');
-    const next = createSubagentRuntime(options);
+    return { next: createSubagentRuntime(options), saved, cwd, patchPath: patchPath!, git, artifactsDir };
+  }
+
+  it('keeps the previous export out of patch discovery after a failed resume capture', async () => {
+    const { next, saved, cwd, patchPath, git, artifactsDir } = await interruptedHandoff();
+    const result = await next.resumeDetached(saved, {
+      onUsage: () => {
+        fs.writeFileSync(path.join(cwd, 'draft'), 'newer work');
+        fs.writeFileSync(path.join(git(cwd, 'rev-parse', '--absolute-git-dir').toString().trim(), 'index.lock'), '');
+      },
+    }).done;
+    expect(result.ok).toBe(true);
+    expect(fs.readFileSync(path.join(cwd, 'draft'), 'utf8')).toBe('newer work');
+    const wt = readRunArtifacts(artifactsDir)[0]!.worktree!;
+    expect(wt.patchPath).toBeUndefined();
+    expect(wt.changedFiles).toBeUndefined();
+    expect(fs.existsSync(patchPath)).toBe(false);
+    expect(fs.readFileSync(patchPath + '.previous', 'utf8')).toContain('+first attempt');
+  }, 30000);
+
+  it('preserves a legacy patch when the resumed child commits the exported edits', async () => {
+    const { next, saved, cwd, patchPath, git, artifactsDir } = await interruptedHandoff(false);
+    delete saved.worktree!.baseCommit;
+    const before = fs.readFileSync(patchPath);
+    const result = await next.resumeDetached(saved, { onUsage: () => git(cwd, 'commit', '-qm', 'finish') }).done;
+    expect(result.ok).toBe(true);
+    expect(git(cwd, 'show', 'HEAD:draft').toString()).toBe('first attempt');
+    expect(readRunArtifacts(artifactsDir)[0]?.worktree).toMatchObject({ patchPath, changedFiles: 1 });
+    expect(fs.readFileSync(patchPath)).toEqual(before);
+  }, 30000);
+
+  it('clears the interrupted patch when a resumed child reverts its commit', { timeout: 30000 }, async () => {
+    const { next, saved, cwd, patchPath, git, artifactsDir } = await interruptedHandoff();
     const result = await next.resumeDetached(saved, { onUsage: () => git(cwd, 'revert', '--no-edit', 'HEAD') }).done;
     expect(result.ok).toBe(true);
     expect(git(cwd, 'rev-parse', 'HEAD^{tree}')).toEqual(git(repo, 'rev-parse', 'HEAD^{tree}'));

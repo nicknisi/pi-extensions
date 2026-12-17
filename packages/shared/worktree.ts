@@ -91,24 +91,30 @@ export function addWorktree(repoRoot: string, runId: string): { path: string; ba
  * Stage all edits and export the delta from the starting commit (HEAD for legacy runs).
  * Only a successful empty diff retires a previous handoff. A missing count is not zero.
  */
-export function captureHandoff(worktreePath: string, patchPath: string, baseCommit = 'HEAD') {
-  const result: { status: string; patchPath: string | null; changedFiles?: number | undefined } = {
+export function captureHandoff(worktreePath: string, patchPath: string, baseCommit?: string) {
+  const result: { status: string; patchPath: string | null; changedFiles?: number | undefined; preserved?: true } = {
     status: '',
     patchPath: null,
   };
-  if (!git(['-C', worktreePath, 'add', '-A']).ok) return result;
-
   let tmp: string | undefined;
   try {
+    if (!git(['-C', worktreePath, 'add', '-A']).ok) return result;
     const dir = path.dirname(path.resolve(patchPath));
     fs.mkdirSync(dir, { recursive: true });
     tmp = fs.mkdtempSync(path.join(dir, '.handoff-'));
+    const base = baseCommit ?? 'HEAD';
     const diff = (format: string, output: string) =>
-      git(['-C', worktreePath, 'diff', '--cached', format, `--output=${output}`, '--end-of-options', baseCommit, '--']);
+      git(['-C', worktreePath, 'diff', '--cached', format, `--output=${output}`, '--end-of-options', base, '--']);
 
     const patch = path.join(tmp, 'patch');
     if (!diff('--binary', patch).ok) return result;
     if (fs.statSync(patch).size === 0) {
+      // An empty legacy HEAD diff can mean the child committed its earlier edits.
+      if (baseCommit === undefined && fs.lstatSync(patchPath, { throwIfNoEntry: false })?.isFile()) {
+        result.patchPath = patchPath;
+        result.preserved = true;
+        return result;
+      }
       fs.rmSync(patchPath, { force: true });
       result.changedFiles = 0;
       return result;
@@ -125,6 +131,17 @@ export function captureHandoff(worktreePath: string, patchPath: string, baseComm
   } catch {
     // Best effort: a failed count must not hide a published patch.
   } finally {
+    try {
+      // /patches discovers files by suffix, independently of the run record.
+      if (
+        !result.patchPath &&
+        result.changedFiles === undefined &&
+        fs.lstatSync(patchPath, { throwIfNoEntry: false })?.isFile()
+      )
+        fs.renameSync(patchPath, `${patchPath}.previous`);
+    } catch {
+      // Keep the checkout for recovery even if the artifact directory is read-only.
+    }
     try {
       if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
     } catch {

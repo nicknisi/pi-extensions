@@ -47,13 +47,16 @@ afterEach(() => {
 function loadExtension(options?: SubagentsOptions) {
   const handlers = new Map<string, Handler[]>();
   const tools = new Map<string, Tool>();
+  const commands = new Map<string, Handler>();
+  const exec = vi.fn(async () => ({ code: 0, stdout: '', stderr: '' }));
   const messages: Array<{ customType?: string; content?: string }> = [];
   const entries: Array<{ customType: string; data: unknown }> = [];
   let active: string[] = [];
   const pi = {
     on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
     registerTool: (tool: Tool) => tools.set(tool.name, tool),
-    registerCommand: () => {},
+    registerCommand: (name: string, command: { handler: Handler }) => commands.set(name, command.handler),
+    exec,
     registerShortcut: () => {},
     registerMessageRenderer: () => {},
     getCommands: () => [],
@@ -68,6 +71,9 @@ function loadExtension(options?: SubagentsOptions) {
     messages,
     entries,
     dispatch: tools.get('dispatch')!,
+    fleet: tools.get('fleet')!,
+    patches: (ctx: unknown) => commands.get('patches')!('', ctx),
+    exec,
     async emit(event: string, payload: unknown, ctx: unknown): Promise<unknown> {
       let last: unknown;
       for (const handler of handlers.get(event) ?? []) last = await handler(payload, ctx);
@@ -118,6 +124,77 @@ async function waitFor<T>(get: () => T | undefined, ms = 2000): Promise<T> {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+describe('worktree handoffs', () => {
+  it('distinguishes failed, empty and uncounted exports in fleet results', async () => {
+    const ext = loadExtension();
+    const dir = path.join(subagentsRoot, 'runs', 'subagents');
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [runId, fields] of [
+      ['failed', {}],
+      ['clean', { changedFiles: 0 }],
+      ['unknown', { patchPath: '/test.patch' }],
+    ] as const) {
+      fs.writeFileSync(
+        path.join(dir, runId + '.json'),
+        JSON.stringify({
+          runId,
+          namespace: 'subagents',
+          startedAt: 1,
+          endedAt: 2,
+          status: 'completed',
+          promptPreview: 'build',
+          worktree: { path: '/checkout', ...fields },
+        }),
+      );
+    }
+    const result = async (runId: string) =>
+      (await ext.fleet.execute('test', { action: 'result', runId }, undefined, undefined, {})).content[0]!.text;
+    expect(await result('clean')).toContain('no changes');
+    expect(await result('failed')).toContain('export unavailable');
+    expect(await result('unknown')).toContain('patch: /test.patch');
+    expect(await result('unknown')).not.toContain('0 files');
+  });
+
+  it('offers changed bytes at a decided interrupted patch path after resume', async () => {
+    const ext = loadExtension();
+    const dir = path.join(subagentsRoot, 'runs', 'subagents');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'child.patch');
+    const publish = (interrupted: boolean) => {
+      fs.writeFileSync(
+        path.join(dir, 'child.json'),
+        JSON.stringify({
+          runId: 'child',
+          namespace: 'subagents',
+          startedAt: 1,
+          status: interrupted ? 'aborted' : 'completed',
+          interrupted,
+          promptPreview: 'build',
+          worktree: { path: '/wt', patchPath: file },
+        }),
+      );
+      fs.writeFileSync(
+        file,
+        'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+' + (interrupted ? 'first' : 'later') + '\n',
+      );
+    };
+    const ctx = fakeCtx({ hasUI: true, cwd: tmp() });
+    const discard = vi.fn((build: (...args: unknown[]) => { handleInput: (key: string) => void }) =>
+      build({ requestRender() {} }, { fg: (_: string, s: string) => s }, {}, () => {}).handleInput('d'),
+    );
+    Object.assign(ctx.ui, { custom: discard });
+    publish(true);
+    await ext.patches(ctx);
+    publish(true); // Rewriting identical bytes does not invalidate a decision.
+    await ext.patches(ctx);
+    expect(discard).toHaveBeenCalledTimes(1);
+    publish(false);
+    await ext.patches(ctx);
+    expect(discard).toHaveBeenCalledTimes(2);
+    expect(ext.exec).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('subagents extensionPaths option', () => {
   it('isolates extensionPaths per factory instance (a second call without options does not clear the first)', async () => {

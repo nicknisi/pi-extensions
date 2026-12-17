@@ -115,6 +115,22 @@ describe('recordPatchDecision', () => {
     return path.join(d, 'patches');
   };
 
+  it('honors legacy path decisions only until replacement and excludes a failed export', () => {
+    const dir = tmpDir();
+    fs.mkdirSync(dir);
+    const patchPath = path.join(dir, 'run.patch');
+    fs.writeFileSync(patchPath, 'draft');
+    const files = [{ runId: 'run', patchPath }];
+    const decisions = recordPatchDecision(dir, patchPath, 'applied', 2000).decisions;
+    fs.utimesSync(patchPath, 1, 1);
+    expect(selectPendingPatches(files, new Map(), decisions)).toHaveLength(0);
+    fs.utimesSync(patchPath, 3, 3);
+    expect(selectPendingPatches(files, new Map(), decisions)).toHaveLength(1);
+    const failed = artifact('run');
+    failed.worktree!.baseCommit = 'a'.repeat(40);
+    expect(selectPendingPatches(files, new Map([['run', failed]]), decisions)).toHaveLength(0);
+  });
+
   it('merges with decisions written by another process since the state was loaded', () => {
     const dir = tmpDir();
     const stale = loadPatchState(dir); // this process's snapshot, taken before preflight

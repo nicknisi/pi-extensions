@@ -682,6 +682,7 @@ export function sweepRunArtifacts(
         if (record.worktree?.path) removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
         fs.rmSync(filePath, { force: true });
         fs.rmSync(filePath.replace(/\.json$/, '.patch'), { force: true });
+        fs.rmSync(filePath.replace(/\.json$/, '.patch.previous'), { force: true });
         deleted++;
       } catch {
         // best-effort
@@ -1607,8 +1608,8 @@ export function createSubagentRuntime(options: {
             record.worktree.baseCommit,
           );
           record.worktree.patchPath = handoff.patchPath ?? undefined;
-          record.worktree.changedFiles = handoff.changedFiles;
-          canRemove = handoff.patchPath !== null || handoff.changedFiles === 0;
+          if (!handoff.preserved) record.worktree.changedFiles = handoff.changedFiles;
+          canRemove = !handoff.preserved && (handoff.patchPath !== null || handoff.changedFiles === 0);
         } catch {
           // handoff capture is best-effort; the worktree path on the record is the fallback
         }

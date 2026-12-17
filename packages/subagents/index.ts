@@ -74,6 +74,7 @@ import {
   buildHunkPatch,
   loadPatchState,
   mapLimit,
+  patchDecisionKey,
   recordPatchDecision,
   selectPendingPatches,
   type PatchFileRef,
@@ -259,6 +260,15 @@ function relativeTime(timestamp: number): string {
   const hours = Math.round(minutes / 60);
   if (hours < 24) return `${hours}h ago`;
   return `${Math.round(hours / 24)}d ago`;
+}
+
+function formatWorktree(run: RunArtifact): string | undefined {
+  if (!run.worktree) return;
+  const { path, patchPath, changedFiles } = run.worktree;
+  const label = `worktree: ${path}`;
+  if (patchPath) return `${label} · patch: ${patchPath}${changedFiles === undefined ? '' : ` (${changedFiles} files)`}`;
+  if (changedFiles === 0) return `${label} · no changes`;
+  return `${label} · export ${run.status === 'queued' || run.status === 'running' ? 'pending' : 'unavailable; inspect checkout'}`;
 }
 
 function formatRunLine(run: RunArtifact): string {
@@ -756,6 +766,7 @@ class FleetOverlay implements Component, Focusable {
 interface PatchEntry {
   runId: string;
   patchPath: string;
+  decisionKey: string;
   parsed: ParsedPatch;
   stamp: 'clean' | 'conflicts' | 'stale';
   promptPreview: string;
@@ -825,17 +836,20 @@ async function collectPatches(pi: ExtensionAPI, cwd: string, state: PatchState):
   for (const a of readRunArtifacts(root)) artifacts.set(a.runId, a);
   const candidates = selectPendingPatches(files, artifacts, state.decisions);
   const entries = await mapLimit(candidates, PATCH_CHECK_CONCURRENCY, async ({ runId, patchPath, run }) => {
-    let diff: string;
+    let diff: Buffer;
     try {
-      diff = fs.readFileSync(patchPath, 'utf8');
+      diff = fs.readFileSync(patchPath);
     } catch {
       return undefined;
     }
-    const parsed = parseUnifiedDiff(diff);
+    const decisionKey = patchDecisionKey(patchPath, diff);
+    if (state.decisions[decisionKey]) return undefined;
+    const parsed = parseUnifiedDiff(diff.toString('utf8'));
     const stamp = await stampPatch(pi, cwd, parsed, patchPath);
     const entry: PatchEntry = {
       runId,
       patchPath,
+      decisionKey,
       parsed,
       stamp,
       promptPreview: run?.promptPreview ?? '',
@@ -991,7 +1005,7 @@ class PatchesOverlay implements Component, Focusable {
   }
 
   private setDecision(entry: PatchEntry, decision: 'applied' | 'discarded'): void {
-    this.state = recordPatchDecision(patchesStateDir(), entry.patchPath, decision);
+    this.state = recordPatchDecision(patchesStateDir(), entry.decisionKey, decision);
     this.patches = this.patches.filter((p) => p.patchPath !== entry.patchPath);
     if (this.diff?.patchPath === entry.patchPath) this.diff = null;
   }
@@ -1918,9 +1932,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       const text = [
         formatRunLine(run),
         run.error ? `error: ${run.error}` : undefined,
-        run.worktree
-          ? `worktree: ${run.worktree.path}${run.worktree.patchPath ? ` · patch: ${run.worktree.patchPath} (${run.worktree.changedFiles ?? 0} files)` : ' · no changes'}`
-          : undefined,
+        formatWorktree(run),
         run.sessionFile ? `session: ${run.sessionFile} (pi /resume, /tree, --fork)` : undefined,
         run.transcript && run.transcript.length > 0
           ? `transcript (last ${run.transcript.length}): ${run.transcript.map((t) => (t.kind === 'tool' ? `⚙${t.label}` : t.label)).join(' → ')}`
@@ -2009,7 +2021,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       let pending = await collectPatches(pi, ctx.cwd, loadPatchState(patchesStateDir()));
       // Re-read after the (slow) pre-flight: another pi process may have decided some meanwhile.
       const state = loadPatchState(patchesStateDir());
-      pending = pending.filter((p) => !state.decisions[p.patchPath]);
+      pending = pending.filter((p) => !state.decisions[p.decisionKey]);
       if (!ctx.hasUI) {
         postText(
           pi,
