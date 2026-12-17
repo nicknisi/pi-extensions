@@ -270,6 +270,7 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
   fs.mkdirSync(dir, { recursive: true });
   const prior = opts.relaunch ? readJournal(dir) : [];
   const journalFile = path.join(dir, 'journal.jsonl');
+  const requiredRows = new Map<number, string>();
   fs.writeFileSync(path.join(dir, 'script.js'), opts.script);
   // Keep the prior entries: a relaunch that fails or stops early must not
   // lose the saved results it never reached. Later lines for a seq win.
@@ -329,8 +330,9 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
     };
     try {
       writeJson(path.join(dir, 'run.json'), stored);
+      return true;
     } catch {
-      // persistence is best-effort; the in-memory run is authoritative
+      return false;
     }
   };
   persist();
@@ -379,9 +381,12 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
       replay: createReplay(prior, (entry) => {
         if (closed) return;
         try {
-          fs.appendFileSync(journalFile, `${JSON.stringify(entry)}\n`);
+          const row = JSON.stringify(entry);
+          fs.appendFileSync(journalFile, row + '\n');
+          if (run.meta?.requiresJournal === true) requiredRows.set(entry.seq, row);
         } catch {
-          // a missing journal line only costs a re-run on relaunch
+          // A compact review can depend on this row as its only copy of a draft.
+          if (run.meta?.requiresJournal === true) throw new Error('Could not save required workflow journal evidence.');
         }
         changed();
       }),
@@ -408,6 +413,12 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
   ])
     .then((result) => {
       run.meta = result.meta;
+      if (requiredRows.size) {
+        // appendFileSync can silently recreate a journal without its earlier evidence.
+        for (const row of readJournal(dir))
+          if (requiredRows.get(row.seq) === JSON.stringify(row)) requiredRows.delete(row.seq);
+        if (requiredRows.size) throw new Error('Missing required workflow journal evidence.');
+      }
       run.status = 'completed';
       run.summary = formatValue(result.value);
     })
@@ -429,7 +440,10 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
         if (a.status === 'running' || a.status === 'waiting') a.stop();
       }
       run.endedAt = Date.now();
-      persist();
+      if (!persist() && run.meta?.requiresJournal === true && run.status === 'completed') {
+        run.status = 'failed';
+        run.summary = 'Could not save required workflow metadata (run.json).';
+      }
       changed();
     });
   return run;

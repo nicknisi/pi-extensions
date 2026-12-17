@@ -2,6 +2,7 @@
 // One round = one review. Never spend the last round producing an unchecked revision.
 export const meta = {
   name: 'draft-review',
+  requiresJournal: true,
   description: 'Review supplied text, repair open defects and recheck every ID against each revision.',
 };
 
@@ -35,7 +36,7 @@ const reviewer = {
   schema: review,
   systemPrompt:
     boundary +
-    'Independently review the entire current draft. Do not rewrite it. Return exactly one check per prior ID, even previously fixed ones. Mark regressions open. Explain each decision and quote the relevant current draft substring verbatim, including for fixes. For omissions quote nearby context. Report only genuinely new defects in newFindings with a verbatim quote. Use empty arrays when applicable. Approve only if the criteria are met and nothing is open or new; otherwise revise. If unsure or unable to verify, return unverified.',
+    'Independently review the entire current draft. Do not rewrite it. Return exactly one check per prior ID, even previously fixed ones. Mark regressions open. Explain each decision and quote the relevant current draft substring verbatim, including for fixes. For omissions quote nearby context. Report only genuinely new defects in newFindings with a verbatim quote. Use distinct quotes for separate passages with the same issue. Use empty arrays when applicable. Approve only if the criteria are met and nothing is open or new; otherwise revise. If unsure or unable to verify, return unverified.',
 };
 const editor = {
   label: 'editor',
@@ -79,18 +80,20 @@ function assess(result, draft, prior) {
     const status = previous.status === 'fixed' && item.status === 'open' ? 'reopened' : item.status;
     defects.push({ ...item, issue: previous.issue, status });
   }
-  const issues = new Set(prior.map((d) => d.issue));
+  const findingKey = ({ issue, quote }) => JSON.stringify([issue.trim(), quote]);
+  const issues = new Set(history.flatMap((round) => round.defects.map(findingKey)));
+  for (const defect of defects) issues.add(findingKey(defect));
   for (const item of result.newFindings) {
     if (
       !exact(item, finding) ||
       !text(item.issue) ||
-      issues.has(item.issue.trim()) ||
       !text(item.quote) ||
+      issues.has(findingKey(item)) ||
       !draft.includes(item.quote)
     )
       return;
     const issue = item.issue.trim();
-    issues.add(issue);
+    issues.add(findingKey(item));
     defects.push({ id: `D${defects.length + 1}`, issue, quote: item.quote, status: 'new' });
   }
   const open = defects.filter((d) => d.status !== 'fixed');
@@ -117,9 +120,10 @@ function finish(outcome, reason) {
       open: defects.filter((d) => d.status !== 'fixed').length,
       reopened: defects.filter((d) => d.status === 'reopened').length,
       reviewSeq: 2 * (round - 1),
+      ...(round < rounds ? { editSeq: 2 * round - 1 } : {}),
     })),
     evidence:
-      'Original: run.json args.draft. See journal.jsonl result.data at reviewSeq; the next entry is the edit, if any.',
+      'Original: run.json args.draft. In journal.jsonl use result.data from the last valid row for each seq matching reviewSeq or editSeq. Earlier attempts may be stale.',
   };
   return JSON.stringify({ ...compact, draft }, null, 2).length <= 16384 ? { ...compact, draft } : compact;
 }
