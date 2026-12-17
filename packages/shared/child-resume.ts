@@ -85,7 +85,7 @@ export type ChildContract = ReturnType<typeof childContract>;
 export function transcriptCheckpoint(
   manager: SessionManager,
   start: number,
-  messages: readonly { role: string; toolCallId?: string }[],
+  messages: readonly { role: string; toolCallId?: string; content?: unknown }[],
 ): string | undefined {
   try {
     const header = manager.getHeader();
@@ -99,7 +99,8 @@ export function transcriptCheckpoint(
       const message = entry.message;
       if (message.role !== 'assistant' && message.role !== 'toolResult') continue;
       const expected = observed[index++];
-      if (expected?.role !== message.role) return;
+      if (expected?.role !== message.role || JSON.stringify(expected.content) !== JSON.stringify(message.content))
+        return;
       if (message.role === 'toolResult' && expected.toolCallId !== message.toolCallId) return;
     }
     if (index !== observed.length) return;

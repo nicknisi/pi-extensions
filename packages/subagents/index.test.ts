@@ -9,6 +9,7 @@ import * as shared from '@nicknisi/pi-shared';
 import { readRunArtifacts, type SpawnOptions, type SpawnResult } from '@nicknisi/pi-shared';
 import subagents, { type SubagentsOptions } from './index.js';
 import { acquireVerifier, withWriters } from './checkout-barrier.js';
+import { loadPatchState, recordPatchDecision } from './patch-staging.js';
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 interface Tool {
@@ -155,18 +156,20 @@ function deferred<T>() {
 
 function controlledRuntime() {
   const started: SpawnOptions[] = [];
-  const pending = new Map<string, () => void>();
+  const pending = new Map<string, (result?: SpawnResult) => void>();
   function spawn(opts: SpawnOptions, runId = opts.prompt) {
     started.push(opts);
     const done = new Promise<SpawnResult>((resolve) => {
-      pending.set(opts.prompt, () =>
-        resolve({
-          ok: true,
-          text: 'done',
-          runId,
-          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-          durationMs: 1,
-        }),
+      pending.set(opts.prompt, (result) =>
+        resolve(
+          result ?? {
+            ok: true,
+            text: 'done',
+            runId,
+            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            durationMs: 1,
+          },
+        ),
       );
     });
     return { runId, done };
@@ -195,7 +198,7 @@ function controlledRuntime() {
   });
   return {
     started,
-    finish: (prompt: string) => pending.get(prompt)!(),
+    finish: (prompt: string, result?: SpawnResult) => pending.get(prompt)!(result),
     until: (prompt: string) => waitFor(() => started.find((s) => s.prompt === prompt)),
   };
 }
@@ -240,8 +243,31 @@ describe('profile trust and admission', () => {
       worktree: true,
       systemPrompt: 'builder',
     });
-    runtime.finish('verify');
-    await allowed;
+    const failed = {
+      ok: false,
+      runId: 'failed-check-123',
+      kind: 'verification_failed',
+      error: 'check changed export',
+      text: '',
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      durationMs: 1,
+      verification: { command: 'check', baseCommit: 'base', outcome: 'passed', verdict: 'recheck-required' },
+    } as const;
+    runtime.finish('verify', failed);
+    const text = (await allowed).content[0]!.text;
+    expect(text).toContain(failed.runId);
+    expect(text).toContain('recheck-required');
+    const success = call({ ...spec, task: 'second' });
+    await runtime.until('second');
+    runtime.finish('second', {
+      ok: true,
+      runId: 'passed-check-456',
+      text: 'done',
+      durationMs: 1,
+      usage: failed.usage,
+      verification: { ...failed.verification, verdict: 'same-patch' },
+    });
+    expect((await success).content[0]!.text).toContain('passed-check-456');
   });
 
   it.each(['project', 'checkout', 'user', 'home'])('checks %s skill trust for user profiles', async (source) => {
@@ -388,6 +414,54 @@ function saveRun(runId: string, fields: object) {
 }
 
 describe('handoff commands', () => {
+  it.each(['unavailable', 'empty', 'saved', 'legacy'])('presents only current exports (%s)', async (patch) => {
+    const runId = 'recaptured';
+    saveRun(runId, {
+      endedAt: Date.now(),
+      worktree: { path: '/wt', patchPath: '/previous.patch', changedFiles: 17 },
+      ...(patch !== 'legacy' && { storage: { patch, report: 'saved', transcript: 'saved' } }),
+    });
+    const result = await loadExtension().fleet({ action: 'result', runId }, fakeCtx({ cwd: tmp(), hasUI: false }));
+    const text = result.content[0]!.text;
+    if (patch === 'saved' || patch === 'legacy') expect(text).toContain('patch: /previous.patch (17 files)');
+    else {
+      expect(text).toContain(patch === 'empty' ? 'no changes' : 'export unavailable');
+      expect(text).not.toMatch(/previous\.patch|17 files/);
+    }
+  });
+
+  it.each(['legacy', 'snapshot'])('honors a %s decision made while queued for the writer slot', async (key) => {
+    const cwd = tmp();
+    const patch = saveRun('queued', { worktree: { path: '/wt' } });
+    const preview = 'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-before\n+after\n';
+    fs.writeFileSync(patch, preview);
+    const ext = loadExtension();
+    ext.exec.mockResolvedValue({ code: 0, stdout: '', stderr: '', killed: false, truncated: false });
+    const ctx = fakeCtx({ cwd, hasUI: true });
+    Object.assign(ctx.ui, {
+      custom(build: (...args: unknown[]) => { handleInput(key: string): void }) {
+        const overlay = build({ requestRender() {} }, { fg: (_: string, t: string) => t }, {}, vi.fn());
+        if (key === 'legacy') {
+          overlay.handleInput('e');
+          overlay.handleInput('s');
+        } else overlay.handleInput('\r');
+      },
+    });
+    const dir = path.join(subagentsRoot, 'patches');
+    const decisionKey = key === 'legacy' ? patch : `${patch}#${createHash('sha256').update(preview).digest('hex')}`;
+    const release = await acquireVerifier(cwd, new AbortController().signal);
+    try {
+      await ext.command('patches', '', ctx);
+      expect(ctx.notes).toEqual([]);
+      recordPatchDecision(dir, decisionKey, 'discarded', 42);
+    } finally {
+      release();
+    }
+    expect(await waitFor(() => ctx.notes[0])).toContain('already discarded');
+    expect(ext.exec.mock.calls.map(([, args]) => args[1])).toEqual(['--check']);
+    expect(loadPatchState(dir).decisions).toEqual({ [decisionKey]: { decision: 'discarded', at: 42 } });
+  });
+
   it('checks and applies from the owning root only, including when opened in a subdirectory', async () => {
     const repoRoot = fs.realpathSync(tmp());
     const other = tmp();
@@ -412,6 +486,20 @@ describe('handoff commands', () => {
     fs.writeFileSync(path.join(subagentsRoot, 'runs', 'subagents', 'owned.patch'), 'another');
     await ext.command('patches', '', fakeCtx({ cwd: other, hasUI: false }));
     expect(ext.exec).toHaveBeenCalledTimes(2);
+  });
+
+  it('never sends an export with a missing requested receipt to Git preflight', async () => {
+    const patch = saveRun('lost', {
+      worktree: { path: '/wt' },
+      storage: { patch: 'saved', report: 'saved', transcript: 'saved' },
+      resume: { prompt: 'check', worktree: true, tools: ['bash'], verification: 'test' },
+    });
+    fs.writeFileSync(patch, 'replacement');
+    const ext = loadExtension();
+    const ctx = fakeCtx({ cwd: tmp(), hasUI: true });
+    await ext.command('patches', '', ctx);
+    expect(ctx.notes).toEqual(['No pending patches.']);
+    expect(ext.exec).not.toHaveBeenCalled();
   });
 
   it('uses the preview bytes for git even if the patch is replaced while waiting for a writer slot', async () => {
@@ -645,7 +733,7 @@ describe('checkout scheduling', () => {
     const cwd = tmp();
     const sessionFile = path.join(tmp(), 'parent.jsonl');
     for (const [runId, options] of [
-      ['writer', { tools: ['edit'] }],
+      ['writer', { tools: ['edit'], allowTreeMutation: true }],
       ['verifier', { tools: ['read'], freshVerifier: true }],
     ] as const) {
       saveRun(runId, {
@@ -817,6 +905,29 @@ describe('checkout scheduling', () => {
     expect(runtime.started.map((s) => s.prompt)).toEqual(['first']);
   });
 
+  it('ignores late usage and completion after a parallel progress callback fails', async () => {
+    const runtime = controlledRuntime();
+    const ext = loadExtension();
+    const update = vi.fn(() => {
+      if (runtime.started.length) throw new Error('sibling update failed');
+    });
+    await expect(
+      ext.dispatch.execute(
+        'late',
+        { tasks: [{ task: 'first' }, { task: 'second' }] },
+        undefined,
+        update,
+        fakeCtx({ cwd: tmp(), hasUI: false }),
+      ),
+    ).rejects.toThrow('sibling update failed');
+    expect(runtime.started.map((opts) => opts.prompt)).toEqual(['first']);
+    const calls = update.mock.calls.length;
+    runtime.started[0]!.onUsage?.({ inputTokens: 1, outputTokens: 0, totalTokens: 1 });
+    runtime.finish('first');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(update).toHaveBeenCalledTimes(calls);
+  });
+
   it('does not strand writer reservations on cancellation or a failed parallel batch', async () => {
     const runtime = controlledRuntime();
     const ext = loadExtension();
@@ -949,6 +1060,58 @@ describe('checkout scheduling', () => {
     }
   });
 
+  it('carries explicit dispatch consent into resume but never upgrades unsafe legacy tools on trust alone', async () => {
+    const cwd = tmp();
+    const sessionFile = path.join(tmp(), 'parent.jsonl');
+    const ctx = { ...fakeCtx({ cwd, sessionFile, hasUI: true }), isProjectTrusted: () => true };
+    // Stop before SDK launch, after the real runtime writes the durable options.
+    const original = loadExtension({
+      extensionPaths: () => {
+        throw new Error('stop before SDK launch');
+      },
+    });
+    await original.dispatch.execute(
+      'grant',
+      { tasks: [{ task: 'allowed', tools: ['edit'], allowTreeMutation: true }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const grant = readRunArtifacts(path.join(subagentsRoot, 'runs'))[0]!.resume!;
+    expect(grant).toMatchObject({ allowTreeMutation: true, parentSession: sessionFile, tools: ['edit'] });
+    const runtime = controlledRuntime();
+    const ext = loadExtension();
+    const denied = {
+      legacy: { agent: 'builder', tools: ['write'] },
+      defaults: {},
+      invalid: { tools: 'edit' },
+      string: { tools: ['bash'], allowTreeMutation: 'true' },
+      reader: { tools: ['extension'], builtinReadersOnly: true },
+      conflict: { tools: ['write'], freshVerifier: true, allowTreeMutation: true },
+    };
+    const authorize = vi.mocked(shared.createSubagentRuntime).mock.calls[0]![0]!.authorizeLaunch!;
+    for (const [prompt, opts] of Object.entries({
+      ...denied,
+      resumed: grant,
+      isolated: { worktree: true, tools: ['write'] },
+    })) {
+      const resume = { cwd, parentSession: sessionFile, ...opts, prompt };
+      saveRun(prompt, { status: 'aborted', interrupted: true, ownerSession: sessionFile, resume });
+      if (prompt in denied) expect(authorize(resume as SpawnOptions)).toBe(false);
+    }
+    try {
+      await ext.emit('session_start', {}, ctx);
+      await runtime.until('resumed');
+      await runtime.until('isolated');
+      expect(runtime.started.map((o) => o.prompt).sort()).toEqual(['isolated', 'resumed']);
+      expect(ctx.notes.filter((n) => n.includes('allowTreeMutation'))).toHaveLength(Object.keys(denied).length);
+      runtime.finish('resumed');
+      runtime.finish('isolated');
+    } finally {
+      await ext.emit('session_shutdown', {}, ctx);
+    }
+  });
+
   it('coordinates resumed writers and fresh checks with new calls', async () => {
     const cwd = tmp();
     const sessionFile = path.join(tmp(), 'session.jsonl');
@@ -956,7 +1119,7 @@ describe('checkout scheduling', () => {
     fs.mkdirSync(runsDir, { recursive: true });
     for (const resume of [
       { prompt: 'check', tools: ['read'], freshVerifier: true },
-      { prompt: 'edit', tools: ['write'] },
+      { prompt: 'edit', tools: ['write'], allowTreeMutation: true },
     ]) {
       const runId = crypto.randomUUID();
       fs.writeFileSync(
@@ -1144,6 +1307,7 @@ describe('subagents extensionPaths option', () => {
           prompt: 'finish work',
           cwd: tmp(),
           parentSession: sessionFile,
+          tools: ['read'],
           extensionPaths: ['/stale/old-guardrail.ts'],
         },
       }),
@@ -1187,6 +1351,7 @@ describe('subagents extensionPaths option', () => {
           prompt: 'finish work',
           cwd: tmp(),
           parentSession: sessionFile,
+          tools: ['read'],
           extensionPaths: ['/stale/missing-guardrail.ts'],
         },
       }),

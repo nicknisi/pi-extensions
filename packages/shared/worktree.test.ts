@@ -194,6 +194,42 @@ esac
     expect(fs.readFileSync(path.join(repo, 'ignored'), 'utf8')).toBe('edited\n');
   });
 
+  it('captures forced intent-to-add contents without staging other ignored files', () => {
+    fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), '\nignored*\n');
+    write('ignored');
+    write('ignored-other');
+    git(wt.path, 'add', '-Nf', 'ignored');
+    write('a');
+    const index = git(wt.path, 'rev-parse', '--git-path', 'index');
+    const before = fs.readFileSync(index);
+    expect(captureHandoff(wt, patch)).toMatchObject({ changedFiles: 2, patchPath: patch });
+    expect(fs.readFileSync(index)).toEqual(before);
+    git(repo, 'apply', patch);
+    expect(fs.readFileSync(path.join(repo, 'ignored'), 'utf8')).toBe('edited\n');
+    expect(fs.existsSync(path.join(repo, 'ignored-other'))).toBe(false);
+  });
+
+  it.each(['a', 'late'])('rejects a write to %s immediately after disposable staging', (file) => {
+    write('a');
+    expect(captureHandoff(wt, patch).changedFiles).toBe(1);
+    const prior = sha();
+    const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    fs.writeFileSync(
+      path.join(dir, 'git'),
+      `#!/bin/sh
+set -e
+"${real}" "$@"
+case "$*" in
+  *'add -A '*) echo 'late edit' > ${file} ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv('PATH', dir + path.delimiter + process.env.PATH);
+    expect(captureHandoff(wt, patch).error).toMatch(/changed during capture/);
+    expect(sha()).toBe(prior);
+  });
+
   it('refuses a truncated but still applicable diff even if Git reports success', async () => {
     write('a');
     expect(captureHandoff(wt, patch).changedFiles).toBe(1);
@@ -309,6 +345,25 @@ done
     fs.writeFileSync(path.join(added.path, 'a'), 'first\nchanged\nlast\n');
     expect(captureHandoff(added, patch)).toMatchObject({ patchPath: patch, changedFiles: 1 });
     git(repo, 'apply', '--check', patch);
+  });
+
+  it('captures out-of-cone additions without deleting absent sparse files', () => {
+    fs.mkdirSync(path.join(repo, 'outside'));
+    fs.writeFileSync(path.join(repo, 'outside', 'kept'), 'original\n');
+    git(repo, 'add', 'outside');
+    git(repo, 'commit', '-qm', 'outside file');
+    const added = addWorktree(repo, 'sparse');
+    if ('error' in added) throw new Error(added.error);
+    wt = added;
+    git(wt.path, 'sparse-checkout', 'set', '--cone', '--sparse-index', 'inside');
+    fs.mkdirSync(path.join(wt.path, 'outside'));
+    write('outside/new');
+    write('a');
+    expect(captureHandoff(wt, patch)).toMatchObject({ changedFiles: 2, patchPath: patch });
+    expect(fs.existsSync(path.join(wt.path, 'outside', 'kept'))).toBe(false);
+    git(repo, 'apply', patch);
+    expect(fs.readFileSync(path.join(repo, 'outside', 'new'), 'utf8')).toBe('edited\n');
+    expect(fs.readFileSync(path.join(repo, 'outside', 'kept'), 'utf8')).toBe('original\n');
   });
 
   it('does not turn absent skip-worktree files into deletions or hide present changes', () => {

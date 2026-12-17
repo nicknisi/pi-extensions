@@ -23,6 +23,22 @@ function artifact(runId: string, repoRoot?: string): RunArtifact {
 }
 
 describe('selectPendingPatches', () => {
+  it('requires the receipt for the requested check even on a completed saved export', () => {
+    const run: RunArtifact = {
+      ...artifact('run'),
+      storage: { report: 'saved', transcript: 'saved', patch: 'saved' },
+      resume: { prompt: 'run', verification: 'test', worktree: true, tools: ['bash'] },
+    };
+    const files = [{ runId: 'run', patchPath: '/subagents/run.patch' }];
+    expect(selectPendingPatches(files, [run], {})).toEqual([]);
+    const receipt = { baseCommit: 'base', outcome: 'passed', verdict: 'same-patch' } as const;
+    for (const verification of [receipt, { ...receipt, command: 'lint' }]) {
+      expect(selectPendingPatches(files, [{ ...run, verification }], {})).toEqual([]);
+    }
+    run.verification = { ...receipt, command: 'test' };
+    expect(selectPendingPatches(files, [run], {})).toHaveLength(1);
+  });
+
   it('does not offer an interrupted, pre-check or unavailable export for integration', () => {
     for (const state of [
       { interrupted: true },

@@ -117,6 +117,12 @@ export function selectPendingPatches(
         !['saved', 'unavailable', 'disabled'].includes(storage.transcript))
     )
       continue;
+    const requested = run.resume?.verification;
+    if (
+      requested !== undefined &&
+      (typeof requested !== 'string' || !requested.trim() || verification?.command !== requested)
+    )
+      continue;
     if (verification !== undefined && (verification?.outcome !== 'passed' || verification.verdict !== 'same-patch'))
       continue;
     pending.push({ ...file, run });

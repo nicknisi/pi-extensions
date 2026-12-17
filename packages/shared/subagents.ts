@@ -479,17 +479,17 @@ function childSessionError(session: AgentSession): string | undefined {
   return session.agent.state.errorMessage;
 }
 
-/** Extract the text of the last assistant message that produced any. */
+/** An empty final reply is not a successful earlier progress report. */
 function lastAssistantText(messages: readonly any[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m?.role !== 'assistant' || !Array.isArray(m.content)) continue;
-    const text = m.content
+    if (m?.role !== 'assistant') continue;
+    if (!Array.isArray(m.content)) return '';
+    return m.content
       .filter((p: any) => p?.type === 'text' && typeof p.text === 'string')
       .map((p: any) => p.text)
       .join('')
       .trim();
-    if (text) return text;
   }
   return '';
 }
@@ -710,7 +710,7 @@ export function readRunArtifacts(rootDir: string, query: ArtifactQuery = {}): Ru
         if (input && !parsed.verification.exportSha256 && matchesFileDigest(patch, input)) paths.push(patch);
         else if (
           ((parsed.storage?.patch === 'saved' && parsed.status === 'aborted') ||
-            (parsed.storage?.patch === 'unavailable' && parsed.worktree?.patchPath === patch)) &&
+            (parsed.storage?.patch === 'unavailable' && parsed.worktree)) &&
           fs.lstatSync(patch, { throwIfNoEntry: false })?.isFile()
         )
           paths.push(patch);
@@ -1220,6 +1220,8 @@ export function createSubagentRuntime(options: {
     const wt = record.worktree;
     if (!wt || !record.storage) return;
     record.storage.patch = 'unavailable';
+    wt.patchPath = undefined;
+    wt.changedFiles = undefined;
     record.verification = undefined;
     if (!allowed || !artifactsDir || !wt.identity || !wt.baseCommit) return;
     const handoff = captureHandoff(
@@ -1267,6 +1269,7 @@ export function createSubagentRuntime(options: {
     return { ...stopped, ...(record.storage && { storage: record.storage }) };
   }
 
+  const liveClaims = new Set<string>();
   function resumeDetached(
     run: RunRecord,
     { beforeLaunch, ...extra }: ResumeOptions = {},
@@ -1284,6 +1287,11 @@ export function createSubagentRuntime(options: {
         if (!file && !live) throw new Error('Interrupted child is not in this runtime');
         const lease = file ?? live?.sessionFile;
         if (lease) unlock = claimRun(lease, pidAlive);
+        else {
+          if (liveClaims.has(runId)) throw new Error('Child resume already claimed');
+          liveClaims.add(runId);
+          unlock = () => liveClaims.delete(runId);
+        }
         const current: RunRecord = file ? JSON.parse(fs.readFileSync(file, 'utf8')) : { ...live! };
         if (
           !current.interrupted ||
@@ -2209,6 +2217,8 @@ export function createSubagentRuntime(options: {
     if (record.worktree && record.storage) {
       const wt = record.worktree;
       record.storage.patch = 'unavailable';
+      wt.patchPath = undefined;
+      wt.changedFiles = undefined;
       record.verification = undefined;
       if (artifactsDir && wt.baseCommit && wt.identity && allowed()) {
         const patchPath = path.join(artifactsDir, namespace, `${runId}.patch`);

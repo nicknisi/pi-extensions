@@ -336,18 +336,17 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
         if (file.includes('\ufffd')) throw new Error('Cannot verify sparse Git path encoding');
         if (!fs.lstatSync(path.join(root, file), { throwIfNoEntry: false })) sparse.push(file);
       }
-      // Resolve conflict stages from the working files only in our disposable index.
-      const conflicts = new Set<string>();
-      for (const entry of local('ls-files', '--unmerged', '-z').split('\0')) {
-        if (entry) conflicts.add(entry.slice(entry.indexOf('\t') + 1));
-      }
-      if (conflicts.size) local('--literal-pathspecs', 'add', '-u', '--', ...conflicts);
+      // write-tree rejects conflicts and drops intent-to-add entries (even forced
+      // ignored files). Materialize just those paths before rebuilding the index.
+      const pending = local('diff-files', '--name-only', '--diff-filter=AU', '-z', '--').split('\0').filter(Boolean);
+      if (pending.some((file) => file.includes('\ufffd'))) throw new Error('Cannot verify Git path encoding');
+      if (pending.length) local('--literal-pathspecs', 'add', '-u', '--sparse', '--', ...pending);
       tree = local('write-tree');
       fs.unlinkSync(env.GIT_INDEX_FILE);
     }
     local('read-tree', tree);
     if (sparse.length) local('--literal-pathspecs', 'update-index', '--skip-worktree', '--', ...sparse);
-    local('add', '-A', '--', '.');
+    local('add', '-A', '--sparse', '--', '.');
     // Compare against the pinned base, not the child's index: a builder can
     // stage an embedded repository whose objects still live only in this checkout.
     const raw = local('diff', '--cached', '--raw', '-z', '--no-renames', '--ignore-submodules=none', base, '--').split(
@@ -368,6 +367,8 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     // Gitlinks cannot represent uncommitted content in nested repositories.
     const unstaged = local('diff-files', '--raw', '--ignore-submodules=none', '--');
     if (/^:160000 /m.test(unstaged)) throw new Error('Cannot export dirty submodule contents');
+    if (unstaged || local('ls-files', '--others', '--exclude-standard', '-z'))
+      throw new Error('Worktree changed during capture');
     const diff = [
       'diff',
       '--cached',

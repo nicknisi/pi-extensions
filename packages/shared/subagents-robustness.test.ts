@@ -97,6 +97,22 @@ describe('child recovery files', () => {
     expect(fs.readdirSync(dir)).toEqual(['original']);
   });
 
+  it.each(['assistant', 'toolResult'])('rejects substituted %s contents in a checkpoint', (role) => {
+    const messages = [
+      { role: 'assistant', content: ['real'] },
+      { role: 'toolResult', toolCallId: 'one', content: ['real'] },
+    ];
+    const manager = {
+      getHeader: () => ({}),
+      getEntries: () =>
+        messages.map((message) => ({
+          type: 'message',
+          message: message.role === role ? { ...message, content: ['replacement'] } : message,
+        })),
+    };
+    expect(transcriptCheckpoint(manager as never, 0, messages)).toBeUndefined();
+  });
+
   it('rejects a checkpoint missing an observed tool result even when the assistant was saved', () => {
     const assistant = { role: 'assistant' };
     const result = { role: 'toolResult', toolCallId: 'call-1' };
@@ -216,6 +232,17 @@ describe('subagent runtime robustness', () => {
   afterEach(() => {
     if (saved.depth !== undefined) process.env.PI_SUBAGENT_DEPTH = saved.depth;
     if (saved.child !== undefined) process.env.PI_SUBAGENT_CHILD = saved.child;
+  });
+
+  it('requires a nonempty final response instead of earlier progress', async () => {
+    harness.turns.push(async (_emit, reply) => {
+      reply('I am editing');
+      reply('');
+    });
+    expect(await createSubagentRuntime({ namespace: 'empty-final' }).spawn({ prompt: 'edit' })).toMatchObject({
+      ok: false,
+      kind: 'empty',
+    });
   });
 
   it('does not offer earlier progress as a successful result after a provider failure', async () => {

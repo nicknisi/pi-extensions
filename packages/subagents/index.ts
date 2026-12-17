@@ -174,7 +174,20 @@ type DispatchDetails = {
 
 // The runtime copies serializable options into resume. Keep scheduling metadata
 // there without changing the shared SDK or inferring intent from a role label.
-type ManagedOptions = SpawnOptions & { freshVerifier?: boolean; projectProfile?: boolean; projectSkills?: boolean };
+type ManagedOptions = SpawnOptions & {
+  allowTreeMutation?: boolean;
+  freshVerifier?: boolean;
+  projectProfile?: boolean;
+  projectSkills?: boolean;
+};
+
+function hasToolConsent(opts: ManagedOptions): boolean {
+  if (opts.worktree === true) return true;
+  if (opts.worktree !== undefined && opts.worktree !== false) return false;
+  // Missing tools on a legacy resume mean SDK defaults, not our read-only list.
+  if (!Array.isArray(opts.tools) || opts.tools.some((tool) => typeof tool !== 'string')) return false;
+  return !wantsTreeMutation(opts) || (opts.allowTreeMutation === true && opts.freshVerifier !== true);
+}
 
 function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | undefined): ManagedOptions {
   const opts: ManagedOptions = {
@@ -193,7 +206,9 @@ function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | und
     opts.projectSkills = spec.projectSkills !== false;
   }
   if (spec.worktree) opts.worktree = true;
-  else if (!wantsTreeMutation(spec)) {
+  else if (wantsTreeMutation(spec)) {
+    if (spec.allowTreeMutation === true) opts.allowTreeMutation = true;
+  } else {
     opts.builtinReadersOnly = true;
     if (spec.freshVerifier === true) opts.freshVerifier = true;
   }
@@ -328,10 +343,11 @@ function relativeTime(timestamp: number): string {
 function formatWorktree({ worktree, storage, endedAt }: RunArtifact): string | undefined {
   if (!worktree) return undefined;
   const label = `worktree: ${worktree.path}`;
-  if (worktree.patchPath) return `${label} · patch: ${worktree.patchPath} (${worktree.changedFiles ?? 0} files)`;
+  if (worktree.patchPath && (storage === undefined || storage?.patch === 'saved'))
+    return `${label} · patch: ${worktree.patchPath} (${worktree.changedFiles ?? 0} files)`;
   if (storage?.patch === 'empty' || (storage === undefined && worktree.changedFiles === 0))
     return `${label} · no changes`;
-  return `${label} · export ${endedAt ? 'unavailable' : 'pending'}`;
+  return `${label} · export ${storage?.patch === 'unavailable' || endedAt ? 'unavailable' : 'pending'}`;
 }
 
 function formatRunLine(run: RunArtifact): string {
@@ -1084,7 +1100,7 @@ class PatchesOverlay implements Component, Focusable {
     if (this.diff?.patchPath === entry.patchPath) this.diff = null;
   }
 
-  private async apply(diff: Buffer | string | undefined) {
+  private async apply(entry: PatchEntry, diff: Buffer | string | undefined) {
     if (diff === undefined) return { ok: false, message: 'hunk has no owning file' };
     try {
       const waiting = new AbortController();
@@ -1095,6 +1111,9 @@ class PatchesOverlay implements Component, Focusable {
         async () => {},
         () => {
           this.waiting = undefined;
+          this.state = loadPatchState(patchesStateDir());
+          const prior = this.state.decisions[entry.patchPath] ?? this.state.decisions[entry.decisionKey];
+          if (prior) throw new Error(`Patch already ${prior.decision}`);
           return gitApply(this.pi, this.cwd, '--3way', diff);
         },
       );
@@ -1112,7 +1131,7 @@ class PatchesOverlay implements Component, Focusable {
     this.busy = true;
     this.status = `applying ${entry.runId.slice(0, 8)}…`;
     this.tui.requestRender();
-    const res = await this.apply(entry.diff);
+    const res = await this.apply(entry, entry.diff);
     this.busy = false;
     if (!res) return;
     if (res.ok) {
@@ -1138,7 +1157,7 @@ class PatchesOverlay implements Component, Focusable {
     this.busy = true;
     this.status = `applying hunk ${this.focusedHunk + 1}…`;
     this.tui.requestRender();
-    const res = await this.apply(buildHunkPatch(entry.parsed, hunk));
+    const res = await this.apply(entry, buildHunkPatch(entry.parsed, hunk));
     this.busy = false;
     if (!res) return;
     if (res.ok) {
@@ -1594,6 +1613,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     pi.getAllTools().some((t) => t.name === 'bash' && t.sourceInfo.source === 'builtin');
   const authorizeLaunch = (opts?: ManagedOptions) => {
     if (!opts) return true;
+    if (!hasToolConsent(opts)) return false;
     if (
       opts.skillPaths !== undefined &&
       (!Array.isArray(opts.skillPaths) || opts.skillPaths.some((file) => typeof file !== 'string' || !file.trim()))
@@ -1678,6 +1698,13 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
           cancellables.has(run.runId)
         )
           return false;
+        if (!hasToolConsent(run.resume)) {
+          ctx.ui.notify(
+            `Cannot resume ${run.runId.slice(0, 8)}: no valid shared tool grant (allowTreeMutation). Recover manually.`,
+            'warning',
+          );
+          return false;
+        }
         if (!authorizeLaunch(run.resume)) {
           ctx.ui.notify(`Cannot resume ${run.runId.slice(0, 8)}: original project profile is not trusted.`, 'warning');
           return false;
@@ -1708,8 +1735,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
           const opts = resumable.resume!;
           if (!opts.worktree) {
             const cwd = opts.cwd ?? process.cwd();
-            // Missing tools on a legacy resume mean SDK defaults, not our read-only list.
-            if (!opts.tools || wantsTreeMutation(opts)) release = await acquireWriter(cwd, signal);
+            if (wantsTreeMutation(opts)) release = await acquireWriter(cwd, signal);
             else if (fresh(run)) release = await acquireVerifier(cwd, signal);
           }
           signal.throwIfAborted();
@@ -1939,6 +1965,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         }
 
         const emit = () => {
+          if (details.settled) return;
           liveDispatches.set(toolCallId, details);
           const settledCount = details.tasks.filter((t) => t.status !== 'pending' && t.status !== 'working').length;
           onUpdate?.({
@@ -2034,7 +2061,9 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
           const summary = result.ok
             ? `## ✓ ${task.label} — ${formatSeconds(0, result.durationMs)}${formatTokens(result.usage)}\n\n${result.text.slice(0, MAX_TASK_OUTPUT_CHARS)}`
             : `## ✗ ${task.label} — ${result.kind} (${formatSeconds(0, result.durationMs)})\n\n${result.error}${result.text ? `\n\nPartial output:\n${result.text.slice(0, 1000)}` : ''}`;
-          return [task.evidence, summary].filter(Boolean).join('\n');
+          return [spec.worktree ? `Run: ${result.runId}` : undefined, task.evidence, summary]
+            .filter(Boolean)
+            .join('\n');
         };
 
         const parallel = async () => {

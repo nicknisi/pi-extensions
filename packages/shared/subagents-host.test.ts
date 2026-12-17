@@ -640,6 +640,47 @@ describe('durable runs', () => {
     },
   );
 
+  it('never reports the previous patch as the current export after a failed recapture', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'recapture',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const exit = new AbortController();
+    await runtime.spawn({
+      prompt: 'one',
+      worktree: true,
+      cwd: repo,
+      tools: [],
+      parentSession: path.join(repo, 'p'),
+      signal: exit.signal,
+      onUsage: () => {
+        fs.writeFileSync(path.join(runtime.listRuns()[0]!.worktree!.path, 'first'), 'draft');
+        exit.abort(HOST_EXIT);
+      },
+    });
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    const wt = saved.worktree!;
+    worktrees.push(wt.path);
+    expect(saved.storage?.patch).toBe('saved');
+    const old = wt.patchPath!;
+    const result = await runtime.resumeDetached(saved, {
+      onUsage: () => {
+        fs.writeFileSync(path.join(wt.path, 'staged'), 'only in index');
+        execFileSync('git', ['add', 'staged'], { cwd: wt.path });
+        fs.unlinkSync(path.join(wt.path, 'staged'));
+      },
+    }).done;
+    expect(result.storage?.patch).toBe('unavailable');
+    const latest = readRunArtifacts(artifactsDir)[0]!;
+    expect(latest.worktree?.patchPath).toBeUndefined();
+    expect(latest.worktree?.changedFiles).toBeUndefined();
+    expect(latest.recoveryPatches).toContain(old);
+    expect(fs.existsSync(old)).toBe(true);
+  }, 30000);
+
   it('runs without a resume promise when transcript storage alone is unavailable', async () => {
     const { registry, model } = await parentRegistry();
     const dir = path.join(agentDir, 'sessions');
@@ -994,29 +1035,39 @@ describe('durable runs', () => {
     expect(runtime.listRuns()[0]?.storage?.transcript).toBe('unavailable');
   });
 
-  it('excludes a second live-only resume before the first transcript exists', async () => {
-    const { registry, model } = await parentRegistry();
-    const runtime = createSubagentRuntime({
-      namespace: 'in-process',
-      parent: () => ({ modelRegistry: registry, model }),
-    });
-    const stop = new AbortController();
-    stop.abort(HOST_EXIT);
-    await runtime.spawn({
-      prompt: 'run once',
-      cwd: repo,
-      parentSession: path.join(repo, 'parent.jsonl'),
-      tools: [],
-      signal: stop.signal,
-    });
-    const run = runtime.listRuns()[0]!;
-    expect(run.sessionFile).toBeUndefined();
-    const a = runtime.resumeDetached(run);
-    const b = runtime.resumeDetached(runtime.listRuns()[0]!);
-    expect(await b.done).toMatchObject({ ok: false });
-    expect(await a.done).toMatchObject({ ok: true });
-    expect(stub.requests).toHaveLength(1);
-  });
+  it.each([false, true])(
+    'excludes a second live-only resume before the first transcript exists (barrier=%s)',
+    async (barrier) => {
+      const { registry, model } = await parentRegistry();
+      const runtime = createSubagentRuntime({
+        namespace: 'in-process',
+        parent: () => ({ modelRegistry: registry, model }),
+      });
+      const stop = new AbortController();
+      stop.abort(HOST_EXIT);
+      await runtime.spawn({
+        prompt: 'run once',
+        cwd: repo,
+        parentSession: path.join(repo, 'parent.jsonl'),
+        tools: [],
+        signal: stop.signal,
+      });
+      const run = runtime.listRuns()[0]!;
+      expect(run.sessionFile).toBeUndefined();
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const a = runtime.resumeDetached(run, barrier ? { beforeLaunch: () => wait } : {});
+      const b = runtime.resumeDetached(runtime.listRuns()[0]!);
+      release();
+      const [left, right] = await Promise.all([a.done, b.done]);
+      expect(right).toMatchObject({ ok: false });
+      expect(left).toMatchObject({ ok: true });
+      expect(stub.requests).toHaveLength(1);
+      expect(stub.requests[0]?.tools).toEqual([]);
+    },
+  );
 
   it.each(['truncate', 'remove', 'replace'])('refuses a changed transcript before inference: %s', async (mode) => {
     const { registry, model } = await parentRegistry();
@@ -1522,6 +1573,7 @@ describe('durable runs', () => {
       tools: ['write'],
       parentSession: path.join(repo, 'p'),
     });
+    expect(stub.requests[0]?.tools).toContain('write');
     expect(result.storage?.report).toBe('unavailable');
     expect(fs.existsSync(path.join(repo, 'child.txt'))).toBe(false);
   });
