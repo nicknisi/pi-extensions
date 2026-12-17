@@ -286,7 +286,7 @@ done
 });
 
 describe('check evidence', () => {
-  it('binds success to the exact export and compares a trusted checkout without staging or replay', async () => {
+  async function verifiedEdit() {
     write('a');
     const command = `test "$PWD" = '${wt.path}' && echo x >> '${dir}/calls'`;
     const { verification } = await captureVerifiedHandoff(wt, patch, { command, authorized });
@@ -297,22 +297,36 @@ describe('check evidence', () => {
       exportSha256: sha(),
       baseCommit: wt.baseCommit,
     });
+    return verification;
+  }
+
+  it('binds success to the exact export and compares a trusted checkout without staging or replay', async () => {
+    const verification = await verifiedEdit();
     const index = path.join(repo, '.git/index');
     const before = fs.readFileSync(index);
     expect(compareHandoff(repo, verification)).toBe('changed');
     fs.writeFileSync(path.join(repo, 'a'), 'edited\n');
     expect(compareHandoff(repo, verification)).toBe('same-snapshot');
+    expect(compareHandoff(dir, verification)).toBe('unknown');
+    expect(fs.readFileSync(index)).toEqual(before);
+    expect(fs.readFileSync(path.join(dir, 'calls'), 'utf8')).toBe('x\n');
+    git(repo, 'commit', '--allow-empty', '-qm', 'new base');
+    expect(compareHandoff(repo, verification)).toBe('changed');
+  });
+
+  it('compares the whole repository even when invoked from a subdirectory', async () => {
+    const verification = await verifiedEdit();
+    const index = path.join(repo, '.git/index');
+    const before = fs.readFileSync(index);
+    fs.writeFileSync(path.join(repo, 'a'), 'edited\n');
     const sub = path.join(repo, 'src');
     fs.mkdirSync(sub);
     expect(compareHandoff(sub, verification)).toBe('same-snapshot');
     fs.writeFileSync(path.join(repo, 'extra'), 'extra');
     expect(compareHandoff(repo, verification)).toBe('changed');
-    expect(compareHandoff(dir, verification)).toBe('unknown');
+    expect(compareHandoff(sub, verification)).toBe('changed');
     expect(fs.readFileSync(index)).toEqual(before);
     expect(fs.readFileSync(path.join(dir, 'calls'), 'utf8')).toBe('x\n');
-    fs.unlinkSync(path.join(repo, 'extra'));
-    git(repo, 'commit', '--allow-empty', '-qm', 'new base');
-    expect(compareHandoff(repo, verification)).toBe('changed');
   });
 
   it('exports post-command changes but does not attest them', async () => {
