@@ -418,8 +418,10 @@ export function sweep(root: string, now: number = Date.now(), sessionExists?: (s
   try {
     for (const entry of directory?.readDirectory() ?? []) {
       const addr = /^([a-f0-9]{12})\.acks$/.exec(entry.name)?.[1];
-      if (addr && !registered.has(addr) && !readRecord(root, addr, true)) {
-        sweepAcknowledgements(root, addr, now, SWEEP_MAIL_KEEP_MS, true);
+      // Core mailboxes need no registration. Missing or malformed records
+      // say nothing about the age of the receipts in this directory.
+      if (addr && !registered.has(addr)) {
+        sweepAcknowledgements(root, addr, now, SWEEP_MAIL_KEEP_MS);
       }
     }
   } finally {

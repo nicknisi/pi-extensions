@@ -5,7 +5,14 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as core from './core.js';
-import { deposit as mailboxDeposit } from './mailbox.js';
+import {
+  ASK_HISTORY_LIMIT,
+  deposit as mailboxDeposit,
+  holdWaiter,
+  outgoingAskIds,
+  trackOutgoingAsk,
+  withAskLock,
+} from './mailbox.js';
 
 interface RelayPackage {
   name: string;
@@ -37,6 +44,51 @@ function letter(over: Partial<core.Letter> = {}): core.Letter {
 
 afterEach(() => {
   while (fixtures.length > 0) fs.rmSync(fixtures.pop()!, { recursive: true, force: true });
+});
+
+describe('/core outgoing history', () => {
+  const addr = core.deriveAddr('/me', 'me');
+  const out = { askId: 'one', toAddr: letter().from.addr, body: '?', ts: 1 };
+
+  it('serializes registration and clearing with Relay and never replaces the first outcome', () => {
+    const root = fixture();
+    core.trackOutgoingAsk(root, addr, out);
+    withAskLock(root, addr, () => {
+      expect(() => core.trackOutgoingAsk(root, addr, out)).toThrow(/flock/i);
+      expect(() => core.clearAsk(root, addr, out.askId)).toThrow(/flock/i);
+      trackOutgoingAsk(root, addr, {
+        ...out,
+        result: { state: 'answered', body: 'first', consumedDigest: 'a'.repeat(64) },
+      });
+    });
+    core.trackOutgoingAsk(root, addr, out);
+    core.trackOutgoingAsk(root, addr, { ...out, result: { state: 'cancelled' } });
+    expect(() => core.trackOutgoingAsk(root, addr, { ...out, ts: 2 })).toThrow(/conflict/i);
+    expect(core.readOutgoingAsk(root, addr, out.askId)?.result).toEqual({
+      state: 'answered',
+      body: 'first',
+      consumedDigest: 'a'.repeat(64),
+    });
+  });
+
+  it('bounds distinct registrations, protects live waiters and allows settlement at capacity', () => {
+    const root = fixture();
+    trackOutgoingAsk(root, addr, { ...out, waitUntil: Date.now() + 60_000 });
+    const release = holdWaiter(root, addr, out.askId);
+    try {
+      expect(() => core.clearAsk(root, addr, out.askId)).toThrow(/waiter/i);
+      expect(() => core.trackOutgoingAsk(root, addr, { ...out, result: { state: 'cancelled' } })).toThrow(/waiter/i);
+      for (let i = 1; i <= ASK_HISTORY_LIMIT; i++)
+        core.trackOutgoingAsk(root, addr, { ...out, askId: `q-${i}`, ts: i + 1 });
+      core.trackOutgoingAsk(root, addr, { ...out, askId: 'q-2', ts: 3, result: { state: 'declined' } });
+      expect(core.readOutgoingAsk(root, addr, 'q-2')?.result?.state).toBe('declined');
+      expect(core.readOutgoingAsk(root, addr, 'q-1')).toBeNull();
+      expect(core.readOutgoingAsk(root, addr, out.askId)).toMatchObject(out);
+      expect(outgoingAskIds(root, addr)).toHaveLength(ASK_HISTORY_LIMIT);
+    } finally {
+      release();
+    }
+  });
 });
 
 describe('/core filesystem boundary', () => {

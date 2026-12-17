@@ -18,6 +18,7 @@ import {
 } from './mailbox.js';
 import { claimAlias, deriveAddr, readAlias, readRecord, sweep, SWEEP_MAIL_KEEP_MS, writeRecord } from './registry.js';
 import { openRelayRoot, RelayDirectoryHandle } from './filesystem.js';
+import * as core from './core.js';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -261,7 +262,7 @@ it.each(['queued', 'claimed', 'acked', 'legacy'] as const)(
       phase === 'acked' || phase === 'legacy' ? 'delivered' : 'uncertain',
     );
     expect(recover()?.result?.state).toBe('cancelled');
-    sweep(root);
+    sweep(root, Date.now() + SWEEP_MAIL_KEEP_MS + 1);
     expect(fs.existsSync(acks)).toBe(false);
   },
 );
@@ -270,7 +271,7 @@ it('reclaims orphan proof after eviction without recovering the sender', () => {
   const { root, sender, cancel, acks } = interrupted('acked');
   sweep(root);
   clearAsk(root, sender, cancel.replyTo, 'out');
-  sweep(root);
+  sweep(root, Date.now() + SWEEP_MAIL_KEEP_MS + 1);
   expect(fs.existsSync(acks)).toBe(false);
 });
 
@@ -338,6 +339,72 @@ it('finds publication if expiry races recovery between queue and proof reads', (
   } finally {
     race.mockRestore();
   }
+});
+
+it.each(['unregistered', 'removed', 'expired', 'bad JSON', 'missing pid'])(
+  'ages orphan receipts normally: %s',
+  async (phase) => {
+    const root = fixture();
+    const l = letter();
+    const file = path.join(root, `${addr}.json`);
+    if (phase === 'removed' || phase === 'expired') {
+      const record = core.register(root, { cwd: '/receiver', sessionId: 'receiver', name: 'receiver' });
+      if (phase === 'expired') writeRecord(root, { ...record, lastSeenAt: 1, offline: true });
+    }
+    core.deposit(root, addr, l);
+    const claim = core.claimInbox(root, addr)!;
+    core.ackClaimedLetter(root, addr, claim.claimToken, claim.fileTokens[0]!);
+    if (phase === 'removed') core.unregister(root, addr);
+    if (phase === 'bad JSON') fs.writeFileSync(file, '{');
+    if (phase === 'missing pid') fs.writeFileSync(file, JSON.stringify({ addr }));
+    core.sweep(root);
+    expect(await core.awaitReceipt(root, addr, l, 0)).toBe('delivered');
+    core.sweep(root, Date.now() + SWEEP_MAIL_KEEP_MS + 1);
+    expect(await core.awaitReceipt(root, addr, l, 0)).toBe('uncertain');
+    expect(fs.existsSync(path.join(root, `${addr}.acks`))).toBe(false);
+  },
+);
+
+it('refuses symlinks in orphan proof or registration paths', () => {
+  const root = fixture(),
+    outside = fixture();
+  const acks = path.join(root, `${addr}.acks`);
+  fs.symlinkSync(outside, acks);
+  expect(() => core.sweep(root)).toThrow(/symlink/i);
+  fs.unlinkSync(acks);
+  fs.mkdirSync(acks);
+  fs.symlinkSync(outside, path.join(root, `${addr}.json`));
+  expect(() => core.sweep(root)).toThrow(/symlink/i);
+  expect(fs.readdirSync(outside)).toEqual([]);
+});
+
+it('preserves a drained withdrawal through expiry without manufacturing an ACK', async () => {
+  const { root, cancel, recover, acks } = interrupted('queued');
+  expect(core.drain(root, addr)).toEqual([cancel]);
+  expect(core.drain(root, addr)).toEqual([]);
+  sweep(root);
+  expect(await core.awaitReceipt(root, addr, cancel, 0)).toBe('uncertain');
+  expect(recover()?.result?.state).toBe('cancelled');
+  sweep(root);
+  expect(fs.existsSync(acks)).toBe(false);
+});
+
+it('does not drain when publication archival fails, or archive an unrelated same-token letter', () => {
+  const { root, cancel, recover, acks } = interrupted('queued');
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomic').mockImplementationOnce(() => {
+    throw new Error('archive EIO');
+  });
+  try {
+    expect(core.drain(root, addr)).toEqual([]);
+    expect(core.unreadCount(root, addr)).toBe(1);
+  } finally {
+    fault.mockRestore();
+  }
+  const other = { ...cancel, body: 'different' };
+  deposit(root, addr, other);
+  expect(core.drain(root, addr)).toEqual([other]);
+  expect(fs.readdirSync(acks)).toEqual([]);
+  expect(recover()?.result).toBeUndefined();
 });
 
 it('uses the platform directory-removal flag for descriptor-relative cleanup', () => {

@@ -52,7 +52,7 @@ import {
   readIncomingAsk,
   readOutgoingAsk,
   recoverOutgoingAsk,
-  planAskEvictions,
+  prepareOutgoingAsk,
   recoverInboxClaims,
   requeueClaimedLetter,
   trackIncomingAsk,
@@ -300,6 +300,7 @@ export default function relay(pi: ExtensionAPI) {
             state: letter.kind === 'reply' ? 'answered' : 'declined',
             body: letter.body.slice(0, MAX_BODY_CHARS),
             truncated: letter.body.length > MAX_BODY_CHARS,
+            ...(waiting && { responseToken: `${letter.ts}-${letter.id}.json` }),
             ...(waiter ? { consumedDigest: digest } : waiting ? { offeredDigest: digest } : {}),
           };
           trackOutgoingAsk(root, me, out, () => {
@@ -535,7 +536,10 @@ export default function relay(pi: ExtensionAPI) {
     kind: Letter['kind'],
     body: string,
     replyTo?: string,
-    beforeDeposit?: (letter: Letter) => void | false | (() => void),
+    beforeDeposit?: (
+      letter: Letter,
+      asks: import('./filesystem.js').RelayDirectoryHandle,
+    ) => void | false | (() => void),
     afterDeposit?: () => void,
   ): Promise<{ letter?: Letter; verdict?: string; receipt?: SendReceipt; error?: string }> {
     const presence = presenceOf(target);
@@ -543,10 +547,8 @@ export default function relay(pi: ExtensionAPI) {
     const verdict = policy.check(body, backlog, target.addr);
     if (!verdict.ok) return { error: verdict.reason };
     const letter = makeLetter(target.addr, kind, body, replyTo);
-    // Runs after the policy gate but before the letter is visible to the
-    // peer, so an ask's reply waiter exists before any reply can arrive.
-    const publish = () => {
-      const rollback = beforeDeposit?.(letter);
+    const publish = (asks?: import('./filesystem.js').RelayDirectoryHandle) => {
+      const rollback = asks && beforeDeposit?.(letter, asks);
       if (rollback === false) return { error: 'The question is no longer outstanding.' };
       let published = false;
       let uncertain = false;
@@ -919,45 +921,45 @@ export default function relay(pi: ExtensionAPI) {
               { messageId: sent.letter.id, target: record.addr, receipt: sent.receipt },
             );
           }
-          // ask: track outgoing + register the reply waiter BEFORE the
-          // deposit, so a peer that answers during the receipt wait (or
-          // before it) is routed to this waiter instead of being injected as
-          // an ordinary message while the tool times out.
+          // The session lock excludes incoming delivery through publication
+          // and registration. An unpublished preparation is never history.
           const message = params.message;
           let reply: Promise<WaitOutcome> | undefined;
-          let evictions: string[] = [];
+          let finish: (published: boolean) => void;
           const sent = await sendLetter(
             record,
             'ask',
             message,
             undefined,
-            (letter) => {
-              evictions = planAskEvictions(root, senderAddr, askWaiters);
-              const rollback = () => {
-                askWaiters.get(letter.id)?.('send failed');
-                clearAsk(root, senderAddr, letter.id, 'out');
-              };
-              try {
-                const timeoutMs = Math.min(2_147_483_647, Math.max(1000, params.timeoutMs ?? 120_000));
-                trackOutgoingAsk(root, senderAddr, {
+            (letter, asks) => {
+              const timeoutMs = Math.min(2_147_483_647, Math.max(1000, params.timeoutMs ?? 120_000));
+              finish = prepareOutgoingAsk(
+                root,
+                senderAddr,
+                asks,
+                {
                   askId: letter.id,
                   toAddr: record.addr,
                   body: message,
                   ts: letter.ts,
                   askDigest: letterDigest(letter),
                   ...(!signal?.aborted && { waitUntil: Date.now() + timeoutMs }),
-                });
+                },
+                askWaiters,
+              );
+              const rollback = () => {
+                askWaiters.get(letter.id)?.('send failed');
+                finish(false);
+              };
+              try {
                 reply = waitForReply(senderAddr, letter.id, timeoutMs, signal ?? undefined);
               } catch (error) {
-                // The record may already be visible if the directory sync failed.
                 rollback();
                 throw error;
               }
               return rollback;
             },
-            () => {
-              for (const id of evictions) clearAsk(root, senderAddr, id, 'out');
-            },
+            () => finish(true),
           );
           if (!sent.letter) return toolResult(sent.error!);
           const outcome = await reply;
@@ -1034,8 +1036,8 @@ export default function relay(pi: ExtensionAPI) {
             params.message || `(declined ask ${target.id})`,
             target.id,
             () => {
-              if (!target.ask) return;
               const current = readIncomingAsk(root, senderAddr, target.id);
+              if (!target.ask) return current?.from.addr === target.addr ? false : undefined;
               if (!current || !original || letterDigest(current) !== letterDigest(original)) return false;
             },
             () => {

@@ -78,6 +78,10 @@ export function resolveReplyTarget(
     const target = matches.values().next().value!;
     for (const old of historicalAsks) {
       if (senderAddr && old.addr !== senderAddr) continue;
+      if (!target.ask && old.id === target.id && old.addr === target.addr)
+        return {
+          error: `Reply ID ${target.id} is ambiguous: this sender also used it for a closed question. No reply sent.`,
+        };
       if ((old.id === reference && target.id !== reference) || (old.id === target.id && old.addr !== target.addr))
         matches.set(`${old.id}\0${old.addr}`, old);
     }

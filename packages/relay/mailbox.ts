@@ -57,7 +57,7 @@ const MESSAGE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const INBOX_FILE_TOKEN_PATTERN = /^(0|[1-9][0-9]*)-([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})\.json$/;
 const INBOX_CLAIM_TOKEN_PATTERN = /^[a-f0-9]{32}$/;
 
-function letterFileName(letter: Letter): string {
+function letterFileName(letter: Pick<Letter, 'id' | 'ts'>): string {
   if (!MESSAGE_ID_PATTERN.test(letter.id)) throw new TypeError(`Invalid relay message id: ${letter.id}`);
   if (!Number.isSafeInteger(letter.ts) || letter.ts < 0) {
     throw new TypeError(`Invalid relay letter timestamp: ${letter.ts}`);
@@ -117,7 +117,7 @@ export function deposit(root: string, toAddr: string, letter: Letter, onPublishe
 
 /**
  * Take every letter in the inbox, oldest first. Each letter is unlinked as
- * it is read — before parsing — so it can never be delivered twice. The
+ * it is read — before returning — so it can never be delivered twice. The
  * tradeoff: a drained letter that is never delivered is lost, so callers
  * that can fail delivery should prefer the durable claim flow (claimInbox →
  * readClaimedLetter → ackClaimedLetter/requeueClaimedLetter), which only
@@ -152,18 +152,15 @@ export function drain(root: string, addr: string): Letter[] {
           continue;
         }
         if (raw === null) continue;
+        const parsed = parseStored(raw);
         try {
+          preservePublication(root, relay, addr, name, parsed);
           if (!inbox.unlinkFile(name)) continue; // another drainer took it
         } catch (error) {
           rethrowFilesystemError(error);
           continue;
         }
-        try {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed.id === 'string' && typeof parsed.body === 'string') out.push(parsed as Letter);
-        } catch {
-          // corrupt letter — discarded, cannot fail future drains
-        }
+        if (parsed && typeof parsed.id === 'string' && typeof parsed.body === 'string') out.push(parsed as Letter);
       }
       return out;
     } finally {
@@ -469,14 +466,9 @@ function finishClaimedLetter(
         } else {
           // Persist proof before deleting the exact letter. Corrupt payloads are discarded without proof.
           // Rejected letters (mode 'discard') are deleted without proof.
-          const raw = mode === 'ack' ? claim.readFile(fileToken) : null;
-          if (raw !== null) {
-            let parsed: Letter | undefined;
-            try {
-              parsed = JSON.parse(raw) as Letter;
-            } catch {
-              /* corrupt letter */
-            }
+          const parsed = storedAsk(claim, fileToken);
+          if (mode === 'discard' || parsed?.kind === 'ask') preservePublication(root, relay, addr, fileToken, parsed);
+          if (mode === 'ack') {
             if (
               parsed &&
               typeof parsed.id === 'string' &&
@@ -565,12 +557,40 @@ function pendingWithdrawal(root: string, addr: string, sender: string, id: strin
 }
 
 function publicationFile(root: string, addr: string, letter: Letter | null): string | undefined {
-  if (letter?.kind !== 'cancel' || !letter.replyTo || !letter.from) return;
+  if (!letter?.from || typeof letter.from.addr !== 'string' || !/^[a-f0-9]{12}$/.test(letter.from.addr)) return;
+  if (letter.kind === 'ask') {
+    const prepared = readAskFile(root, letter.from.addr, PREPARED) as OutAsk | null;
+    if (prepared?.toAddr === addr && prepared.askId === letter.id && prepared.askDigest === letterDigest(letter))
+      return `${prepared.askDigest}.published`;
+    return;
+  }
+  if (letter.kind !== 'cancel' || !letter.replyTo) return;
   const intent = pendingWithdrawal(root, addr, letter.from.addr, letter.replyTo);
   if (!intent) return;
   const digest = letterDigest(intent);
   // Different claims can reuse a file token. Keep their exact evidence distinct.
   if (digest === letterDigest(letter)) return `${digest}.published`;
+}
+
+/** A destructive reader must leave evidence before removing the sender's
+ * only copy. This is not an ACK; awaitReceipt never consults these files. */
+function preservePublication(
+  root: string,
+  relay: RelayDirectoryHandle,
+  addr: string,
+  token: string,
+  letter: Letter | null,
+) {
+  const parts = inboxFileTokenParts(token);
+  if (!parts || letter?.id !== parts.id || letter.ts !== parts.ts) return;
+  const dest = publicationFile(root, addr, letter);
+  if (!dest) return;
+  const acks = relay.openDirectory(`${addr}.acks`, true)!;
+  try {
+    acks.writeFileAtomic(dest, JSON.stringify(letter));
+  } finally {
+    acks.close();
+  }
 }
 
 /** Retire one expired queue. A moved letter proves publication, never delivery. */
@@ -616,7 +636,7 @@ function legacyCandidates(root: string, relay: RelayDirectoryHandle, addr: strin
   for (const entry of relay.readDirectory()) {
     const sender = /^([a-f0-9]{12})\.asks$/.exec(entry.name)?.[1];
     if (!sender) continue;
-    for (const id of outgoingAskIds(root, sender)) {
+    for (const id of retainedAskIds(root, sender)) {
       const letter = pendingWithdrawal(root, addr, sender, id);
       if (letter) candidates.push(letter);
     }
@@ -655,7 +675,8 @@ export function sweepAcknowledgements(
         }
         const parts = inboxFileTokenParts(entry.name);
         const proof = readAcknowledgement(acks.readFile(entry.name), entry.name);
-        if (!expiring && (parts === null || proof === null || now - proof.acknowledgedAt < retentionMs)) {
+        // A dead or malformed registration cannot age a valid receipt early.
+        if (parts && proof ? now - proof.acknowledgedAt < retentionMs : !expiring) {
           retained++;
           continue;
         }
@@ -780,14 +801,15 @@ export async function awaitReceipt(
 export const ASK_HISTORY_LIMIT = 128;
 
 /** Serialize synchronous ask transitions on the stable directory, not a replaced JSON inode. */
-export function withAskLock<T>(root: string, addr: string, update: () => T): T {
+export function withAskLock<T>(root: string, addr: string, update: (asks: RelayDirectoryHandle) => T): T {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root, true)!;
   try {
     const asks = relay.openDirectory(`${addr}.asks`, true)!;
     try {
       asks.lockExclusive();
-      return update();
+      recoverRegistration(root, addr, asks);
+      return update(asks);
     } finally {
       asks.close();
     }
@@ -819,7 +841,9 @@ export function holdWaiter(root: string, addr: string, id: string) {
 }
 
 export function activeWaiter(root: string, addr: string, out: OutAsk): boolean {
-  if ((out.waitUntil ?? 0) <= Date.now()) return false;
+  // Admission observes the deadline. A response already offered in time
+  // remains reserved until the original waiter confirms or releases it.
+  if (!out.result?.offeredDigest && (out.waitUntil ?? 0) <= Date.now()) return false;
   const probe = waiterLock(root, addr, out.askId, false);
   if (!probe) return probe === false;
   probe();
@@ -890,6 +914,8 @@ export interface AskResult {
   consumedDigest?: string;
   /** Pending a different process explicitly accepting the response. */
   offeredDigest?: string;
+  /** Keep deduplication evidence until the inbox has acknowledged the response. */
+  responseToken?: string;
 }
 
 export interface OutAsk {
@@ -917,7 +943,10 @@ function outAskFileName(askId: string): string {
 }
 
 function storedAsk(asks: RelayDirectoryHandle, fileName: string) {
-  const raw = asks.readFile(fileName);
+  return parseStored(asks.readFile(fileName));
+}
+
+function parseStored(raw: string | null) {
   if (raw === null) return null;
   try {
     return JSON.parse(raw);
@@ -933,18 +962,21 @@ function legacyIncoming(asks: RelayDirectoryHandle, name: string): Letter | unde
   if (value?.kind === 'ask' && (value.id + '.json').toLowerCase() === name.toLowerCase()) return value;
 }
 
+function preserveLegacyIncoming(asks: RelayDirectoryHandle, fileName: string) {
+  const legacy = legacyIncoming(asks, fileName);
+  if (!legacy) return;
+  const dest = askFileName(legacy.id);
+  if (asks.fileExists(dest)) throw new Error('Conflicting incoming ask record');
+  asks.writeFileAtomic(dest, JSON.stringify(legacy));
+}
+
 function writeAskJson(root: string, addr: string, fileName: string, value: unknown, onPublished?: () => void): void {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root, true)!;
   try {
     const asks = relay.openDirectory(`${addr}.asks`, true)!;
     try {
-      const legacy = legacyIncoming(asks, fileName);
-      if (legacy) {
-        const dest = askFileName(legacy.id);
-        if (asks.fileExists(dest)) throw new Error('Conflicting incoming ask record');
-        asks.writeFileAtomic(dest, JSON.stringify(legacy));
-      }
+      preserveLegacyIncoming(asks, fileName);
       asks.writeFileAtomic(fileName, JSON.stringify(value), onPublished);
     } finally {
       asks.close();
@@ -962,22 +994,131 @@ export function trackIncomingAsk(root: string, addr: string, letter: Letter): bo
   return true;
 }
 
+function responseInFlight(root: string, addr: string, out: OutAsk): boolean {
+  const token = out.result?.responseToken;
+  if (!token || !out.result?.consumedDigest || !inboxFileTokenParts(token)) return false;
+  const relay = openRelayRoot(root);
+  if (!relay) return false;
+  try {
+    return receiptFileExists(relay, addr, token);
+  } finally {
+    relay.close();
+  }
+}
+
 /** Choose old records now, but do not evict until the replacement is on disk and deposited. */
 export function planAskEvictions(root: string, addr: string, active: ReadonlyMap<string, unknown>): string[] {
-  const ids = outgoingAskIds(root, addr);
+  const ids = retainedAskIds(root, addr);
   if (ids.length < ASK_HISTORY_LIMIT) return [];
   const candidates = ids
     .filter((id) => !active.has(id))
     .flatMap((id) => {
       const out = readOutgoingAsk(root, addr, id);
       // Even a terminal result may still be in transit to another instance's waiter.
-      if (!out || activeWaiter(root, addr, out)) return [];
+      if (!out || activeWaiter(root, addr, out) || responseInFlight(root, addr, out)) return [];
       return [{ id, ts: out.ts }];
     })
     .sort((a, b) => a.ts - b.ts);
   const count = ids.length - ASK_HISTORY_LIMIT + 1;
   if (candidates.length < count) throw new Error('Too many active relay asks.');
   return candidates.slice(0, count).map(({ id }) => id);
+}
+
+// One in-flight admission per locked session. Neither staging name is a
+// history slot. Rename the ready record into history only after making room.
+const PREPARED = 'out-prepared';
+const COMMITTED = 'out-committed';
+
+function installRegistration(root: string, addr: string, asks: RelayDirectoryHandle, out: OutAsk, evictions: string[]) {
+  let cleanupError;
+  for (const id of evictions) {
+    try {
+      clearAsk(root, addr, id, 'out');
+    } catch (error) {
+      if (asks.fileExists(outAskFileName(id))) throw error;
+      // clearAsk quarantined the slot. Finish registration, but report the fault.
+      cleanupError = error;
+    }
+  }
+  asks.renameFile(COMMITTED, outAskFileName(out.askId));
+  asks.sync();
+  if (cleanupError) throw cleanupError;
+}
+
+function rollbackRegistration(asks: RelayDirectoryHandle, id: string) {
+  try {
+    asks.unlinkFile(`wait-${id}.lock`);
+    asks.unlinkFile(PREPARED);
+  } catch (error) {
+    asks.renameFile(PREPARED, 'discarded.out');
+    asks.sync();
+    throw error;
+  }
+  asks.sync();
+}
+
+function recoverRegistration(root: string, addr: string, asks: RelayDirectoryHandle) {
+  let out: OutAsk | null = storedAsk(asks, COMMITTED);
+  if (!out) {
+    out = storedAsk(asks, PREPARED);
+    if (!out) return;
+    if (
+      !out.askDigest ||
+      !wasPublished(root, out.toAddr, letterFileName({ id: out.askId, ts: out.ts }), out.askDigest)
+    ) {
+      rollbackRegistration(asks, out.askId);
+      return;
+    }
+    asks.renameFile(PREPARED, COMMITTED);
+    asks.sync();
+  }
+  installRegistration(root, addr, asks, out, planAskEvictions(root, addr, new Map()));
+}
+
+/** Called inside the publication lock. Do not evict or expose an ask on preparation. */
+export function prepareOutgoingAsk(
+  root: string,
+  addr: string,
+  asks: RelayDirectoryHandle,
+  out: OutAsk,
+  active: ReadonlyMap<string, unknown>,
+) {
+  const evictions = planAskEvictions(root, addr, active);
+  if (asks.fileExists(outAskFileName(out.askId))) throw new Error('Conflicting outgoing ask record');
+  asks.writeFileAtomic(PREPARED, JSON.stringify(out));
+  return (published: boolean) => {
+    if (!published) return rollbackRegistration(asks, out.askId);
+    asks.renameFile(PREPARED, COMMITTED);
+    asks.sync();
+    installRegistration(root, addr, asks, out, evictions);
+  };
+}
+
+/** Public callers register an already-sent question, not a replacement snapshot. */
+export function registerOutgoingAsk(root: string, addr: string, out: OutAsk) {
+  withAskLock(root, addr, (asks) => {
+    const current = recoverOutgoingAsk(root, addr, out.askId);
+    if (current) {
+      if (
+        current.toAddr !== out.toAddr ||
+        current.body !== out.body ||
+        current.ts !== out.ts ||
+        (out.askDigest && current.askDigest && current.askDigest !== out.askDigest)
+      )
+        throw new Error('Conflicting outgoing ask record');
+      if (!out.result || current.result) return;
+      if (activeWaiter(root, addr, current)) throw new Error('Active relay ask waiter');
+      trackOutgoingAsk(root, addr, { ...current, result: out.result });
+      return;
+    }
+    const name = outAskFileName(out.askId);
+    if (asks.fileExists(name) && !legacyIncoming(asks, name)) throw new Error('Conflicting outgoing ask record');
+    const evictions = planAskEvictions(root, addr, new Map());
+    if (!evictions.length) return trackOutgoingAsk(root, addr, out);
+    preserveLegacyIncoming(asks, name);
+    asks.writeFileAtomic(COMMITTED, JSON.stringify(out));
+    installRegistration(root, addr, asks, out, evictions);
+  });
 }
 
 export function trackOutgoingAsk(root: string, addr: string, out: OutAsk, onPublished?: () => void): void {
@@ -1035,34 +1176,29 @@ export function recoverOutgoingAsk(root: string, addr: string, id: string): OutA
   const out = readOutgoingAsk(root, addr, id);
   if (!out?.withdrawing || out.result) return out;
   const letter = out.withdrawing;
-  const token = letterFileName(letter);
-  const digest = letterDigest(letter);
-  assertPathSegment(out.toAddr, 'relay address');
+  const published = wasPublished(root, out.toAddr, letterFileName(letter), letterDigest(letter), letter);
+  delete out.withdrawing;
+  if (published) out.result = { state: 'cancelled' };
+  trackOutgoingAsk(root, addr, out);
+  return out;
+}
+
+function wasPublished(root: string, addr: string, token: string, digest: string, withdrawal?: Letter): boolean {
+  assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root)!;
   try {
-    // Check the queue first. The receiver persists its proof before removing the claim.
-    let published = matchesQueue(relay, out.toAddr, (dir) => {
-      const queued = storedAsk(dir, token);
-      return !!queued && letterDigest(queued) === digest;
-    });
-    if (!published) {
-      const acks = relay.openDirectory(`${out.toAddr}.acks`);
-      try {
-        if (acks) {
-          published = confirms(readAcknowledgement(acks.readFile(token), token), letter);
-          if (!published) {
-            const archived = storedAsk(acks, `${digest}.published`);
-            published = !!archived && letterDigest(archived) === digest;
-          }
-        }
-      } finally {
-        acks?.close();
-      }
+    // Check queues first: destructive readers persist proof before removal.
+    const matches = (letter: Letter | null) => !!letter?.from && letterDigest(letter) === digest;
+    if (matchesQueue(relay, addr, (dir) => matches(storedAsk(dir, token)))) return true;
+    const acks = relay.openDirectory(`${addr}.acks`);
+    if (!acks) return false;
+    try {
+      const proof = readAcknowledgement(acks.readFile(token), token);
+      if (withdrawal ? confirms(proof, withdrawal) : proof?.digest === digest) return true;
+      return matches(storedAsk(acks, `${digest}.published`));
+    } finally {
+      acks.close();
     }
-    delete out.withdrawing;
-    if (published) out.result = { state: 'cancelled' };
-    trackOutgoingAsk(root, addr, out);
-    return out;
   } finally {
     relay.close();
   }
@@ -1256,6 +1392,17 @@ export function pendingAsks(root: string, addr: string): Letter[] {
 
 /** Outgoing ask ids, used by the Pi entry point for prefix resolution. */
 export function outgoingAskIds(root: string, addr: string): string[] {
+  // Cancellation resolves prefixes before its locked recheck. Reconcile a
+  // crashed publisher first, even if no other mail has arrived since restart.
+  recoverRegistrationIfNeeded(root, addr);
+  return retainedAskIds(root, addr);
+}
+
+export function recoverRegistrationIfNeeded(root: string, addr: string): void {
+  if (readAskFile(root, addr, PREPARED) || readAskFile(root, addr, COMMITTED)) withAskLock(root, addr, () => {});
+}
+
+function retainedAskIds(root: string, addr: string): string[] {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root);
   if (relay === null) return [];

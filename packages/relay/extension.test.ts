@@ -23,6 +23,7 @@ import {
   withAskLock,
   readClaimedLetter,
   recoverInboxClaims,
+  requeueClaimedLetter,
   trackIncomingAsk,
   unreadCount,
   type Letter,
@@ -1055,6 +1056,86 @@ it('does not reinterpret a missing sender address as another peer name', async (
   expect(unreadCount(root, q.addr)).toBe(0);
 });
 
+it.each(['deadline', 'eviction'])(
+  'keeps a timely cross-instance answer through %s before acknowledgement',
+  async (race) => {
+    const root = fixture(),
+      first = start(),
+      self = deriveAddr('/work', 'self'),
+      p = peer();
+    const watch = vi.spyOn(RelayDirectoryHandle.prototype, 'watch');
+    const second = start();
+    const drain = watch.mock.calls[0]![0];
+    watch.mockRestore();
+    writeRecord(root, p);
+    const waiting = first.run({ action: 'ask', to: p.addr, message: 'one', timeoutMs: 5000 });
+    const id = outgoingAskIds(root, self)[0]!;
+    const response: Letter = { kind: 'reply', id: 'timely', replyTo: id, body: 'reply', ts: Date.now(), from: p };
+    deposit(root, self, response);
+    drain();
+    const detached = claimInbox(root, self)!;
+    const now = vi.spyOn(Date, 'now');
+    try {
+      if (race === 'deadline') now.mockReturnValue(Date.now() + 6000);
+      expect((await waiting).details.state).toBe('answered');
+      if (race === 'eviction') {
+        for (let i = 1; i < ASK_HISTORY_LIMIT; i++)
+          trackOutgoingAsk(root, self, { askId: 'retain-' + i, toAddr: p.addr, body: '?', ts: Date.now() + i });
+        const replacement = await second.run(
+          { action: 'ask', to: p.addr, message: 'replacement' },
+          AbortSignal.abort(),
+        );
+        expect(replacement.details.askId).toBeDefined();
+        expect(outgoingAskIds(root, self)).toContain(id);
+      }
+    } finally {
+      now.mockRestore();
+    }
+    requeueClaimedLetter(root, self, detached.claimToken, detached.fileTokens[0]!);
+    expect(await awaitReceipt(root, self, response, 5000)).toBe('delivered');
+    expect(first.sends.length + second.sends.length).toBe(0);
+  },
+  14000,
+);
+
+it('refuses ordinary mail that collides with a closed question from the same sender', async () => {
+  const root = fixture(),
+    host = start(),
+    p = peer();
+  writeRecord(root, p);
+  const ask: Letter = { kind: 'ask', id: 'q', body: 'old', ts: 1, from: p };
+  host.setBranch([delivery(ask), delivery({ ...ask, kind: 'message', ts: 2 })]);
+  const reply = await host.run({ action: 'reply', replyTo: 'q', to: p.addr, message: 'reply' });
+  expect(reply.details.messageId).toBeUndefined();
+  expect(unreadCount(root, p.addr)).toBe(0);
+});
+
+it('rechecks ordinary mail after a same-peer question becomes pending', async () => {
+  const root = fixture(),
+    host = start(),
+    p = peer(),
+    self = deriveAddr('/work', 'self');
+  writeRecord(root, p);
+  const msg: Letter = { kind: 'message', id: 'changing', body: 'old', ts: 1, from: p };
+  host.setBranch([delivery(msg)]);
+  const lock = RelayDirectoryHandle.prototype.lockExclusive;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'lockExclusive').mockImplementationOnce(function (
+    this: RelayDirectoryHandle,
+  ) {
+    trackIncomingAsk(root, self, { ...msg, kind: 'ask', ts: 2 });
+    lock.call(this);
+  });
+  try {
+    const reply = await host.run({ action: 'reply', replyTo: msg.id, message: 'response' });
+    expect(fault).toHaveBeenCalled();
+    expect(reply.details.messageId).toBeUndefined();
+    expect(unreadCount(root, p.addr)).toBe(0);
+    expect(pendingAsks(root, self)).toHaveLength(1);
+  } finally {
+    fault.mockRestore();
+  }
+});
+
 it('releases an aborted waiter even while another session owns the ask lock', async () => {
   const root = fixture(),
     first = start(),
@@ -1669,4 +1750,110 @@ it('/relay log falls back to 50 entries for a non-numeric count', async () => {
   await host.command('relay', 'log 5');
   const counts = host.entries.map((e) => (e.data as { entries: unknown[] }).entries.length);
   expect(counts).toEqual([50, 5]);
+});
+
+it.each([
+  'before',
+  'different',
+  'queued',
+  'claimed',
+  'acked',
+  'drained',
+  'expired',
+  'cancel-first',
+  'reply-first',
+  'evicted',
+])('recovers an interrupted new ask before the next send: %s', async (phase) => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  writeRecord(root, p);
+  const full = phase === 'before' || phase === 'evicted' || phase === 'drained';
+  if (full)
+    for (let i = 0; i < ASK_HISTORY_LIMIT; i++)
+      trackOutgoingAsk(root, self, {
+        askId: `kept-${i}`,
+        body: '?',
+        ts: i,
+        toAddr: p.addr,
+        result: { state: 'answered', body: 'old' },
+      });
+  const image = fixture();
+  let ask!: Letter;
+  const write = RelayDirectoryHandle.prototype.writeFileAtomic;
+  const rename = RelayDirectoryHandle.prototype.renameFile;
+  const fault = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomic').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    file,
+    body,
+    notify,
+  ) {
+    if (JSON.parse(body).kind !== 'ask') return write.call(this, file, body, notify);
+    ask = JSON.parse(body);
+    if (phase === 'before' || phase === 'different') fs.cpSync(root, image, { recursive: true });
+    write.call(this, file, body, () => {
+      if (!['before', 'different', 'evicted'].includes(phase)) fs.cpSync(root, image, { recursive: true });
+      notify?.();
+    });
+  });
+  const finish = vi.spyOn(RelayDirectoryHandle.prototype, 'renameFile').mockImplementation(function (
+    this: RelayDirectoryHandle,
+    from,
+    to,
+  ) {
+    if (phase === 'evicted' && to === `out-${ask.id}.json`) fs.cpSync(root, image, { recursive: true });
+    rename.call(this, from, to);
+  });
+  const abort = new AbortController();
+  try {
+    const sending = host.run({ action: 'ask', to: p.addr, message: 'new' }, abort.signal);
+    abort.abort();
+    await sending;
+  } finally {
+    fault.mockRestore();
+    finish.mockRestore();
+  }
+  const asks = path.join(image, `${self}.asks`);
+  expect(fs.existsSync(path.join(asks, `out-${ask.id}.json`))).toBe(false);
+  if (phase === 'different') deposit(image, p.addr, { ...ask, body: 'other' });
+  if (phase === 'claimed' || phase === 'acked') {
+    const claim = claimInbox(image, p.addr)!;
+    if (phase === 'acked') {
+      ackClaimedLetter(image, p.addr, claim.claimToken, claim.fileTokens[0]!);
+      sweepAcknowledgements(image, p.addr, Date.now() + 31 * 86400000, 30 * 86400000);
+    }
+  }
+  if (phase === 'drained') {
+    const core = await import('./core.js');
+    expect(core.drain(image, p.addr)).toEqual([ask]);
+    expect(await awaitReceipt(image, p.addr, ask, 0)).toBe('uncertain');
+  }
+  if (phase === 'expired') writeRecord(image, { ...p, lastSeenAt: 1 });
+  if (phase === 'reply-first')
+    deposit(image, self, { id: 'reply', from: p, replyTo: ask.id, ts: Date.now(), body: 'yes', kind: 'reply' });
+  const resumed = start();
+  if (phase === 'reply-first') await vi.waitFor(() => expect(resumed.sends).toHaveLength(1), { timeout: 3500 });
+  const cancel = () => resumed.run({ action: 'cancel', messageId: ask.id.slice(0, 12) });
+  if (phase === 'cancel-first' || phase === 'before')
+    expect((await cancel()).details.askId).toBe(phase === 'before' ? undefined : ask.id);
+  const result = await resumed.run({ action: 'result', messageId: ask.id });
+  const missing = phase === 'before' || phase === 'different';
+  expect(result.details.state).toBe(
+    missing ? undefined : phase === 'cancel-first' ? 'cancelled' : phase === 'reply-first' ? 'answered' : 'unanswered',
+  );
+  if (full) {
+    expect(outgoingAskIds(image, self)).toHaveLength(ASK_HISTORY_LIMIT);
+    expect((await resumed.run({ action: 'result', messageId: 'kept-0' })).details.body).toBe(
+      missing ? 'old' : undefined,
+    );
+  }
+  if (missing) {
+    expect((await cancel()).details.askId).toBeUndefined();
+    expect(fs.existsSync(path.join(asks, `wait-${ask.id}.lock`))).toBe(false);
+    expect(unreadCount(image, p.addr)).toBe(phase === 'different' ? 1 : 0);
+  }
+  sweep(image);
+  expect(fs.readdirSync(asks).filter((name) => name === 'out-prepared' || name === 'out-committed')).toEqual([]);
+  expect(fs.existsSync(path.join(image, `${p.addr}.acks`))).toBe(false);
 });

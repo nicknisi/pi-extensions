@@ -1,5 +1,6 @@
 /** Pi-free relay registry, mailbox, and policy API for non-extension consumers. */
 import {
+  MAX_BODY_CHARS,
   ackClaimedLetter as ackClaimedLetterInternal,
   awaitReceipt as awaitReceiptInternal,
   claimInbox as claimInboxInternal,
@@ -16,7 +17,9 @@ import {
   resolveAskByRef as resolveAskByRefInternal,
   trackIncomingAsk as trackIncomingAskInternal,
   withAskLock,
-  trackOutgoingAsk as trackOutgoingAskInternal,
+  registerOutgoingAsk,
+  recoverRegistrationIfNeeded,
+  activeWaiter,
   unreadCount as unreadCountInternal,
   watchInbox as watchInboxInternal,
   type AuditRecord,
@@ -373,7 +376,30 @@ export function trackOutgoingAsk(root: string, addr: string, out: OutAsk): void 
   assertAddress(addr);
   assertAskId(out.askId);
   assertAddress(out.toAddr);
-  trackOutgoingAskInternal(root, addr, out);
+  const { askId, toAddr, body, ts, result, askDigest } = out;
+  if (
+    typeof body !== 'string' ||
+    !Number.isSafeInteger(ts) ||
+    ts < 0 ||
+    (askDigest !== undefined && (typeof askDigest !== 'string' || !/^[a-f0-9]{64}$/.test(askDigest)))
+  )
+    throw new TypeError('Invalid outgoing relay ask');
+  const record: OutAsk = { askId, toAddr, body, ts };
+  if (askDigest !== undefined) record.askDigest = askDigest;
+  // Waiter, withdrawal and delivery correlation fields belong to Relay.
+  if (result !== undefined) {
+    if (
+      !result ||
+      !['answered', 'declined', 'cancelled'].includes(result.state) ||
+      (result.body !== undefined && (typeof result.body !== 'string' || result.body.length > MAX_BODY_CHARS)) ||
+      (result.truncated !== undefined && typeof result.truncated !== 'boolean')
+    )
+      throw new TypeError('Invalid outgoing relay ask result');
+    record.result = { state: result.state };
+    if (result.body !== undefined) record.result.body = result.body;
+    if (result.truncated !== undefined) record.result.truncated = result.truncated;
+  }
+  registerOutgoingAsk(root, addr, record);
 }
 
 export function readIncomingAsk(root: string, addr: string, askId: string): Letter | null {
@@ -386,6 +412,7 @@ export function readIncomingAsk(root: string, addr: string, askId: string): Lett
 export function readOutgoingAsk(root: string, addr: string, askId: string): OutAsk | null {
   assertAddress(addr);
   assertAskId(askId);
+  recoverRegistrationIfNeeded(root, addr);
   const out = readOutgoingAskInternal(root, addr, askId);
   return out && isSafeOutAsk(out) ? out : null;
 }
@@ -393,7 +420,11 @@ export function readOutgoingAsk(root: string, addr: string, askId: string): OutA
 export function clearAsk(root: string, addr: string, askId: string): void {
   assertAddress(addr);
   assertAskId(askId);
-  clearAskInternal(root, addr, askId);
+  withAskLock(root, addr, () => {
+    const out = readOutgoingAskInternal(root, addr, askId);
+    if (out && activeWaiter(root, addr, out)) throw new Error('Active relay ask waiter');
+    clearAskInternal(root, addr, askId);
+  });
 }
 
 export function resolveAskByRef(root: string, addr: string, replyTo: string): Letter | null {
