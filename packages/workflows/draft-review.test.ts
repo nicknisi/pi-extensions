@@ -3,9 +3,35 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Type, type TObject } from 'typebox';
 import { Value } from 'typebox/value';
-import { describe, expect, it } from 'vitest';
+import { createSubagentRuntime } from '@nicknisi/pi-shared';
+import { describe, expect, it, vi } from 'vitest';
 import { runScript, type EngineSpawnFn, type EngineSpawnOptions } from './engine.js';
 import { formatRunResult, startRun } from './runs.js';
+
+// Stub the SDK session, not the shared runtime's output validation.
+vi.mock('@earendil-works/pi-coding-agent', () => ({
+  getAgentDir: () => tmpdir(),
+  SessionManager: { inMemory: () => ({}) },
+  SettingsManager: { inMemory: () => ({}) },
+  ModelRuntime: { create: async () => ({}) },
+  DefaultResourceLoader: class {
+    async reload() {}
+  },
+  createAgentSession: async () => ({
+    session: {
+      agent: { state: {} },
+      subscribe: () => () => {},
+      dispose() {},
+      async prompt() {},
+      messages: [
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: JSON.stringify({ ...clean, openFindings: ['Missing date'] }) }],
+        },
+      ],
+    },
+  }),
+}));
 
 const script = readFileSync(new URL('./examples/draft-review.js', import.meta.url), 'utf8');
 const args = { draft: 'Ships soon.', criteria: 'Include May 1 and noon.' };
@@ -34,6 +60,21 @@ const fixed = { id: 'D1', status: 'fixed', quote: 'May 1', reason: 'Date present
 const clean = { verdict: 'approve', checks: [], newFindings: [] };
 
 describe('draft-review recipe', () => {
+  it('rejects contradictory data returned by the shared runtime validation path', async () => {
+    const runtime = createSubagentRuntime({ namespace: 'review-validation' });
+    const { value } = await runScript({
+      script,
+      args,
+      cwd: '.',
+      spawn: async ({ prompt, tools, outputSchema }) => {
+        const reply = await runtime.spawn({ prompt, tools: tools!, outputSchema: outputSchema as TObject });
+        expect(reply).toMatchObject({ ok: true, data: { openFindings: ['Missing date'] } });
+        return reply;
+      },
+    });
+    expect(value).toMatchObject({ outcome: 'unverified', lastValid: null });
+  });
+
   it.each(['plain', 'TypeBox'])('rejects contradictory approval after %s schema normalization', async (kind) => {
     const { value } = await runScript({
       script,

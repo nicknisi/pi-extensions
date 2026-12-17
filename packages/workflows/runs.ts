@@ -329,7 +329,16 @@ export function sweepWorkflowRuns(root: string, maxAgeMs: number, now = Date.now
       try {
         if (now - fs.statSync(dir).mtimeMs <= maxAgeMs) continue;
         const metadata = path.join(dir, 'run.json');
-        if (fs.existsSync(metadata) && liveLegacyWriter(JSON.parse(fs.readFileSync(metadata, 'utf8')))) continue;
+        if (fs.existsSync(metadata)) {
+          const json = fs.readFileSync(metadata, 'utf8');
+          try {
+            const stored = JSON.parse(json);
+            if (stored && liveLegacyWriter(stored)) continue;
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+            // An expired corrupt record must not pin its drafts indefinitely.
+          }
+        }
         fs.rmSync(dir, { recursive: true, force: true });
       } finally {
         release();
@@ -573,7 +582,26 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
       // UI refresh must never break a run
     }
   };
-  const { replayId, replay, evidence } = openJournal(run, previous, opts, changed);
+  function failedLaunch(summary: string) {
+    if (previous) {
+      if (previous.script !== opts.script || JSON.stringify(previous.args) !== JSON.stringify(inputArgs))
+        run.staleAttemptId = previous.attemptId ?? null;
+      else if (previous.attemptId) run.attemptId = previous.attemptId;
+    }
+    run.status = 'failed';
+    run.summary = summary;
+    run.endedAt = Date.now();
+    runs.set(id, run);
+    changed();
+    return run;
+  }
+  let journalState: ReturnType<typeof openJournal>;
+  try {
+    journalState = openJournal(run, previous, opts, changed);
+  } catch (error) {
+    return failedLaunch(error instanceof Error ? error.message : 'Could not open workflow journal.');
+  }
+  const { replayId, replay, evidence } = journalState;
   const persist = () => {
     const stored: StoredRun = {
       id,
@@ -601,18 +629,8 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
     return true;
   };
   const spawn = opts.spawn(controller.signal);
+  if (!persist()) return failedLaunch('Could not save workflow metadata (run.json).');
   runs.set(id, run);
-  if (!persist()) {
-    // Never dispatch work against the previous attempt's metadata.
-    if (previous && (previous.script !== opts.script || JSON.stringify(previous.args) !== JSON.stringify(inputArgs))) {
-      run.staleAttemptId = previous.attemptId ?? null;
-    }
-    run.status = 'failed';
-    run.summary = 'Could not save workflow metadata (run.json).';
-    run.endedAt = Date.now();
-    changed();
-    return run;
-  }
   const onExternalAbort = () => controller.abort();
   if (opts.signal) {
     if (opts.signal.aborted) controller.abort();

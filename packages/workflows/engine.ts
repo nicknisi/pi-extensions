@@ -272,7 +272,7 @@ function pendingPolicy(script: string, args: unknown): ReplayPolicy {
   const open = /^\s*\{/.exec(body);
   if (!open) return 'unknown';
   const property =
-    /\s*['"]?(name|description|requiresJournal)['"]?\s*:\s*(true|false|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|args\.([\w$]+))\s*(,?)/y;
+    /\s*['"]?([\w$]+)['"]?\s*:\s*(true|false|null|-?\d+(?:\.\d+)?|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|args\.([\w$]+))\s*(,?)/y;
   let offset = open[0].length;
   let policy: ReplayPolicy = false;
   for (;;) {
@@ -285,7 +285,9 @@ function pendingPolicy(script: string, args: unknown): ReplayPolicy {
         const value =
           args && typeof args === 'object' ? Object.getOwnPropertyDescriptor(args, match[3])?.value : undefined;
         if (typeof value !== 'boolean') return 'unknown';
-        policy = value || 'pending';
+        // A reference before the declaration may mutate the input. Do not
+        // repeat an already completed call based on a provisional value.
+        policy = value && !/\b(?:args|arguments)\b/.test(script.slice(0, declaration.index)) ? true : 'pending';
       } else policy = match[2] === 'true';
     }
     if (!match[4]) break;

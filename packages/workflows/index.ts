@@ -627,7 +627,7 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
     let relaunched = 0;
     for (const id of ids) {
       const stored = readStoredRun(workflowRunsRoot(), id);
-      if (!stored) continue;
+      if (!stored || runs.get(id)?.staleAttemptId === (stored.attemptId ?? null)) continue;
       const runCwd = relaunchCwd(stored);
       if ('error' in runCwd) {
         ctx.ui.notify(runCwd.error, 'warning');

@@ -292,6 +292,8 @@ return await agent('x');`,
 
   it.each([
     ["{ name: 'late' }", '', 'completed'],
+    ["{ name: 'late', version: 1 }", '', 'completed'],
+    ['{ requiresJournal: args.required }', 'args.required = false;', 'completed'],
     ['{ requiresJournal: false }', '', 'completed'],
     ["{ requiresJournal: typeof args !== 'undefined' }", '', 'failed'],
     ["{ requiresJournal: first === 'unchecked' }", '', 'failed'],
@@ -303,7 +305,7 @@ return await agent('x');`,
       root: tmpRoot(),
       label: 'legacy',
       cwd: '.',
-      args: { required: false },
+      args: { required: before === 'args.required = false;' },
       script: `return await agent('edit');`,
     };
     const first = startRun(new Map(), { ...opts, spawn: () => async () => ok('unchecked') });
@@ -840,6 +842,15 @@ return await agent('draft');`,
 });
 
 describe('sweepWorkflowRuns', () => {
+  it('expires malformed metadata under the writer lock', () => {
+    const root = tmpRoot();
+    const dir = path.join(root, 'wf-abcdef01');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'run.json'), '{');
+    fs.writeFileSync(path.join(dir, 'journal.jsonl'), 'private draft');
+    sweepWorkflowRuns(root, 1000, Date.now() + 5000);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
   it('deletes only old workflow run dirs', () => {
     const root = tmpRoot();
     fs.mkdirSync(path.join(root, 'wf-00000001'));

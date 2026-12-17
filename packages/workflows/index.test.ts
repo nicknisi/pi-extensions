@@ -187,6 +187,41 @@ describe('session_shutdown → session_start relaunch', () => {
     expect(msg.content).toContain(`ran in ${projectA}`);
   });
 
+  it.each(['journal', 'metadata'])(
+    'blocks stale automatic recovery and saves after a replacement fails in %s',
+    async (failure) => {
+      const ext = loadExtension();
+      const ctx = fakeCtx({ hasUI: true, cwd: tmp(), sessionFile: 'owner' });
+      const initial = await ext.tool.execute(
+        't',
+        { action: 'run', script: 'return args;', args: 'old', background: false },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const id = initial.details.id as string;
+      const dir = path.join(subagentsRoot, 'workflow-runs', id);
+      const record = path.join(dir, 'run.json');
+      fs.writeFileSync(record, JSON.stringify({ ...runJson(id), status: 'stopped', interrupted: true }));
+      const blocker = path.join(dir, failure === 'journal' ? 'journal.jsonl' : `run.json.${process.pid}.tmp`);
+      if (failure === 'journal') fs.unlinkSync(blocker);
+      fs.mkdirSync(blocker);
+      await ext.tool.execute(
+        't',
+        { action: 'run', relaunch: id, script: 'return "new";', args: 'replacement', background: false },
+        undefined,
+        undefined,
+        ctx,
+      );
+      fs.rmdirSync(blocker);
+      await ext.wf.handler(`save ${id} old`, ctx);
+      expect(ctx.notes.at(-1)).toContain('to save');
+      await ext.emit('session_start', ctx);
+      expect(ctx.notes.join(' ')).not.toContain('Relaunching');
+      expect(runJson(id).interrupted).toBe(true);
+    },
+  );
+
   it.each([true, false])('blocks stale inputs after publish failure (same session: %s)', async (replace) => {
     const first = loadExtension();
     const other = loadExtension();
@@ -256,6 +291,8 @@ describe('session_shutdown → session_start relaunch', () => {
       expect(ctx.notes.join(' ')).not.toMatch(/Started workflow|Relaunching/);
       expect(ext.messages).toHaveLength(0);
       fs.rmdirSync(blocker);
+      await ext.wf.handler(`save ${relaunch} unchanged`, ctx);
+      expect(ctx.notes.at(-1)).not.toContain('to save');
       await ext.wf.handler(`relaunch ${relaunch}`, ctx);
       const msg = await waitFor(() => ext.messages[0]);
       expect(msg.content).toContain('completed');
