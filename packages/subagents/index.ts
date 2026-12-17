@@ -71,7 +71,7 @@ import { backgroundNotice, MAX_TASK_OUTPUT_CHARS, runEvidence } from './backgrou
 import { mergeFleet, scopeFleetRuns, type FleetScope } from './fleet.js';
 import { createCachedArtifactReader } from './artifact-cache.js';
 import { DEFAULT_TOOLS, findLastDispatch, planDispatch, wantsTreeMutation } from './dispatch-plan.js';
-import { acquireVerifier, withWriters } from './checkout-barrier.js';
+import { acquireVerifier, checkout, withWriters } from './checkout-barrier.js';
 import {
   buildHunkPatch,
   loadPatchState,
@@ -192,7 +192,8 @@ function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | und
     opts.builtinReadersOnly = true;
     if (spec.freshVerifier === true) opts.freshVerifier = true;
   }
-  if (spec.projectProfile) opts.projectProfile = true;
+  // Persist negative provenance too, so a user persona is distinct from a legacy unknown.
+  opts.projectProfile = spec.projectProfile === true;
   if (spec.verification !== undefined) opts.verification = spec.verification;
   if (spec.fork) opts.fork = true;
   if (parentSession) opts.parentSession = parentSession;
@@ -279,6 +280,15 @@ function relativeTime(timestamp: number): string {
   return `${Math.round(hours / 24)}d ago`;
 }
 
+function formatWorktree({ worktree, storage, endedAt }: RunArtifact): string | undefined {
+  if (!worktree) return undefined;
+  const label = `worktree: ${worktree.path}`;
+  if (worktree.patchPath) return `${label} · patch: ${worktree.patchPath} (${worktree.changedFiles ?? 0} files)`;
+  if (storage?.patch === 'empty' || (storage === undefined && worktree.changedFiles === 0))
+    return `${label} · no changes`;
+  return `${label} · export ${endedAt ? 'unavailable' : 'pending'}`;
+}
+
 function formatRunLine(run: RunArtifact): string {
   const bits = [
     run.interrupted ? 'interrupted' : run.status,
@@ -291,12 +301,18 @@ function formatRunLine(run: RunArtifact): string {
 
 const readArtifactsCached = createCachedArtifactReader();
 
-function collectFleet(live: RunArtifact[], refresh = false): RunArtifact[] {
-  const stored = (refresh ? readRunArtifacts : readArtifactsCached)(artifactsRoot());
-  return mergeFleet(stored, live).map((run) => {
+function collectFleet(live: RunArtifact[], resultPrefix?: string): RunArtifact[] {
+  const root = artifactsRoot();
+  const stored = (resultPrefix ? readRunArtifacts : readArtifactsCached)(root);
+  return mergeFleet(stored, live, resultPrefix ? { root, prefix: resultPrefix } : undefined).map((run) => {
     // A checkout reservation is already cancellable, before the runtime starts.
     if (run.interrupted && cancellables.has(run.runId))
-      return { ...run, status: 'queued', endedAt: undefined, interrupted: undefined };
+      return {
+        ...run,
+        status: run.status === 'running' ? 'running' : 'queued',
+        endedAt: undefined,
+        interrupted: undefined,
+      };
     return run;
   });
 }
@@ -854,15 +870,24 @@ async function collectPatches(pi: ExtensionAPI, cwd: string, state: PatchState):
     }
   }
   if (files.length === 0) return [];
-  const candidates = selectPendingPatches(files, readRunArtifacts(root), state.decisions);
+  const candidates = selectPendingPatches(files, readRunArtifacts(root, { recovery: false }), state.decisions);
   const entries = await mapLimit(candidates, PATCH_CHECK_CONCURRENCY, async ({ runId, patchPath, run }) => {
     let diff: Buffer;
     try {
+      const owner = run.worktree?.repoRoot;
+      if (
+        owner !== undefined &&
+        (!path.isAbsolute(owner) || fs.realpathSync(owner) !== cwd || !fs.existsSync(path.join(cwd, '.git')))
+      )
+        return undefined;
       diff = fs.readFileSync(patchPath);
     } catch {
       return undefined;
     }
     const digest = createHash('sha256').update(diff).digest('hex');
+    // A checked export cannot silently become an unchecked one after replacement.
+    if (run.verification && (run.verification.inputSha256 !== digest || run.verification.exportSha256 !== digest))
+      return undefined;
     const decisionKey = `${patchPath}#${digest}`;
     if (state.decisions[decisionKey]) return undefined;
     const parsed = parseUnifiedDiff(diff.toString('utf8'));
@@ -874,7 +899,7 @@ async function collectPatches(pi: ExtensionAPI, cwd: string, state: PatchState):
       decisionKey,
       parsed,
       stamp,
-      coverage: run.verification?.exportSha256 === digest ? sanitizeTerminalLabel(runEvidence(run)) : 'unverified',
+      coverage: run.verification ? sanitizeTerminalLabel(runEvidence(run)) : 'unverified',
       promptPreview: run.promptPreview,
       agent: run.agent,
       changedFiles: run.worktree?.changedFiles ?? parsed.files.length,
@@ -1520,8 +1545,12 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     ctx.isProjectTrusted?.() === true &&
     pi.getActiveTools().includes('bash') &&
     pi.getAllTools().some((t) => t.name === 'bash' && t.sourceInfo.source === 'builtin');
-  const authorizeLaunch = (opts?: ManagedOptions) =>
-    !opts?.projectProfile || (parentCtx?.isProjectTrusted?.() === true && opts.cwd === parentCtx.cwd);
+  const authorizeLaunch = (opts?: ManagedOptions) => {
+    // Legacy profiles were flattened into spawn options without recording their source.
+    if (!opts || opts.projectProfile === false) return true;
+    if (opts.projectProfile === undefined && !opts.agent && !opts.systemPrompt && !opts.skillPaths?.length) return true;
+    return parentCtx?.isProjectTrusted?.() === true && opts.cwd === parentCtx.cwd;
+  };
   const runtime = createSubagentRuntime({
     authorizeLaunch,
     namespace: 'subagents',
@@ -1558,7 +1587,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     }
     return merged.spec;
   };
-  // GC old artifacts (7d retention, incl. worktrees + patches) and reap
+  // Expire old artifacts without surviving worktrees and reap
   // ghost 'running' records left by dead host processes. Once per process.
   sweepRunArtifactsOnce(artifactsRoot());
 
@@ -1582,7 +1611,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     // or reloading cut off, from their transcripts, as background runs.
     const sessionFile = statusParentSession;
     if (!sessionFile) return;
-    const interrupted = readRunArtifacts(artifactsRoot()).filter((run) => {
+    const interrupted = readRunArtifacts(artifactsRoot(), { recovery: false }).filter((run) => {
       if (run.namespace !== runtime.namespace || !run.interrupted || run.ownerSession !== sessionFile) return false;
       if (!authorizeLaunch(run.resume)) {
         ctx.ui.notify(`Cannot resume ${run.runId.slice(0, 8)}: original project profile is not trusted.`, 'warning');
@@ -2056,7 +2085,10 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const all = collectFleet(runtime.listRuns() as RunArtifact[], params.action === 'result');
+      const all = collectFleet(
+        runtime.listRuns() as RunArtifact[],
+        params.action === 'result' ? params.runId : undefined,
+      );
       if (params.action === 'list') {
         const scope = (params.scope ?? 'current') as FleetScope;
         const runs = scopeFleetRuns(all, scope, ctx.sessionManager.getSessionFile());
@@ -2103,9 +2135,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         run.endedAt && run.storage
           ? `storage: report ${run.storage.report}, transcript ${run.storage.transcript}${run.storage.patch ? ', patch ' + run.storage.patch : ''}`
           : undefined,
-        run.worktree
-          ? `worktree: ${run.worktree.path}${run.worktree.patchPath ? ` · patch: ${run.worktree.patchPath} (${run.worktree.changedFiles ?? 0} files)` : run.storage?.patch === 'empty' ? ' · no changes' : run.endedAt ? ' · export unavailable' : ' · export pending'}`
-          : undefined,
+        formatWorktree(run),
         run.sessionFile ? `session: ${run.sessionFile} (pi /resume, /tree, --fork)` : undefined,
         run.transcript && run.transcript.length > 0
           ? `transcript (last ${run.transcript.length}): ${run.transcript.map((t) => (t.kind === 'tool' ? `⚙${t.label}` : t.label)).join(' → ')}`
@@ -2215,7 +2245,9 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
   pi.registerCommand('patches', {
     description: 'Staging area for worktree-subagent patches: pre-flight, apply, apply a hunk, or discard',
     handler: async (_args, ctx) => {
-      let pending = await collectPatches(pi, ctx.cwd, loadPatchState(patchesStateDir()));
+      // Git silently skips paths outside its invocation directory.
+      const root = checkout(ctx.cwd);
+      let pending = await collectPatches(pi, root, loadPatchState(patchesStateDir()));
       // Re-read after the (slow) pre-flight: another pi process may have decided some meanwhile.
       const state = loadPatchState(patchesStateDir());
       pending = pending.filter((p) => !state.decisions[p.patchPath] && !state.decisions[p.decisionKey]);
@@ -2246,7 +2278,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
             theme,
             tui,
             pi,
-            ctx.cwd,
+            root,
             lifetime.signal,
             (m, t) => ctx.ui.notify(m, t),
             () => done(undefined),

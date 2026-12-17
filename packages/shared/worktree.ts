@@ -165,6 +165,7 @@ export function removeCleanWorktree(wt: Partial<Worktree> & { path: string; repo
     }
     if (
       !verifyWorktree(wt) ||
+      local('rev-parse', 'HEAD') !== wt.baseCommit ||
       !git(['-C', wt.repoRoot, '-c', 'core.fsmonitor=false', 'worktree', 'remove', wt.path]).ok
     )
       return false;
@@ -187,7 +188,11 @@ function linkedTo(checkout: string, commonDir: string): boolean {
 }
 
 /** Create a detached checkout of the exact commit resolved before worktree add. */
-export function addWorktree(repoRoot: string, runId: string): Worktree | { error: string } {
+export function addWorktree(
+  repoRoot: string,
+  runId: string,
+  { legacyPathLookup = true }: { legacyPathLookup?: boolean } = {},
+): Worktree | { error: string } {
   const root = subagentsDir('worktrees') ?? path.join(agentDir(), 'subagent-worktrees');
   try {
     if (!runId || path.basename(runId) !== runId || runId === '.' || runId === '..')
@@ -223,7 +228,8 @@ export function addWorktree(repoRoot: string, runId: string): Worktree | { error
       throw err;
     }
     const wt = { path: wtPath, baseCommit, identity };
-    created.set(wtPath, structuredClone(wt));
+    if (legacyPathLookup) created.set(wtPath, structuredClone(wt));
+    else created.delete(wtPath);
     return wt;
   } catch (err) {
     return { error: errorMessage(err) };
@@ -253,12 +259,28 @@ function digest(file: string, gitBlob?: string): string {
   }
 }
 
-export function matchesPatch(file: string, expected: string) {
+export function matchesFileDigest(file: string, expected: string) {
   try {
     return fs.lstatSync(file).isFile() && digest(file) === expected;
   } catch {
     return false;
   }
+}
+
+// A separate git directory also leaves a .git file. Require a matching path
+// and URL in the .gitmodules blob actually included in the export.
+function submodulePaths(local: (...args: string[]) => string): Set<string> {
+  const paths = new Set<string>();
+  if (!local('ls-files', '--', '.gitmodules')) return paths;
+  const config = new Map<string, string>();
+  for (const item of local('config', '--blob', ':.gitmodules', '--null', '--list').split('\0')) {
+    const split = item.indexOf('\n');
+    if (split > 0) config.set(item.slice(0, split), item.slice(split + 1));
+  }
+  for (const [key, value] of config) {
+    if (/^submodule\..+\.path$/s.test(key) && config.get(key.replace(/\.path$/, '.url'))?.trim()) paths.add(value);
+  }
+  return paths;
 }
 
 /** Use a disposable index AND object store, including for read-only comparisons. */
@@ -286,7 +308,11 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     if (fs.existsSync(index)) {
       fs.copyFileSync(index, env.GIT_INDEX_FILE);
       // Resolve conflict stages from the working files only in our disposable index.
-      if (local('ls-files', '--unmerged', '-z')) local('add', '-u', '--', '.');
+      const conflicts = new Set<string>();
+      for (const entry of local('ls-files', '--unmerged', '-z').split('\0')) {
+        if (entry) conflicts.add(entry.slice(entry.indexOf('\t') + 1));
+      }
+      if (conflicts.size) local('--literal-pathspecs', 'add', '-u', '--', ...conflicts);
       tree = local('write-tree');
       fs.unlinkSync(env.GIT_INDEX_FILE);
     }
@@ -297,10 +323,15 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     const raw = local('diff', '--cached', '--raw', '-z', '--no-renames', '--ignore-submodules=none', base, '--').split(
       '\0',
     );
+    const exported = new Set<string>();
+    let modules: Set<string> | undefined;
     for (let i = 0; i < raw.length - 1; i += 2) {
+      const file = raw[i + 1]!;
+      if (file.includes('\ufffd')) throw new Error('Cannot verify Git path encoding');
+      exported.add(file);
       if (!/^:(?!160000 )\d+ 160000 /.test(raw[i]!)) continue;
-      const nested = path.join(root, raw[i + 1]!);
-      if (!fs.lstatSync(path.join(nested, '.git'), { throwIfNoEntry: false })?.isFile()) {
+      modules ??= submodulePaths(local);
+      if (!modules.has(file) || !fs.lstatSync(path.join(root, file, '.git'), { throwIfNoEntry: false })?.isFile()) {
         throw new Error('Cannot export an embedded nested repository');
       }
     }
@@ -318,10 +349,34 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     ];
     const status = local(...diff, '--name-status', base, '--').replace(/^([A-Z])\t/gm, '$1  ');
     const changedFiles = status ? status.split('\n').length : 0;
-    if (!changedFiles && tree !== 'HEAD' && tree !== local('rev-parse', `${base}^{tree}`)) {
-      throw new Error('Index-only changes require manual recovery');
+    // A later working version wins for partially staged paths. A path that
+    // returned to the base, however, would disappear from the patch entirely.
+    if (tree !== 'HEAD') {
+      const staged = local(
+        'diff-tree',
+        '-r',
+        '--name-only',
+        '-z',
+        '--no-renames',
+        '--ignore-submodules=none',
+        base,
+        tree,
+        '--',
+      );
+      if (staged.split('\0').some((file) => file && !exported.has(file)))
+        throw new Error('Index-only changes require manual recovery');
     }
-    local(...diff, '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/', `--output=${output}`, base, '--');
+    local(
+      ...diff,
+      '--unified=3',
+      '--binary',
+      '--full-index',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
+      `--output=${output}`,
+      base,
+      '--',
+    );
     if ((fs.statSync(output).size === 0) !== (changedFiles === 0)) throw new Error('Incomplete Git patch');
     if (changedFiles) {
       // A short --output write can exit 0, even leaving an applicable prefix.
@@ -413,16 +468,27 @@ export interface Verification {
   recoveryPath?: string;
 }
 
+// Probe without invoking a shell or evaluating any of the command before authorization.
+const bashBuiltins = new Set(
+  `. : [ alias bg bind break builtin caller cd command compgen complete compopt continue
+  declare dirs disown echo enable eval exec exit export false fc fg getopts hash help history jobs kill let local
+  logout mapfile popd printf pushd pwd read readarray readonly return set shift shopt source suspend test times
+  trap true type typeset ulimit umask unalias unset wait`.split(/\s+/),
+);
+
 /** Fail closed on ordinary prose accidentally passed as a command. This is not authorization. */
 function commandStart(root: string, command: string): boolean {
   let rest = command.trimStart();
   // Strip leading NAME=value words only for the executable probe. Bash gets the original command.
   const assignment = /^[a-zA-Z_]\w*=(?:[^\s'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*\s+/u;
   for (let prefix; (prefix = assignment.exec(rest));) rest = rest.slice(prefix[0].length);
-  const match = rest.match(/^(?:\(\s*)?(?:"([^"]+)"|'([^']+)'|([\w./:+-]+))(?=\s|$|[);&|])/u);
+  if (/^\[\[\s/.test(rest) || rest.startsWith('((')) return true;
+  if (/^if\s/.test(rest)) return /[;\n]\s*then\b/.test(rest);
+  if (/^(?:while|until|for|select)\s/.test(rest)) return /[;\n]\s*do\b/.test(rest);
+  const match = rest.match(/^(?:\(\s*)?(?:"([^"]+)"|'([^']+)'|([\w./:+-]+|\[))(?=\s|$|[);&|])/u);
   const first = match?.[1] ?? match?.[2] ?? match?.[3];
   if (!first) return false;
-  if ([':', 'cd', 'echo', 'exit', 'false', 'printf', 'set', 'test', 'true'].includes(first)) return true;
+  if (bashBuiltins.has(first)) return true;
   const dirs = first.includes('/') ? [root] : (process.env.PATH ?? '').split(path.delimiter);
   return dirs.some((dir) => {
     try {

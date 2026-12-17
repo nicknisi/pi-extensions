@@ -78,15 +78,14 @@ export type ChildContract = ReturnType<typeof childContract>;
 
 // message_end fires before persistence. Count this attempt's replies and verify
 // the entire native transcript: a valid suffix alone cannot establish continuity.
-export function transcriptSaved(
-  file: string,
+export function transcriptCheckpoint(
   manager: SessionManager,
   start: number,
   messages: readonly { role: string }[],
-): boolean {
+): string | undefined {
   try {
     const header = manager.getHeader();
-    if (!header) return false;
+    if (!header) return;
     const entries = manager.getEntries();
     const replies = messages.filter((m) => m.role === 'assistant');
     if (
@@ -94,23 +93,12 @@ export function transcriptSaved(
       entries.slice(start).filter((e) => e.type === 'message' && e.message.role === 'assistant').length !==
         replies.length
     )
-      return false;
-    const fd = fs.openSync(file, 'r');
-    try {
-      let end = fs.fstatSync(fd).size;
-      for (let i = entries.length - 1; i >= -1; i--) {
-        const expected = Buffer.from(JSON.stringify(i === -1 ? header : entries[i]) + '\n');
-        end -= expected.length;
-        if (end < 0) return false;
-        const bytes = Buffer.allocUnsafe(expected.length);
-        if (fs.readSync(fd, bytes, 0, bytes.length, end) !== bytes.length || !bytes.equals(expected)) return false;
-      }
-      return end === 0;
-    } finally {
-      fs.closeSync(fd);
-    }
+      return;
+    const hash = createHash('sha256').update(JSON.stringify(header) + '\n');
+    for (const entry of entries) hash.update(JSON.stringify(entry) + '\n');
+    return hash.digest('hex');
   } catch {
-    return false;
+    return undefined;
   }
 }
 

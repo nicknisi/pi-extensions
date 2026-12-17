@@ -148,6 +148,7 @@ describe('sweepRunArtifacts', () => {
     const backup = patch + '.' + createHash('sha256').update('recover').digest('hex') + '.input';
     const unrelated = [patch + '.garbage.input', backup + '.copy', backup.replace('retry.', 'other.')];
     for (const f of [backup, ...unrelated]) fs.writeFileSync(f, 'recover');
+    expect(readRunArtifacts(root, { recovery: false })[0]?.recoveryPatches).toBeUndefined();
     expect(readRunArtifacts(root)[0]).toMatchObject({ recoveryPatches: [backup] });
     expect(sweepRunArtifacts(root).deleted).toBe(1);
     expect(fs.existsSync(backup)).toBe(false);
@@ -260,6 +261,30 @@ describe('sweepRunArtifacts', () => {
       expect(fs.readFileSync(work, 'utf8')).toBe('not exported');
     } finally {
       removeWorktree(repo, added.path);
+    }
+  });
+
+  it.each(['completed', 'failed'] as const)('does not erase unexported changes on a stale %s checkout', (status) => {
+    const root = tmpRoot(),
+      repo = gitRepo();
+    const wt = addWorktree(repo, 'retained-' + path.basename(root));
+    if ('error' in wt) throw new Error(wt.error);
+    try {
+      const file = writeArtifact(root, 'workers', {
+        runId: 'keep',
+        status,
+        endedAt: 1,
+        interrupted: status === 'failed',
+        worktree: { ...wt, repoRoot: repo },
+        storage: { report: 'saved', transcript: 'disabled', patch: 'empty' },
+      });
+      const extra = path.join(wt.path, 'late');
+      fs.writeFileSync(extra, 'only surviving copy');
+      expect(sweepRunArtifacts(root).deleted).toBe(0);
+      expect(fs.existsSync(file)).toBe(true);
+      expect(fs.readFileSync(extra, 'utf8')).toBe('only surviving copy');
+    } finally {
+      removeWorktree(repo, wt.path);
     }
   });
 

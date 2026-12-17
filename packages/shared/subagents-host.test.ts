@@ -532,11 +532,13 @@ describe('durable runs', () => {
       const file = path.join(artifactsDir, 'retry', first.runId + '.json');
       const tmp = file + '.' + process.pid + '.tmp';
       const original = fs.readFileSync(file);
+      await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(run.startedAt));
       fs.mkdirSync(tmp);
       expect(await runtime.resumeDetached(run).done).toMatchObject({ ok: false, storage: { report: 'unavailable' } });
       expect(fs.readFileSync(file)).toEqual(original);
       fs.rmdirSync(tmp);
-      const retry = runtime.resumeDetached(run);
+      expect(runtime.listRuns()[0]?.startedAt).toBe(run.startedAt);
+      const retry = runtime.resumeDetached(runtime.listRuns()[0]!);
       const live = runtime.listRuns();
       const result = await retry.done;
       expect(result).toMatchObject({ ok: false, kind: 'aborted', error: 'Turn budget exceeded (1)' });
@@ -952,6 +954,112 @@ describe('durable runs', () => {
     expect(stub.requests).toHaveLength(1);
   });
 
+  it.each(['truncate', 'remove', 'replace'])('refuses a changed transcript before inference: %s', async (mode) => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'changed',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const stop = new AbortController();
+    await runtime.spawn({
+      prompt: 'first',
+      tools: [],
+      cwd: repo,
+      parentSession: path.join(repo, 'p.jsonl'),
+      signal: stop.signal,
+      onUsage: () => stop.abort(HOST_EXIT),
+    });
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    const file = saved.sessionFile!;
+    const original = fs.readFileSync(file, 'utf8');
+    const lines = original.trimEnd().split('\n');
+    const corrupt =
+      mode === 'truncate'
+        ? lines[0] + '\n'
+        : mode === 'remove'
+          ? lines.filter((l) => JSON.parse(l).message?.role !== 'user').join('\n') + '\n'
+          : original.replace('first', 'other');
+    expect(corrupt).not.toEqual(original);
+    fs.writeFileSync(file, corrupt);
+    expect(await runtime.resumeDetached(saved).done).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/transcript/i),
+    });
+    expect(stub.requests).toHaveLength(1);
+    expect(fs.readFileSync(file, 'utf8')).toBe(corrupt);
+    fs.writeFileSync(file, original);
+    expect(await runtime.resumeDetached(readRunArtifacts(artifactsDir)[0]!).done).toMatchObject({ ok: true });
+  });
+
+  it('does not automatically restart a fresh child cancelled behind a blocked slot', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'fresh-queue',
+      maxConcurrent: 1,
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    stub.hold = () => gate;
+    const blocker = runtime.spawn({ prompt: 'hold', tools: [], cwd: repo });
+    try {
+      await vi.waitFor(() => expect(stub.requests).toHaveLength(1));
+      const cancel = new AbortController();
+      const queued = runtime.spawnDetached({
+        prompt: 'queued',
+        tools: [],
+        cwd: repo,
+        parentSession: path.join(repo, 'parent'),
+        signal: cancel.signal,
+      });
+      cancel.abort();
+      await vi.waitFor(() =>
+        expect(readRunArtifacts(artifactsDir).find((r) => r.runId === queued.runId)?.status).toBe('aborted'),
+      );
+      expect(await queued.done).toMatchObject({ ok: false, kind: 'aborted' });
+      expect(stub.requests).toHaveLength(1);
+    } finally {
+      release();
+      await blocker;
+    }
+  });
+
+  it('keeps a failed cancellation write from reactivating the interrupted record', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const make = () =>
+      createSubagentRuntime({
+        namespace: 'cancel-save',
+        artifactsDir,
+        parent: () => ({ modelRegistry: registry, model }),
+      });
+    const runtime = make();
+    await runtime.spawn({
+      prompt: 'cancel',
+      cwd: repo,
+      tools: [],
+      parentSession: path.join(repo, 'p'),
+      signal: AbortSignal.abort(HOST_EXIT),
+    });
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    expect(saved.interrupted).toBe(true);
+    const tmp = path.join(artifactsDir, saved.namespace, saved.runId + '.json.' + process.pid + '.tmp');
+    fs.mkdirSync(tmp);
+    const stopped = await runtime.resumeDetached(saved, { signal: AbortSignal.abort() }).done;
+    fs.rmdirSync(tmp);
+    expect(stopped).toMatchObject({ ok: false, kind: 'aborted', storage: { report: 'unavailable' } });
+    expect(runtime.listRuns()[0]?.interrupted).toBeFalsy();
+    expect(readRunArtifacts(artifactsDir).some((r) => r.interrupted)).toBe(false);
+    expect(await make().resumeDetached(saved).done).toMatchObject({ ok: false });
+    expect(stub.requests).toHaveLength(0);
+  });
+
   it('does not start a resume if the admitted state cannot be stored', async () => {
     const { registry, model } = await parentRegistry();
     const artifactsDir = path.join(agentDir, 'runs');
@@ -1204,6 +1312,56 @@ describe('durable runs', () => {
       await result;
     }
   });
+
+  it.each([true, false])(
+    'only reaps a running transcript as resumable when it is complete (dropped append=%s)',
+    async (drop) => {
+      const { registry, model } = await parentRegistry();
+      const artifactsDir = path.join(agentDir, 'runs');
+      const runtime = createSubagentRuntime({
+        namespace: 'crash-during-turn',
+        artifactsDir,
+        parent: () => ({ modelRegistry: registry, model }),
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      stub.hold = () => (stub.requests.length > 1 ? gate : Promise.resolve());
+      const write = SessionManager.prototype._persist;
+      if (drop)
+        vi.spyOn(SessionManager.prototype, '_persist').mockImplementation(function (this: SessionManager, entry) {
+          if (entry.type === 'message' && entry.message.role === 'toolResult') return;
+          write.call(this, entry);
+        });
+      const job = runtime.spawn({
+        prompt: 'write',
+        tools: ['write'],
+        cwd: repo,
+        parentSession: path.join(repo, 'parent'),
+      });
+      try {
+        await vi.waitFor(() => expect(stub.requests).toHaveLength(2));
+        const snapshot = readRunArtifacts(artifactsDir)[0]!;
+        const copy = path.join(agentDir, 'dead');
+        fs.mkdirSync(path.join(copy, snapshot.namespace), { recursive: true });
+        fs.writeFileSync(
+          path.join(copy, snapshot.namespace, snapshot.runId + '.json'),
+          JSON.stringify({ ...snapshot, hostPid: 999999999 }),
+        );
+        expect(sweepRunArtifacts(copy).reaped).toBe(1);
+        const saved = readRunArtifacts(copy)[0]!;
+        expect(Boolean(saved.interrupted)).toBe(!drop);
+        if (drop) {
+          expect(saved.resume).toBeUndefined();
+          expect(saved.error).toMatch(/transcript/);
+        }
+      } finally {
+        release();
+        await job;
+      }
+    },
+  );
 
   it('does not auto-resume a child whose host disappeared during a running check', { timeout: 30000 }, async () => {
     const { registry, model } = await parentRegistry();

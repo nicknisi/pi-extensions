@@ -35,6 +35,12 @@ describe('selectPendingPatches', () => {
       ...(['not-run', 'cancelled'] as const).map((outcome) => ({
         verification: { baseCommit: 'base', outcome, verdict: 'unverified' as const },
       })),
+      ...(['not-run', 'cancelled', 'denied', 'failed', 'timed-out'] as const).map((outcome) => ({
+        verification: { baseCommit: 'base', outcome, verdict: 'same-patch' as const },
+      })),
+      ...(['unverified', 'recheck-required'] as const).map((verdict) => ({
+        verification: { baseCommit: 'base', outcome: 'passed' as const, verdict },
+      })),
     ]) {
       const runs = [{ ...artifact('run'), ...state }];
       expect(selectPendingPatches([{ runId: 'run', patchPath: '/subagents/run.patch' }], runs, {})).toEqual([]);

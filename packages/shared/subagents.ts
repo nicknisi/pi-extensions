@@ -30,7 +30,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { subagentsDir } from './subagents-dir.js';
-import { childContract, claimRun, stageTranscript, transcriptSaved, type ChildContract } from './child-resume.js';
+import { childContract, claimRun, stageTranscript, transcriptCheckpoint, type ChildContract } from './child-resume.js';
 import {
   addWorktree,
   captureHandoff,
@@ -39,7 +39,7 @@ import {
   removeWorktree,
   verifyWorktree,
   removeCleanWorktree,
-  matchesPatch,
+  matchesFileDigest,
   type Worktree,
   type Verification,
 } from './worktree.js';
@@ -326,6 +326,8 @@ export interface RunRecord {
    * — the fleet/registry still read the .json artifact.
    */
   sessionFile?: string | undefined;
+  /** Digest of a complete native session, never a prefix or an unflushed turn. */
+  transcriptSha256?: string | undefined;
   storage?: RunStorage | undefined;
   verification?: Verification | undefined;
   /** Persisted before a verifier can start and cleared only on normal settlement. */
@@ -367,7 +369,7 @@ const MAX_ARTIFACT_FILES_READ = 500;
 const MAX_TRANSCRIPT_ENTRIES = 20;
 /** Attempts at a schema-valid final message (the first answer plus in-session corrections). */
 const SCHEMA_ATTEMPTS = 5;
-/** Persisted artifacts (and their worktrees) are GC'd after this age. */
+/** Expire artifacts after this age once their checkout is gone. */
 export const ARTIFACT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 // ── Process-wide child budget ─────────────────────────────────────────────
@@ -622,7 +624,7 @@ function recoveryFiles(dir: string, files: fs.Dirent[]) {
  * visible here, which is what a fleet view needs given pi's per-extension
  * module isolation. Defensive against partial/garbage files.
  */
-export function readRunArtifacts(rootDir: string): RunArtifact[] {
+export function readRunArtifacts(rootDir: string, { recovery = true }: { recovery?: boolean } = {}): RunArtifact[] {
   const out: RunArtifact[] = [];
   let namespaces: fs.Dirent[];
   try {
@@ -655,12 +657,18 @@ export function readRunArtifacts(rootDir: string): RunArtifact[] {
           typeof parsed.status === 'string' &&
           typeof parsed.promptPreview === 'string'
         ) {
+          delete parsed.recoveryPatches;
+          if (!recovery) {
+            if (parsed.verification?.recoveryPath) delete parsed.verification.recoveryPath;
+            out.push(parsed as RunArtifact);
+            continue;
+          }
           const patch = path.join(dir, parsed.runId + '.patch');
           const paths = (backups.get(file.name) ?? []).filter((f) =>
-            matchesPatch(f, f.slice(patch.length + 1, -'.input'.length)),
+            matchesFileDigest(f, f.slice(patch.length + 1, -'.input'.length)),
           );
           const input = parsed.verification?.inputSha256;
-          if (input && !parsed.verification.exportSha256 && matchesPatch(patch, input)) paths.push(patch);
+          if (input && !parsed.verification.exportSha256 && matchesFileDigest(patch, input)) paths.push(patch);
           else if (
             parsed.storage?.patch === 'saved' &&
             parsed.status === 'aborted' &&
@@ -670,7 +678,6 @@ export function readRunArtifacts(rootDir: string): RunArtifact[] {
           if (parsed.verification?.recoveryPath && !paths.includes(parsed.verification.recoveryPath))
             delete parsed.verification.recoveryPath;
           if (paths.length) parsed.recoveryPatches = paths;
-          else delete parsed.recoveryPatches;
           out.push(parsed as RunArtifact);
         }
       } catch {
@@ -699,8 +706,8 @@ function writeArtifact(file: string, record: RunArtifact): void {
 
 /**
  * One GC + reaping pass over persisted run artifacts:
- * - records older than ARTIFACT_RETENTION_MS are deleted, together with their
- *   sibling `<runId>.patch` and any recorded worktree;
+ * - records older than ARTIFACT_RETENTION_MS are deleted with their patches
+ *   once the worktree is gone;
  * - records still 'queued'/'running' whose hostPid is not this process are
  *   ghosts of a dead host (in-process children cannot outlive it) — marked
  *   'aborted' with an explanatory error so /fleet shows the truth.
@@ -768,6 +775,17 @@ export function sweepRunArtifacts(
               record.resume = undefined;
               record.error =
                 'Host exited during verification. Check for running processes and recover the checkout manually.';
+            } else if (
+              record.resume &&
+              (record.contract || record.sessionFile) &&
+              (!record.sessionFile ||
+                !record.transcriptSha256 ||
+                !matchesFileDigest(record.sessionFile, record.transcriptSha256))
+            ) {
+              record.interrupted = undefined;
+              record.resume = undefined;
+              if (record.storage) record.storage.transcript = 'unavailable';
+              record.error = 'Host exited without a verified transcript checkpoint. Recover the run manually.';
             } else if (record.resume) {
               record.interrupted = true;
               record.error += ' It resumes when its session reopens.';
@@ -784,14 +802,9 @@ export function sweepRunArtifacts(
           continue;
         }
 
-        if (record.worktree?.path && fs.lstatSync(record.worktree.path, { throwIfNoEntry: false })) {
-          // Never turn age alone into permission to erase unrecovered work.
-          if (record.status === 'aborted' || record.storage?.patch === 'unavailable' || record.verificationPending)
-            continue;
-          if (record.worktree.identity && verifyWorktree(record.worktree)) {
-            removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
-          } else continue;
-        }
+        // Startup has no current project authorization, and a saved export
+        // cannot establish that the checkout still contains the same bytes.
+        if (record.worktree?.path && fs.lstatSync(record.worktree.path, { throwIfNoEntry: false })) continue;
         for (const backup of backups.get(file.name) ?? []) fs.rmSync(backup, { force: true });
         fs.rmSync(filePath.replace(/\.json$/, '.patch'), { force: true });
         fs.rmSync(filePath, { force: true });
@@ -1102,6 +1115,16 @@ export function createSubagentRuntime(options: {
       writeArtifact(file, artifact);
     } catch {
       record.storage.report = 'unavailable';
+      // An older queued/interrupted receipt must not resurrect an explicit
+      // cancellation. Quarantine it without needing space for another JSON file.
+      if (record.status === 'aborted' && !record.interrupted && record.resume) {
+        try {
+          fs.renameSync(file, file + '.cancelled');
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+            warnStorage('Could not persist cancellation. Check the run record before reopening this session: ' + file);
+        }
+      }
     }
   }
 
@@ -1138,7 +1161,7 @@ export function createSubagentRuntime(options: {
   }
 
   function cancelWaiting(record: RunRecord, signal: AbortSignal): SpawnResult {
-    const interrupted = signal.reason === HOST_EXIT;
+    const interrupted = record.resume !== undefined && signal.reason === HOST_EXIT;
     const stopped = fail(record.runId, 'aborted', interrupted ? INTERRUPTED_ERROR : 'Aborted by caller', Date.now());
     record.status = 'aborted';
     record.interrupted = interrupted || undefined;
@@ -1157,7 +1180,11 @@ export function createSubagentRuntime(options: {
       record.verification = undefined;
       if (record.storage) record.storage.patch = handoff.error ? 'unavailable' : handoff.patchPath ? 'saved' : 'empty';
     }
-    if (artifactsDir) writeArtifact(path.join(artifactsDir, namespace, `${record.runId}.json`), record);
+    record.storage ??= {
+      report: artifactsDir ? 'unavailable' : 'disabled',
+      transcript: record.sessionFile ? 'saved' : 'disabled',
+    };
+    persist(record);
     rememberRun(record);
     return { ...stopped, ...(record.storage && { storage: record.storage }) };
   }
@@ -1274,18 +1301,16 @@ export function createSubagentRuntime(options: {
       transcript: resumed?.sessionFile ? 'saved' : opts.parentSession ? 'unavailable' : 'disabled',
       ...(resumed?.storage?.patch && { patch: resumed.storage.patch }),
     };
-    rememberRun(record);
     persist(record);
+    const admissionFailed = resumed && artifactsDir && record.storage.report !== 'saved';
+    rememberRun(admissionFailed ? resumed : record);
     const warnings = [];
     if (record.storage.report === 'unavailable')
       warnings.push('Run storage unavailable; reports and patches may not be saved.');
     if (!opts.parentSession) warnings.push('No persistent parent session; child transcript will not be saved.');
     if (warnings.length) warnStorage(warnings.join(' '));
-    if (resumed && artifactsDir && record.storage.report !== 'saved') {
-      const error = 'Cannot record exclusive resume; saved run left intact.';
-      const result = fail(runId, 'crashed', error, startedAt);
-      markFailed(record, result);
-      record.interrupted = true;
+    if (admissionFailed) {
+      const result = fail(runId, 'crashed', 'Cannot record exclusive resume; saved run left intact.', startedAt);
       return { ...result, storage: record.storage };
     }
 
@@ -1347,9 +1372,8 @@ export function createSubagentRuntime(options: {
       }
     }
 
-    // A cancelled resume must consume its interrupted state even when other
-    // children never free a slot. Keep the lease through both queues.
-    const waiting = resumed ? opts.signal : undefined;
+    // Cancellation must settle queued artifacts even if no slot is ever freed.
+    const waiting = opts.signal;
     let local = false;
     let global = false;
     try {
@@ -1390,7 +1414,7 @@ export function createSubagentRuntime(options: {
     forkSnapshot?: { leafId: string | null; entries: SessionEntry[] },
     check?: { command: string; authorized: () => boolean },
   ): Promise<SpawnResult> {
-    if (resumed && opts.signal?.aborted) return cancelWaiting(record, opts.signal);
+    if (opts.signal?.aborted) return cancelWaiting(record, opts.signal);
     if (!authorized(opts))
       return failRun(record, fail(runId, 'crashed', 'Child launch is no longer authorized', startedAt));
     // Before any worktree exists, so a failed import leaves nothing to clean up.
@@ -1430,10 +1454,7 @@ export function createSubagentRuntime(options: {
           'Cannot resume: isolated checkout identity or Git registration changed.',
           startedAt,
         );
-        markFailed(record, result);
-        record.interrupted = true;
-        persist(record);
-        return { ...result, ...(record.storage && { storage: record.storage }) };
+        return failRun(record, result);
       }
       cwd = record.worktree.path;
     } else if (opts.worktree) {
@@ -1444,7 +1465,7 @@ export function createSubagentRuntime(options: {
           fail(runId, 'crashed', `worktree requested but ${cwd} is not inside a git repository`, startedAt),
         );
       }
-      const added = addWorktree(repoRoot, runId);
+      const added = addWorktree(repoRoot, runId, { legacyPathLookup: false });
       if ('error' in added) {
         return failRun(record, fail(runId, 'crashed', `worktree setup failed: ${added.error}`, startedAt));
       }
@@ -1620,6 +1641,8 @@ export function createSubagentRuntime(options: {
       if (resumeFile) {
         if (!record.contract) throw new Error('Saved child has no runtime contract; start a fresh task instead.');
         staged = stageTranscript(resumeFile, warnStorage);
+        if (!record.transcriptSha256 || !matchesFileDigest(staged.file, record.transcriptSha256))
+          throw new Error('Saved child transcript changed or lacks a checkpoint; recover manually.');
         sessionManager = sdk.SessionManager.open(staged.file);
       } else if (opts.fork) {
         const memoryFork = (error?: unknown) => {
@@ -1846,6 +1869,8 @@ export function createSubagentRuntime(options: {
           addModelUsage(modelUsage, 'subagent', usageNote, event.message);
           if (event.message.role === 'assistant') {
             record.usage = { ...liveUsage };
+            // A tool can run before the SDK persists its call or result.
+            record.transcriptSha256 = undefined;
             if (opts.parentSession !== undefined) record.sessionFile ??= sessionManager.getSessionFile();
             persist(record);
             try {
@@ -1930,6 +1955,11 @@ export function createSubagentRuntime(options: {
           rejected = error instanceof Error ? error.message : String(error);
           throw error;
         }
+      }
+      if (!firstRequest && record.resume && record.sessionFile) {
+        // Record what should have flushed, not what happens to be on disk.
+        record.transcriptSha256 = transcriptCheckpoint(sessionManager, previousEntries, ownMessages);
+        persist(record);
       }
       firstRequest = false;
       return prepare?.(request, signal);
@@ -2077,13 +2107,13 @@ export function createSubagentRuntime(options: {
     const sessionFile = resumeFile ?? (opts.parentSession !== undefined ? sessionManager.getSessionFile() : undefined);
     record.sessionFile = sessionFile && fs.existsSync(sessionFile) ? sessionFile : undefined;
     if (record.storage && opts.parentSession) {
-      const saved =
-        record.sessionFile &&
-        (staged || !prompted
-          ? !!resumeFile
-          : transcriptSaved(record.sessionFile, sessionManager, previousEntries, ownMessages));
-      record.storage.transcript = saved ? 'saved' : 'unavailable';
-      if (!saved && interrupted && !firstRequest) {
+      if (!staged && prompted) {
+        const expected = transcriptCheckpoint(sessionManager, previousEntries, ownMessages);
+        record.transcriptSha256 =
+          expected && record.sessionFile && matchesFileDigest(record.sessionFile, expected) ? expected : undefined;
+      }
+      record.storage.transcript = record.transcriptSha256 ? 'saved' : 'unavailable';
+      if (!record.transcriptSha256 && interrupted && !firstRequest) {
         // An incomplete transcript cannot tell us which tools already ran.
         record.resume = undefined;
         interrupted = false;

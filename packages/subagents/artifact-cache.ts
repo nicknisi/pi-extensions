@@ -37,7 +37,7 @@ export interface ArtifactReaderOptions {
 }
 
 export function createCachedArtifactReader({
-  read = readRunArtifacts,
+  read = (root) => readRunArtifacts(root, { recovery: false }),
   maxAgeMs = 30_000,
   now = Date.now,
 }: ArtifactReaderOptions = {}): (root: string) => RunArtifact[] {

@@ -140,7 +140,7 @@ export function parseAgentProfile(content: string, filePath: string, scope: Agen
     const block = lists.get(key);
     if (block && block.length > 0) return block;
     const scalar = scalars.get(key);
-    if (scalar) return splitList(scalar);
+    if (scalar !== undefined) return splitList(scalar);
     if (block) return []; // explicit empty block
     return undefined;
   };

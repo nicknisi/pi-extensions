@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -245,7 +246,11 @@ describe('profile trust and admission', () => {
         undefined,
         ctx,
       );
-      expect(await runtime.until('audit')).toMatchObject({ systemPrompt: 'user persona', tools: ['read'] });
+      expect(await runtime.until('audit')).toMatchObject({
+        systemPrompt: 'user persona',
+        tools: ['read'],
+        projectProfile: false,
+      });
       runtime.finish('audit');
       expect((await call).content[0]!.text).toContain("unknown profile 'hidden'");
       await ext.emit('input', { text: '&reviewer inspect', source: 'user' }, ctx);
@@ -301,15 +306,43 @@ function saveRun(runId: string, fields: object) {
 }
 
 describe('handoff commands', () => {
+  it('checks and applies from the owning root only, including when opened in a subdirectory', async () => {
+    const repoRoot = fs.realpathSync(tmp());
+    const other = tmp();
+    for (const cwd of [repoRoot, other]) execFileSync('git', ['init', '-q'], { cwd });
+    const cwd = path.join(repoRoot, 'nested');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(saveRun('owned', { worktree: { path: '/wt', repoRoot } }), 'preview');
+    const ext = loadExtension();
+    ext.exec.mockResolvedValue({ code: 0, stdout: '', stderr: '', killed: false, truncated: false });
+    const ctx = fakeCtx({ cwd, hasUI: true });
+    Object.assign(ctx.ui, {
+      custom(build: (...args: unknown[]) => { handleInput(key: string): void }) {
+        build({ requestRender() {} }, { fg: (_: string, t: string) => t }, {}, vi.fn()).handleInput('\r');
+      },
+    });
+    await ext.command('patches', '', ctx);
+    await waitFor(() => ctx.notes[0]);
+    expect(ext.exec.mock.calls.map(([, args, options]) => [args[1], options?.cwd])).toEqual([
+      ['--check', repoRoot],
+      ['--3way', repoRoot],
+    ]);
+    fs.writeFileSync(path.join(subagentsRoot, 'runs', 'subagents', 'owned.patch'), 'another');
+    await ext.command('patches', '', fakeCtx({ cwd: other, hasUI: false }));
+    expect(ext.exec).toHaveBeenCalledTimes(2);
+  });
+
   it('uses the preview bytes for git even if the patch is replaced while waiting for a writer slot', async () => {
     const cwd = tmp();
     const preview = Buffer.concat([Buffer.from('diff --git a/f b/f\nGIT binary patch\n'), Buffer.from([0, 255, 128])]);
     const digest = createHash('sha256').update(preview).digest('hex');
-    const patch = saveRun('snapshot', {
-      worktree: { path: '/wt' },
-      storage: { report: 'saved', transcript: 'disabled', patch: 'saved' },
-      verification: { outcome: 'passed', verdict: 'same-patch', inputSha256: digest, exportSha256: digest },
-    });
+    const checked = (digest: string) =>
+      saveRun('snapshot', {
+        worktree: { path: '/wt' },
+        storage: { report: 'saved', transcript: 'disabled', patch: 'saved' },
+        verification: { outcome: 'passed', verdict: 'same-patch', inputSha256: digest, exportSha256: digest },
+      });
+    const patch = checked(digest);
     fs.writeFileSync(patch, preview);
     const ext = loadExtension();
     const seen: Buffer[] = [];
@@ -336,11 +369,16 @@ describe('handoff commands', () => {
     expect(ctx.notes[0]).toContain('Applied patch');
     expect(seen).toEqual([preview, preview]);
     expect(ext.exec.mock.calls[1]?.[1][1]).toBe('--3way');
-    // A decision belongs to the bytes actually integrated, not a newer file at the same path.
+    // Replacement bytes must not even reach preflight until independently checked.
     Object.assign(ctx.ui, { custom: vi.fn() });
+    await ext.command('patches', '', ctx);
+    expect(seen).toEqual([preview, preview]);
+    const replacement = createHash('sha256').update('replacement').digest('hex');
+    checked(replacement);
     await ext.command('patches', '', ctx);
     expect(seen.at(-1)).toEqual(Buffer.from('replacement'));
     fs.writeFileSync(patch, preview);
+    checked(digest);
     const count = seen.length;
     await ext.command('patches', '', ctx);
     expect(seen).toHaveLength(count);
@@ -377,7 +415,7 @@ describe('handoff commands', () => {
     expect(ext.exec.mock.calls[0]![1][1]).toBe('--check');
   });
 
-  it('never restores a stale live recovery path over validated backup metadata', async () => {
+  it.each([true, false])('retains only validated live recovery paths (persisted report: %s)', async (persisted) => {
     const runId = 'stale-copy';
     const digest = createHash('sha256').update('old').digest('hex');
     const backup = path.join(subagentsRoot, 'runs', 'subagents', runId + '.patch.' + digest + '.input');
@@ -405,11 +443,28 @@ describe('handoff commands', () => {
     live.listRuns = () => [run];
     const ctx = fakeCtx({ cwd: tmp(), hasUI: true });
     const inspect = () => ext.fleet({ action: 'result', runId }, ctx);
+    if (!persisted) fs.unlinkSync(path.join(path.dirname(backup), runId + '.json'));
     expect((await inspect()).content[0]?.text).toContain(backup);
     fs.writeFileSync(backup, 'corrupt');
     const result = await inspect();
     expect(result.content[0]?.text).not.toContain(backup);
     expect(JSON.stringify(result.details)).not.toContain(backup);
+    const unrelated = path.join(tmp(), 'unrelated');
+    fs.writeFileSync(unrelated, 'old');
+    run.verification.recoveryPath = unrelated;
+    expect(JSON.stringify(await inspect())).not.toContain(unrelated);
+  });
+
+  it('reports an explicitly empty legacy export without assuming missing evidence means empty', async () => {
+    const ext = loadExtension();
+    const ctx = fakeCtx({ cwd: tmp(), hasUI: true });
+    for (const [runId, changedFiles, label] of [
+      ['empty', 0, 'no changes'],
+      ['unknown', undefined, 'export unavailable'],
+    ] as const) {
+      saveRun(runId, { endedAt: Date.now(), worktree: { path: '/wt', changedFiles } });
+      expect((await ext.fleet({ action: 'result', runId }, ctx)).content[0]?.text).toContain(label);
+    }
   });
 
   it('does not authorize a missing run through a differently named JSON file', async () => {
@@ -602,6 +657,44 @@ describe('checkout scheduling', () => {
     runtime.finish('slow');
     await expect(abandoned).rejects.toMatchObject({ name: 'AbortError' });
     expect(runtime.started.map((s) => s.prompt)).toEqual(['slow', 'inspect']);
+  });
+
+  it('blocks ambiguous legacy profiles but resumes explicit non-project personas as running during initialization', async () => {
+    const cwd = tmp();
+    const sessionFile = path.join(tmp(), 'parent.jsonl');
+    const runtime = controlledRuntime();
+    const ext = loadExtension();
+    const ctx = { ...fakeCtx({ cwd, sessionFile, hasUI: true }), isProjectTrusted: () => false };
+    const fields = { interrupted: true, status: 'aborted', ownerSession: sessionFile };
+    for (const [prompt, opts] of Object.entries({
+      legacy: { agent: 'reviewer' },
+      promptOnly: { systemPrompt: 'persona' },
+      skills: { skillPaths: ['/untrusted'] },
+      user: { agent: 'reviewer', systemPrompt: 'persona', projectProfile: false },
+    })) {
+      saveRun(prompt, { ...fields, resume: { prompt, cwd, tools: ['read'], parentSession: sessionFile, ...opts } });
+    }
+    try {
+      await ext.emit('session_start', {}, ctx);
+      await runtime.until('user');
+      const live = vi.mocked(shared.createSubagentRuntime).mock.results.at(-1)!.value;
+      live.listRuns = () => [
+        {
+          ...fields,
+          namespace: 'subagents',
+          runId: 'user',
+          status: 'running',
+          startedAt: Date.now(),
+          promptPreview: 'user',
+        },
+      ];
+      expect(runtime.started.map((s) => s.prompt)).toEqual(['user']);
+      expect((await ext.fleet({ action: 'list' }, ctx)).content[0]?.text).toContain('running');
+      expect(ctx.notes.join(' ')).toContain('not trusted');
+    } finally {
+      for (const s of runtime.started) runtime.finish(s.prompt);
+      await ext.emit('session_shutdown', {}, ctx);
+    }
   });
 
   it('requires the original trusted checkout before resuming a project persona', async () => {

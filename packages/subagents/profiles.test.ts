@@ -39,6 +39,11 @@ function profile(overrides: Partial<AgentProfile> = {}): AgentProfile {
 }
 
 describe('parseAgentProfile', () => {
+  it.each(['""', "''"])('preserves tools: %s as an explicit empty grant', (value) => {
+    const result = parseAgentProfile(`---\ndescription: None\ntools: ${value}\n---`, '/x/none.md', 'user');
+    expect(result).toMatchObject({ ok: true, profile: { tools: [] } });
+  });
+
   it('parses frontmatter scalars, comma lists, and the prompt body', () => {
     const content = [
       '---',

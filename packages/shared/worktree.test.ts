@@ -94,9 +94,10 @@ describe('pinned worktree capture', () => {
     expect(fs.existsSync(path.join(path.dirname(wt.path), 'retry'))).toBe(false);
   });
 
-  it.each([true, false])('rejects a clean nested repository that would reduce to a gitlink (staged=%s)', (staged) => {
+  it.each(['unstaged', 'staged', 'separate'])('rejects an embedded nested repository (%s)', (mode) => {
     const nested = path.join(wt.path, 'unique');
-    git(wt.path, 'init', '-q', 'unique');
+    const options = mode === 'separate' ? ['--separate-git-dir', path.join(dir, 'admin')] : [];
+    git(wt.path, 'init', '-q', ...options, 'unique');
     fs.writeFileSync(path.join(nested, 'only-copy'), 'keep');
     git(nested, 'add', 'only-copy');
     git(
@@ -111,7 +112,8 @@ describe('pinned worktree capture', () => {
       '-qm',
       'only commit',
     );
-    if (staged) git(wt.path, '-c', 'advice.addEmbeddedRepo=false', 'add', 'unique');
+    if (mode === 'separate') write('.gitmodules', '[submodule "other"]\npath = other\nurl = ../other\n');
+    if (mode !== 'unstaged') git(wt.path, '-c', 'advice.addEmbeddedRepo=false', 'add', 'unique');
     expect(captureHandoff(wt, patch).error).toMatch(/nested repository/);
     expect(git(nested, 'show', 'HEAD:only-copy')).toBe('keep');
   });
@@ -120,6 +122,27 @@ describe('pinned worktree capture', () => {
     expect(removeCleanWorktree({ ...wt, repoRoot: repo })).toBe(true);
     expect(fs.existsSync(wt.path)).toBe(false);
     expect(git(repo, 'worktree', 'list', '--porcelain')).not.toContain(wt.path);
+  });
+
+  it('retains a clean checkout if a writer commits during the file scan', () => {
+    const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    fs.writeFileSync(
+      path.join(dir, 'git'),
+      `#!/bin/sh
+set -e
+"${real}" "$@"
+case "$*" in
+  *'ls-files --stage '*)
+    echo saved > late
+    "${real}" add late
+    "${real}" commit -qm late ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv('PATH', dir + path.delimiter + process.env.PATH);
+    expect(removeCleanWorktree({ ...wt, repoRoot: repo })).toBe(false);
+    expect(git(wt.path, 'show', 'HEAD:late')).toBe('saved');
   });
 
   it('never removes bytes a Git clean filter would conceal', () => {
@@ -246,6 +269,41 @@ done
     expect(fs.readFileSync(path.join(repo, 'staged'), 'utf8')).toBe('latest\n');
   });
 
+  it('does not register structured-only checkouts for legacy path lookup', () => {
+    const added = addWorktree(repo, 'structured', { legacyPathLookup: false });
+    if ('error' in added) throw new Error(added.error);
+    expect(captureHandoff(added.path, patch).error).toMatch(/identity/);
+    expect(captureHandoff(added, patch).error).toBeUndefined();
+  });
+
+  it('pins portable patch context despite diff.context=0', () => {
+    fs.writeFileSync(path.join(repo, 'a'), 'first\nmiddle\nlast\n');
+    git(repo, 'commit', '-qam', 'multiline');
+    git(repo, 'config', 'diff.context', '0');
+    const added = addWorktree(repo, 'multiline');
+    if ('error' in added) throw new Error(added.error);
+    fs.writeFileSync(path.join(added.path, 'a'), 'first\nchanged\nlast\n');
+    expect(captureHandoff(added, patch)).toMatchObject({ patchPath: patch, changedFiles: 1 });
+    git(repo, 'apply', '--check', patch);
+  });
+
+  it('refuses an index-only path even when another change exports', async () => {
+    write('other');
+    expect(captureHandoff(wt, patch).changedFiles).toBe(1);
+    const prior = sha();
+    write('a', 'only staged\n');
+    git(wt.path, 'add', 'a');
+    write('a', 'initial\n');
+    const auth = vi.fn(authorized);
+    const result = await captureVerifiedHandoff(wt, patch, { command: 'true', authorized: auth });
+    expect(result.error).toMatch(/Index-only/);
+    expect(auth).not.toHaveBeenCalled();
+    expect(sha()).toBe(prior);
+    expect(git(wt.path, 'show', ':a')).toBe('only staged');
+    write('a', 'latest\n');
+    expect(captureHandoff(wt, patch).changedFiles).toBe(2);
+  });
+
   it('does not let index flags hide worktree edits or lose force-added files', () => {
     git(wt.path, 'update-index', '--assume-unchanged', 'a');
     write('a');
@@ -346,12 +404,30 @@ describe('check evidence', () => {
     expect(blank.verification.outcome).toBe('not-run');
     const prose = await captureVerifiedHandoff(wt, patch, { command: 'Please verify this; touch marker', authorized });
     expect(prose.verification.outcome).toBe('not-run');
+    const conditional = await captureVerifiedHandoff(wt, patch, {
+      command: 'if possible, verify; touch marker',
+      authorized,
+    });
+    expect(conditional.verification.outcome).toBe('not-run');
     const denied = await captureVerifiedHandoff(wt, patch, { command: 'touch marker', authorized: () => false });
     expect(denied.verification.outcome).toBe('denied');
     expect(fs.existsSync(path.join(wt.path, 'marker'))).toBe(false);
     const grant = vi.fn(() => false).mockReturnValueOnce(true);
     const changed = await captureVerifiedHandoff(wt, patch, { command: 'true', authorized: grant });
     expect(changed.verification).toMatchObject({ outcome: 'passed', verdict: 'unverified' });
+  });
+
+  it.each([
+    'if test -f a; then true; else false; fi',
+    '[[ -f a ]]',
+    'source ./check.sh',
+    'export CI=1 && test "$CI" = 1',
+  ])('accepts authorized Bash checks: %s', async (command) => {
+    write('check.sh', 'test -f a\n');
+    const denied = await captureVerifiedHandoff(wt, patch, { command, authorized: () => false });
+    expect(denied.verification.outcome).toBe('denied');
+    const allowed = await captureVerifiedHandoff(wt, patch, { command, authorized });
+    expect(allowed.verification).toMatchObject({ outcome: 'passed', verdict: 'same-patch' });
   });
 
   it('accepts leading environment assignments only on authorized checks', async () => {

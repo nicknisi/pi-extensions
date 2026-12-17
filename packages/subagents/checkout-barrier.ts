@@ -3,7 +3,7 @@ import * as path from 'node:path';
 
 // A linked worktree has its own .git file. Collapse subdirectories and symlink
 // aliases, but never key on the common repo shared by multiple checkouts.
-function checkout(cwd: string): string {
+export function checkout(cwd: string): string {
   let root = path.resolve(cwd);
   try {
     root = fs.realpathSync(root);
