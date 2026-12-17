@@ -7,8 +7,10 @@ import relay from './index.js';
 import {
   ackClaimedLetter,
   appendAudit,
+  awaitReceipt,
   claimInbox,
   deposit,
+  outgoingAskIds,
   pendingAsks,
   readClaimedLetter,
   recoverInboxClaims,
@@ -306,6 +308,59 @@ it('discards a letter with an invalid replyTo without writing delivery proof', a
   expect(await awaitReceipt(root, self, bad, 0)).not.toBe('delivered');
   expect(host.sends.map((s) => (s.message.details as { id?: string } | undefined)?.id)).not.toContain(bad.id);
 });
+
+function oppositeAsks() {
+  const root = fixture(),
+    self = deriveAddr('/work', 'self'),
+    p = peer(),
+    host = start();
+  writeRecord(root, p);
+  const waiting = host.run({ action: 'ask', to: p.addr, message: 'outgoing', timeoutMs: 10000 });
+  const id = outgoingAskIds(root, self)[0]!;
+  const incoming: Letter = { id, kind: 'ask', body: 'incoming', ts: 1, from: p };
+  trackIncomingAsk(root, self, incoming);
+  return { root, self, p, host, waiting, id, incoming };
+}
+
+it('replying locally clears only the incoming side, and cancelling clears only the outgoing side', async () => {
+  const { root, self, host, waiting, id, incoming } = oppositeAsks();
+  await host.run({ action: 'reply', replyTo: id, message: 'yes' });
+  expect(pendingAsks(root, self)).toEqual([]);
+  expect(outgoingAskIds(root, self)).toEqual([id]);
+  trackIncomingAsk(root, self, incoming);
+  await host.run({ action: 'cancel', messageId: id });
+  expect((await waiting).content[0]!.text).toContain('cancelled locally');
+  expect(pendingAsks(root, self)).toEqual([incoming]);
+  expect(outgoingAskIds(root, self)).toEqual([]);
+});
+
+it('only the addressed peer can answer, and its reply leaves a same-ID incoming ask alone', async () => {
+  const { root, self, host, p, waiting, id, incoming } = oppositeAsks();
+  const wrong: Letter = { id: 'wrong', kind: 'reply', from: peer('other'), body: 'not yours', ts: 2, replyTo: id };
+  deposit(root, self, wrong);
+  expect(await awaitReceipt(root, self, wrong, 4000)).toBe('delivered');
+  expect(outgoingAskIds(root, self)).toEqual([id]);
+  expect(host.sends[0]?.message.content).toContain('not yours');
+  deposit(root, self, { ...wrong, id: 'right', from: p, body: 'correct', ts: 3 });
+  expect((await waiting).content[0]!.text).toContain('replied:\n\ncorrect');
+  expect(pendingAsks(root, self)).toEqual([incoming]);
+  expect(outgoingAskIds(root, self)).toEqual([]);
+}, 15000);
+
+it('only the original asker can withdraw, without cancelling our same-ID question', async () => {
+  const { root, self, p, waiting, id, incoming } = oppositeAsks();
+  const cancel: Letter = { id: 'withdraw', kind: 'cancel', replyTo: id, from: p, body: 'withdraw', ts: 2 };
+  const wrong = { ...cancel, id: 'wrong', from: peer('other') };
+  deposit(root, self, wrong);
+  expect(await awaitReceipt(root, self, wrong, 4000)).toBe('delivered');
+  expect(pendingAsks(root, self)).toEqual([incoming]);
+  deposit(root, self, cancel);
+  expect(await awaitReceipt(root, self, cancel, 4000)).toBe('delivered');
+  expect(pendingAsks(root, self)).toEqual([]);
+  expect(outgoingAskIds(root, self)).toEqual([id]);
+  deposit(root, self, { ...cancel, id: 'answer', kind: 'reply', body: 'yes', ts: 3 });
+  expect((await waiting).content[0]!.text).toContain('replied:\n\nyes');
+}, 15000);
 
 it('routes a reply that arrives before the ask receipt settles to the waiting ask', async () => {
   const root = fixture();

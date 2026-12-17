@@ -712,8 +712,8 @@ export function readOutgoingAsk(root: string, addr: string, askId: string): OutA
   return parsed && typeof (parsed as OutAsk).toAddr === 'string' ? (parsed as OutAsk) : null;
 }
 
-/** Remove both sides of an ask id (incoming and/or outgoing). Idempotent. */
-export function clearAsk(root: string, addr: string, askId: string): void {
+/** Clear only the specified direction. Public core callers retain the two-sided default. */
+export function clearAsk(root: string, addr: string, askId: string, side?: 'in' | 'out'): void {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root);
   if (relay === null) return;
@@ -721,7 +721,10 @@ export function clearAsk(root: string, addr: string, askId: string): void {
     const asks = relay.openDirectory(`${addr}.asks`);
     if (asks === null) return;
     try {
-      for (const fileName of [askFileName(askId), outAskFileName(askId)]) {
+      const files = [];
+      if (side !== 'out') files.push(askFileName(askId));
+      if (side !== 'in') files.push(outAskFileName(askId));
+      for (const fileName of files) {
         try {
           asks.unlinkFile(fileName);
         } catch (error) {

@@ -35,6 +35,7 @@ import {
   pendingAsks,
   previewBody,
   readAudit,
+  readIncomingAsk,
   readOutgoingAsk,
   recoverInboxClaims,
   requeueClaimedLetter,
@@ -244,19 +245,22 @@ export default function relay(pi: ExtensionAPI) {
         messageId: letter.id,
         preview: previewBody(letter.body),
       });
-    // Route replies/cancels for our own outstanding asks to their waiters.
-    if ((letter.kind === 'reply' || letter.kind === 'cancel') && letter.replyTo) {
-      const waiter = askWaiters.get(letter.replyTo);
-      clearAsk(root, self!.addr, letter.replyTo);
-      if (waiter) {
-        askWaiters.delete(letter.replyTo);
-        waiter(
-          letter.kind === 'reply'
-            ? { replied: true, body: letter.body, from: letter.from.name }
-            : { replied: false, reason: `cancelled by ${letter.from.name}` },
-        );
-        auditDelivery('deliver');
-        return true;
+    // A cancel withdraws the sender's question, never one we asked them.
+    if (letter.kind === 'cancel' && letter.replyTo) {
+      const incoming = readIncomingAsk(root, self!.addr, letter.replyTo);
+      if (incoming?.id === letter.replyTo && incoming.from?.addr === letter.from.addr)
+        clearAsk(root, self!.addr, letter.replyTo, 'in');
+    }
+    if (letter.kind === 'reply' && letter.replyTo) {
+      const out = readOutgoingAsk(root, self!.addr, letter.replyTo);
+      if (out?.askId === letter.replyTo && out.toAddr === letter.from.addr) {
+        clearAsk(root, self!.addr, letter.replyTo, 'out');
+        const waiter = askWaiters.get(letter.replyTo);
+        if (waiter) {
+          waiter({ replied: true, body: letter.body, from: letter.from.name });
+          auditDelivery('deliver');
+          return true;
+        }
       }
     }
     if (letter.kind === 'ask') trackIncomingAsk(root, self!.addr, letter);
@@ -491,7 +495,7 @@ export default function relay(pi: ExtensionAPI) {
     };
   }
 
-  /** Block until a reply/cancel letter for askId arrives, the timeout hits, or the tool aborts. */
+  /** Block until a matching reply, local cancellation, timeout or abort. */
   function waitForReply(askId: string, timeoutMs: number, signal: AbortSignal | undefined): Promise<AskOutcome> {
     return new Promise((resolve) => {
       const settle = (outcome: AskOutcome) => {
@@ -789,14 +793,14 @@ export default function relay(pi: ExtensionAPI) {
           } catch (sendError) {
             if (askId !== undefined) {
               askWaiters.get(askId)?.({ replied: false, reason: 'send failed' });
-              clearAsk(root, senderAddr, askId);
+              clearAsk(root, senderAddr, askId, 'out');
             }
             throw sendError;
           }
           if (!sent.letter) return toolResult(sent.error!);
           const outcome: AskOutcome =
             generation === sessionGeneration && reply ? await reply : { replied: false, reason: 'session shutdown' };
-          clearAsk(root, senderAddr, sent.letter.id); // out- entry
+          clearAsk(root, senderAddr, sent.letter.id, 'out');
           if (!outcome.replied)
             return toolResult(`Ask ${sent.letter.id.slice(0, 8)} to "${record.name}": ${outcome.reason}.`);
           return toolResult(`"${record.name}" replied:\n\n${outcome.body}`);
@@ -815,13 +819,14 @@ export default function relay(pi: ExtensionAPI) {
           );
           if (!target) return toolResult(resolveError!);
           const asker = readRecord(root, target.addr);
-          if (!asker)
+          if (!asker || asker.addr !== target.addr)
             return toolResult(
               `The sender at ${target.addr} is no longer registered. No reply was sent; pending asks were not changed.`,
             );
           const sent = await sendLetter(asker, 'reply', params.message, target.id);
           if (!sent.letter) return toolResult(sent.error!);
-          if (target.ask) clearAsk(root, senderAddr, target.id);
+          if (target.ask && readIncomingAsk(root, senderAddr, target.id)?.from?.addr === target.addr)
+            clearAsk(root, senderAddr, target.id, 'in');
           return toolResult(
             `Replied to "${asker.name}" (${target.ask ? 'ask' : 'message'} ${target.id.slice(0, 8)}): ${sent.verdict}.`,
             { messageId: sent.letter.id, replyTo: target.id, target: target.addr, receipt: sent.receipt },
@@ -832,17 +837,14 @@ export default function relay(pi: ExtensionAPI) {
           const askId = resolveOutAskId(root, self.addr, params.messageId);
           if (!askId) return toolResult(`No outstanding ask matches '${params.messageId}'.`);
           const out = readOutgoingAsk(root, self.addr, askId);
-          if (!out) return toolResult(`No outstanding ask matches '${params.messageId}'.`);
+          if (!out || out.askId !== askId) return toolResult(`No outstanding ask matches '${params.messageId}'.`);
           const target = listRecords(root).find((r) => r.addr === out.toAddr);
-          if (!target) {
-            clearAsk(root, self.addr, out.askId);
-            return toolResult(`The ask's target (${shortAddr(out.toAddr)}) is no longer registered; cleared locally.`);
-          }
-          const sent = await sendLetter(target, 'cancel', '(ask withdrawn by sender)', out.askId);
-          if (sent.error) return toolResult(sent.error);
+          const sent = target ? await sendLetter(target, 'cancel', '(ask withdrawn by sender)', out.askId) : undefined;
+          if (sent?.error) return toolResult(sent.error);
           askWaiters.get(out.askId)?.({ replied: false, reason: 'cancelled locally' });
-          askWaiters.delete(out.askId);
-          clearAsk(root, self.addr, out.askId);
+          clearAsk(root, senderAddr, out.askId, 'out');
+          if (!sent)
+            return toolResult(`The ask's target (${shortAddr(out.toAddr)}) is no longer registered; cleared locally.`);
           return toolResult(`Cancelled ask ${out.askId.slice(0, 8)} (${sent.verdict}).`);
         }
         case 'claim': {
