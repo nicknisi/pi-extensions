@@ -146,12 +146,13 @@ export default function composer(pi: ExtensionAPI) {
     stopShimmer();
     const c = cfg();
     const list = c.working.messages;
-    const text =
-      list === 'verbs'
-        ? `${randomVerb()}...`
-        : Array.isArray(list) && list.length
-          ? list[Math.floor(Math.random() * list.length)]
-          : undefined;
+    let text: string | undefined;
+    if (list === 'verbs') {
+      const verb = randomVerb();
+      text = verb.endsWith('...') || verb.endsWith('…') ? verb : `${verb}...`;
+    } else if (Array.isArray(list) && list.length) {
+      text = list[Math.floor(Math.random() * list.length)];
+    }
     if (!text) {
       ctx.ui.setWorkingMessage();
       return;
