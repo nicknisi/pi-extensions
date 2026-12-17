@@ -317,6 +317,24 @@ describe('subagent runtime robustness', () => {
         await aborted;
       });
 
+    it.each([false, true])('exports child commits with later uncommitted edits: %s', async (mixed) => {
+      const runtime = createSubagentRuntime({ namespace: 'handoff', artifactsDir: path.join(root, 'runs') });
+      harness.turns.push(async (_emit, reply) => {
+        const cwd = harness.loaderOptions[0].cwd;
+        fs.writeFileSync(path.join(cwd, 'committed'), 'child commit');
+        execFileSync('git', ['add', 'committed'], { cwd });
+        execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@test', 'commit', '-qm', 'child'], { cwd });
+        if (mixed) fs.writeFileSync(path.join(cwd, 'later'), 'uncommitted');
+        reply('done');
+      });
+      expect(await runtime.spawn({ prompt: 'build', cwd: repo, worktree: true })).toMatchObject({ ok: true });
+      const wt = runtime.listRuns()[0]!.worktree!;
+      expect(wt.changedFiles).toBe(mixed ? 2 : 1);
+      execFileSync('git', ['apply', wt.patchPath!], { cwd: repo });
+      expect(fs.readFileSync(path.join(repo, 'committed'), 'utf8')).toBe('child commit');
+      if (mixed) expect(fs.readFileSync(path.join(repo, 'later'), 'utf8')).toBe('uncommitted');
+    });
+
     it('keeps the patch and worktree of a run that hits its timeout', async () => {
       editThenHang();
       const runtime = createSubagentRuntime({ namespace: 'wt-timeout', artifactsDir: path.join(root, 'runs') });

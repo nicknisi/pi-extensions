@@ -274,7 +274,9 @@ export interface WorktreeInfo {
   path: string;
   /** Main repo root the worktree belongs to, when known. */
   repoRoot?: string | undefined;
-  /** Full untruncated `git diff --cached HEAD` patch file, when anything changed. */
+  /** Starting commit, absent on runs created before it was recorded. */
+  baseCommit?: string;
+  /** Full patch against the starting commit, when anything changed. */
   patchPath?: string | undefined;
   changedFiles?: number | undefined;
 }
@@ -1177,7 +1179,7 @@ export function createSubagentRuntime(options: {
       if ('error' in added) {
         return failRun(record, fail(runId, 'crashed', `worktree setup failed: ${added.error}`, startedAt));
       }
-      record.worktree = { path: added.path, repoRoot };
+      record.worktree = { ...added, repoRoot };
       createdWorktree = true;
       cwd = added.path;
     }
@@ -1603,7 +1605,11 @@ export function createSubagentRuntime(options: {
         try {
           const dir = path.join(artifactsDir, namespace);
           fs.mkdirSync(dir, { recursive: true });
-          const handoff = captureHandoff(record.worktree.path, path.join(dir, `${runId}.patch`));
+          const handoff = captureHandoff(
+            record.worktree.path,
+            path.join(dir, `${runId}.patch`),
+            record.worktree.baseCommit,
+          );
           if (handoff.patchPath) record.worktree.patchPath = handoff.patchPath;
           record.worktree.changedFiles = handoff.changedFiles;
         } catch {

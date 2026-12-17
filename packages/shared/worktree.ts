@@ -58,7 +58,10 @@ export function findRepoRoot(cwd: string): string | null {
  * from HEAD. Leftovers from a prior attempt with the same runId are removed
  * first; a failed add is retried once after pruning stale registrations.
  */
-export function addWorktree(repoRoot: string, runId: string): { path: string } | { error: string } {
+export function addWorktree(repoRoot: string, runId: string): { path: string; baseCommit: string } | { error: string } {
+  const head = git(['-C', repoRoot, 'rev-parse', '--verify', 'HEAD^{commit}']);
+  if (!head.ok) return { error: head.error };
+  const baseCommit = head.stdout.trim();
   const root = subagentsDir('worktrees') ?? path.join(agentDir(), 'subagent-worktrees');
   const wtPath = path.join(root, runId);
   try {
@@ -68,7 +71,8 @@ export function addWorktree(repoRoot: string, runId: string): { path: string } |
     return { error: errorMessage(err) };
   }
 
-  let res = git(['-C', repoRoot, 'worktree', 'add', '--detach', wtPath, 'HEAD']);
+  const add = () => git(['-C', repoRoot, 'worktree', 'add', '--detach', wtPath, baseCommit]);
+  let res = add();
   if (!res.ok) {
     // Clear whatever the failed attempt left behind and forget any stale
     // worktree registration for the path, then retry exactly once.
@@ -78,13 +82,13 @@ export function addWorktree(repoRoot: string, runId: string): { path: string } |
       // best-effort
     }
     git(['-C', repoRoot, 'worktree', 'prune']);
-    res = git(['-C', repoRoot, 'worktree', 'add', '--detach', wtPath, 'HEAD']);
+    res = add();
   }
-  return res.ok ? { path: wtPath } : { error: res.error };
+  return res.ok ? { path: wtPath, baseCommit } : { error: res.error };
 }
 
 /**
- * Snapshot the worktree's full delta against HEAD. Stages everything first
+ * Snapshot the delta against the starting commit (HEAD for legacy runs). Stages everything first
  * (`git add -A`) so UNTRACKED files are captured in the cached diff — the fix
  * for `git diff HEAD` missing newly created files. The patch is written
  * UNTRUNCATED to patchPath (git writes it directly via --output, so large
@@ -95,25 +99,21 @@ export function addWorktree(repoRoot: string, runId: string): { path: string } |
 export function captureHandoff(
   worktreePath: string,
   patchPath: string,
+  baseCommit = 'HEAD',
 ): { status: string; patchPath: string | null; changedFiles: number } {
   git(['-C', worktreePath, 'add', '-A']);
-  const statusRes = git(['-C', worktreePath, 'status', '--porcelain']);
+  // A child can advance HEAD. Count files against the same base as the patch.
+  const diff = (...options: string[]) =>
+    git(['-C', worktreePath, 'diff', '--cached', ...options, '--end-of-options', baseCommit, '--']);
+  const statusRes = diff('--name-status');
   const status = statusRes.ok ? statusRes.stdout : '';
   const changedFiles = status.split('\n').filter((line) => line.trim() !== '').length;
   if (changedFiles === 0) return { status, patchPath: null, changedFiles };
 
   try {
     fs.mkdirSync(path.dirname(patchPath), { recursive: true });
-    const diff = git([
-      '-C',
-      worktreePath,
-      'diff',
-      '--cached',
-      '--binary',
-      `--output=${path.resolve(patchPath)}`,
-      'HEAD',
-    ]);
-    if (diff.ok && fs.statSync(patchPath).size > 0) return { status, patchPath, changedFiles };
+    const patch = diff('--binary', `--output=${path.resolve(patchPath)}`);
+    if (patch.ok && fs.statSync(patchPath).size > 0) return { status, patchPath, changedFiles };
     fs.rmSync(patchPath, { force: true });
     return { status, patchPath: null, changedFiles };
   } catch {
