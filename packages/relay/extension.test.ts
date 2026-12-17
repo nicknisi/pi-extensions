@@ -19,6 +19,7 @@ import {
   claimInbox,
   deposit,
   pendingAsks,
+  sweepAcknowledgements,
   readClaimedLetter,
   recoverInboxClaims,
   trackIncomingAsk,
@@ -423,6 +424,75 @@ it('deduplicates exact deliveries, not unrelated messages sharing an ID, includi
   expect(host.sends[1]?.message.content).toContain('two');
   expect(host.sends).toHaveLength(2);
 }, 10000);
+
+it.each(['pending', 'queued'])(
+  'does not let a stale withdrawal clear a newer %s ask',
+  async (where) => {
+    const root = fixture(),
+      self = deriveAddr('/work', 'self');
+    const next: Letter = { id: 'q', kind: 'ask', ts: 3, from: peer(), body: 'new' };
+    const cancel: Letter = { ...next, id: 'cancel-old', kind: 'cancel', replyTo: 'q', ts: 2 };
+    if (where === 'pending') {
+      trackIncomingAsk(root, self, { ...next, ts: 1, body: 'old' });
+      const refused = start('self', () => {
+        throw new Error('retry');
+      });
+      deposit(root, self, cancel);
+      await vi.waitFor(() => expect(pendingAsks(root, self)).toEqual([]), { timeout: 4000 });
+      expect(await awaitReceipt(root, self, cancel, 0)).toBe('queued');
+      refused.emit('session_shutdown');
+      trackIncomingAsk(root, self, next);
+    } else {
+      deposit(root, self, cancel);
+      deposit(root, self, next);
+    }
+    start();
+    expect(await awaitReceipt(root, self, cancel, 4000)).toBe('delivered');
+    expect(pendingAsks(root, self)).toEqual([next]);
+  },
+  10000,
+);
+
+it('binds newly sent withdrawals to the original ask, even for same-timestamp replacements', async () => {
+  const root = fixture(),
+    sender = start(),
+    p = peer();
+  writeRecord(root, p);
+  const sent = await sender.run({ action: 'ask', to: p.addr, message: 'old' }, AbortSignal.abort());
+  const original = claimInbox(root, p.addr)!;
+  const ask = readClaimedLetter(root, p.addr, original.claimToken, original.fileTokens[0]!)!;
+  ackClaimedLetter(root, p.addr, original.claimToken, original.fileTokens[0]!);
+  const replacement = { ...ask, body: 'replacement' };
+  trackIncomingAsk(root, p.addr, replacement);
+  await sender.run({ action: 'cancel', messageId: sent.details.askId });
+  const receiver = start('peer');
+  await vi.waitFor(() => expect(receiver.sends).toHaveLength(1), { timeout: 4000 });
+  expect(pendingAsks(root, p.addr)).toEqual([replacement]);
+});
+
+it('does not resolve an empty reply recipient against just the remaining peer', async () => {
+  const root = fixture(),
+    host = start(),
+    p = peer(),
+    q = peer('other');
+  writeRecord(root, p);
+  const msg: Letter = { id: 'both', kind: 'message', ts: 1, from: p, body: 'one' };
+  host.setBranch([delivery(msg), delivery({ ...msg, from: q })]);
+  const result = await host.run({ action: 'reply', to: '', replyTo: msg.id, message: 'answer' });
+  expect(result.details.target).toBeUndefined();
+  expect(unreadCount(root, p.addr)).toBe(0);
+});
+
+it('does not locally cancel on a parseable malformed peer record', async () => {
+  const root = fixture(),
+    host = start(),
+    self = deriveAddr('/work', 'self'),
+    p = peer();
+  trackOutgoingAsk(root, self, { askId: 'missing-pid', body: '?', ts: 1, toAddr: p.addr });
+  fs.writeFileSync(path.join(root, p.addr + '.json'), JSON.stringify({ addr: p.addr }));
+  await expect(host.run({ action: 'cancel', messageId: 'missing-pid' })).rejects.toThrow(/record/i);
+  expect((await host.run({ action: 'result', messageId: 'missing-pid' })).details.state).toBe('unanswered');
+});
 
 it('accepts a distinct ask reusing a withdrawn ID, even after transcript replay', async () => {
   const root = fixture(),
@@ -951,9 +1021,8 @@ it.each(['reply', 'decline', 'cancel'] as const)(
     writeRecord(root, p);
     const pending = first.run({ action: 'ask', to: p.addr, message: 'oldest', timeoutMs: 15000 });
     const id = outgoingAskIds(root, self)[0]!;
-    if (kind === 'reply')
-      for (let i = 1; i < ASK_HISTORY_LIMIT; i++)
-        trackOutgoingAsk(root, self, { askId: 'old-' + i, body: '?', ts: Date.now() + i, toAddr: p.addr });
+    for (let i = 1; i < ASK_HISTORY_LIMIT; i++)
+      trackOutgoingAsk(root, self, { askId: 'old-' + i, body: '?', ts: Date.now() + i, toAddr: p.addr });
     if (kind === 'cancel') await second.run({ action: 'cancel', messageId: id });
     else {
       deposit(root, self, { id: 'answer', kind, replyTo: id, ts: Date.now(), body: 'done', from: p });
@@ -965,6 +1034,7 @@ it.each(['reply', 'decline', 'cancel'] as const)(
     const answer = await pending;
     expect(answer.details.state).toBe(kind === 'reply' ? 'answered' : kind === 'decline' ? 'declined' : 'cancelled');
     if (kind !== 'cancel') {
+      expect(second.sends).toHaveLength(0);
       expect(answer.details.body).toBe('done');
       expect(answer.content[0]?.text).toContain(BOUNDARY_PREAMBLE);
     }
@@ -1042,7 +1112,7 @@ it('settles an answer already published locally even if directory sync fails', a
   }
 });
 
-it.each(['before', 'queued', 'acked'])('recovers a crash at withdrawal publication: %s', async (phase) => {
+it.each(['before', 'queued', 'acked', 'swept'])('recovers a crash at withdrawal publication: %s', async (phase) => {
   const root = fixture(),
     host = start(),
     self = deriveAddr('/work', 'self'),
@@ -1070,9 +1140,10 @@ it.each(['before', 'queued', 'acked'])('recovers a crash at withdrawal publicati
   } finally {
     fault.mockRestore();
   }
-  if (phase === 'acked') {
+  if (phase === 'acked' || phase === 'swept') {
     const claim = claimInbox(image, p.addr)!;
     ackClaimedLetter(image, p.addr, claim.claimToken, claim.fileTokens[0]!);
+    if (phase === 'swept') sweepAcknowledgements(image, p.addr, Date.now() + 31 * 86400000, 30 * 86400000);
   }
   const resumed = start();
   const result = () => resumed.run({ action: 'result', messageId: id });

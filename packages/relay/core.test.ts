@@ -40,6 +40,27 @@ afterEach(() => {
 });
 
 describe('/core filesystem boundary', () => {
+  it('reports a conflicting pending ask to core consumers', () => {
+    const root = fixture(),
+      addr = core.deriveAddr('/receiver', 'session');
+    const first = letter();
+    core.trackIncomingAsk(root, addr, first);
+    expect(() => core.trackIncomingAsk(root, addr, { ...first, body: 'different' })).toThrow(/conflict/i);
+    expect(core.pendingAsks(root, addr)).toEqual([first]);
+  });
+  it('does not grant delivery proof for a rejected decline', () => {
+    const root = fixture(),
+      addr = core.deriveAddr('/receiver', 'session');
+    const invalid = letter({ kind: 'decline' });
+    mailboxDeposit(root, addr, invalid);
+    const {
+      claimToken,
+      fileTokens: [token],
+    } = core.claimInbox(root, addr)!;
+    expect(core.readClaimedLetter(root, addr, claimToken, token!)).toBeNull();
+    expect(core.ackClaimedLetter(root, addr, claimToken, token!)).toBe(true);
+    expect(fs.existsSync(path.join(root, addr + '.acks', token!))).toBe(false);
+  });
   it('rejects traversal in every address-bearing operation', async () => {
     const base = fixture();
     const root = path.join(base, 'relay');

@@ -7,6 +7,7 @@ export function resolveSessionTarget(
   records: SessionRecord[],
   selfAddr: string,
 ): { record?: SessionRecord; error?: string } {
+  if (!to.trim()) return { error: 'Specify a nonempty session ID, name or address.' };
   const peers = records.filter((r) => r.addr !== selfAddr);
   const exact = peers.filter((r) => r.sessionId === to || r.addr === to || r.name.toLowerCase() === to.toLowerCase());
   const matches = exact.length ? exact : peers.filter((r) => r.addr.startsWith(to));

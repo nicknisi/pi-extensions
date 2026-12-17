@@ -35,6 +35,8 @@ export interface Letter {
   kind: LetterKind;
   body: string;
   replyTo?: string;
+  /** Withdraw only this exact question, not a later reuse of its ID. */
+  askDigest?: string;
   /**
    * `false` delivers quietly: the letter still lands in the receiving
    * session's context, but does not trigger a model turn. Absent or `true`
@@ -385,6 +387,7 @@ interface DeliveryAcknowledgement {
   fileName: string;
   digest: string;
   acknowledgedAt: number;
+  withdrawal?: { sender: string; askId: string };
 }
 
 /** Content digest for delivery proof. `wake` is delivery mode, not content,
@@ -401,6 +404,7 @@ export function letterDigest(letter: Letter): string {
         letter.from.addr,
         letter.from.name,
         letter.from.cwd,
+        ...(letter.askDigest ? [letter.askDigest] : []),
       ]),
     )
     .digest('hex');
@@ -468,6 +472,10 @@ function finishClaimedLetter(
               MESSAGE_ID_PATTERN.test(parsed.id) &&
               typeof parsed.body === 'string' &&
               ['message', 'ask', 'reply', 'decline', 'cancel'].includes(parsed.kind) &&
+              ((parsed.replyTo === undefined && parsed.kind !== 'decline') ||
+                (typeof parsed.replyTo === 'string' && MESSAGE_ID_PATTERN.test(parsed.replyTo))) &&
+              (parsed.askDigest === undefined ||
+                (typeof parsed.askDigest === 'string' && /^[a-f0-9]{64}$/.test(parsed.askDigest))) &&
               parsed.from &&
               typeof parsed.from.addr === 'string' &&
               typeof parsed.from.name === 'string' &&
@@ -482,6 +490,8 @@ function finishClaimedLetter(
                   fileName: fileToken,
                   digest: letterDigest(parsed),
                   acknowledgedAt: Date.now(),
+                  ...(parsed.kind === 'cancel' &&
+                    parsed.replyTo && { withdrawal: { sender: parsed.from.addr, askId: parsed.replyTo } }),
                 };
                 acks.writeFileAtomic(fileToken, JSON.stringify(proof));
               } finally {
@@ -542,6 +552,16 @@ export function sweepAcknowledgements(root: string, addr: string, now: number, r
         if (parts === null || proof === null || now - proof.acknowledgedAt < retentionMs) {
           retained++;
           continue;
+        }
+        // The sender may have crashed immediately after publishing. Do not
+        // expire its only proof before that outstanding intent is settled.
+        const w = proof.withdrawal;
+        if (w && /^[a-f0-9]{12}$/.test(w.sender) && MESSAGE_ID_PATTERN.test(w.askId)) {
+          const out = readOutgoingAsk(root, w.sender, w.askId);
+          if (out?.toAddr === addr && out.withdrawing && letterDigest(out.withdrawing) === proof.digest) {
+            retained++;
+            continue;
+          }
         }
         acks.unlinkFile(entry.name);
       }
@@ -671,8 +691,14 @@ function closedFile(letter: Letter) {
 }
 
 /** A failed tracking write can leave the question in the queue but not in pending. */
-export function withdrawIncomingAsk(root: string, addr: string, id: string, sender: string): void {
-  if (readIncomingAsk(root, addr, id)?.from.addr === sender) {
+export function withdrawIncomingAsk(root: string, addr: string, withdrawal: Letter): void {
+  const id = withdrawal.replyTo!;
+  const matches = (ask: Letter | null) =>
+    ask?.kind === 'ask' &&
+    ask.id === id &&
+    ask.from?.addr === withdrawal.from.addr &&
+    (withdrawal.askDigest ? letterDigest(ask) === withdrawal.askDigest : ask.ts <= withdrawal.ts);
+  if (matches(readIncomingAsk(root, addr, id))) {
     clearAsk(root, addr, id, 'in');
     return;
   }
@@ -683,7 +709,7 @@ export function withdrawIncomingAsk(root: string, addr: string, id: string, send
       for (const token of inboxFileTokens(dir)) {
         if (inboxFileTokenParts(token)?.id !== id) continue;
         const letter = storedAsk(dir, token);
-        if (letter?.kind === 'ask' && letter.id === id && letter.from?.addr === sender) {
+        if (matches(letter)) {
           writeAskJson(root, addr, closedFile(letter), true);
           return true;
         }
@@ -730,6 +756,8 @@ export interface OutAsk {
   body: string;
   ts: number;
   result?: AskResult;
+  askDigest?: string;
+  waiterPid?: number;
   /** Nonterminal until the exact withdrawal is visible in the peer mailbox. */
   withdrawing?: Letter;
   /** Other instances of the same session cannot see our in-memory waiter. */

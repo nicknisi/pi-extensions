@@ -15,6 +15,7 @@ import {
   requeueClaimedLetter as requeueClaimedLetterInternal,
   resolveAskByRef as resolveAskByRefInternal,
   trackIncomingAsk as trackIncomingAskInternal,
+  withAskLock,
   trackOutgoingAsk as trackOutgoingAskInternal,
   unreadCount as unreadCountInternal,
   watchInbox as watchInboxInternal,
@@ -107,6 +108,11 @@ function assertLetter(letter: Letter): void {
   if (!['message', 'ask', 'reply', 'decline', 'cancel'].includes(letter.kind) || typeof letter.body !== 'string') {
     throw new TypeError('Invalid relay letter payload');
   }
+  if (
+    letter.askDigest !== undefined &&
+    (typeof letter.askDigest !== 'string' || !/^[a-f0-9]{64}$/.test(letter.askDigest))
+  )
+    throw new TypeError('Invalid relay ask digest');
   if (letter.replyTo !== undefined || letter.kind === 'decline') {
     if (typeof letter.replyTo !== 'string') throw new TypeError('Invalid relay replyTo');
     assertAskId(letter.replyTo);
@@ -358,7 +364,9 @@ export async function awaitReceipt(
 export function trackIncomingAsk(root: string, addr: string, letter: Letter): void {
   assertAddress(addr);
   assertLetter(letter);
-  trackIncomingAskInternal(root, addr, letter);
+  if (letter.kind !== 'ask') throw new TypeError('Expected a relay ask');
+  if (!withAskLock(root, addr, () => trackIncomingAskInternal(root, addr, letter)))
+    throw new Error('Conflicting pending relay ask');
 }
 
 export function trackOutgoingAsk(root: string, addr: string, out: OutAsk): void {

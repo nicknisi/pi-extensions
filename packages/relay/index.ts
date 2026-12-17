@@ -74,6 +74,7 @@ import {
   isValidAliasName,
   listAliases,
   listRecords,
+  pidAlive,
   presenceOf,
   readAlias,
   readRecord,
@@ -131,6 +132,7 @@ interface DeliveryDetails {
   ts: number;
   body: string;
   replyTo?: string;
+  askDigest?: string;
 }
 
 interface RelayListRow {
@@ -282,7 +284,7 @@ export default function relay(pi: ExtensionAPI) {
     // not a possibly reassigned alias or display name, even for fast replies.
     if (letter.kind === 'cancel' && letter.replyTo) {
       // A withdrawal concerns the sender's question, never our outgoing one.
-      withdrawIncomingAsk(root, self!.addr, letter.replyTo, letter.from.addr);
+      withdrawIncomingAsk(root, self!.addr, letter);
     } else if ((letter.kind === 'reply' || letter.kind === 'decline') && letter.replyTo) {
       const me = self!.addr;
       const id = letter.replyTo;
@@ -294,16 +296,18 @@ export default function relay(pi: ExtensionAPI) {
         }
         if (!out.result) {
           const waiter = askWaiters.get(id);
+          const consumed =
+            !!waiter || (!!out.waiterPid && (out.waitUntil ?? 0) > Date.now() && pidAlive(out.waiterPid));
           out.result = {
             state: letter.kind === 'reply' ? 'answered' : 'declined',
             body: letter.body.slice(0, MAX_BODY_CHARS),
             truncated: letter.body.length > MAX_BODY_CHARS,
-            ...(waiter && { consumedDigest: letterDigest(letter) }),
+            ...(consumed && { consumedDigest: letterDigest(letter) }),
           };
           // Once visible, this exact response belongs to the waiter, even if
           // directory sync fails and the claim must be retried.
           trackOutgoingAsk(root, me, out, () => waiter?.('response received', out.result));
-          if (waiter) {
+          if (consumed) {
             auditDelivery('deliver');
             return true;
           }
@@ -321,6 +325,7 @@ export default function relay(pi: ExtensionAPI) {
       ts: letter.ts,
       body: letter.body,
       ...(letter.replyTo !== undefined ? { replyTo: letter.replyTo } : {}),
+      ...(letter.askDigest && { askDigest: letter.askDigest }),
     };
     const message = {
       customType: DELIVERY_TYPE,
@@ -601,6 +606,20 @@ export default function relay(pi: ExtensionAPI) {
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         askWaiters.delete(askId);
+        if (!result && reason !== 'send failed') {
+          // Early abort or shutdown turns subsequent answers into ordinary mail.
+          try {
+            withAskLock(root, me, () => {
+              const out = readOutgoingAsk(root, me, askId);
+              if (!out || out.result || out.waiterPid !== process.pid) return;
+              delete out.waiterPid;
+              delete out.waitUntil;
+              trackOutgoingAsk(root, me, out);
+            });
+          } catch {
+            // The bounded deadline still expires if the lock or disk is unavailable.
+          }
+        }
         resolve({ reason, result });
       };
       // Another instance may have claimed the only copy of the response. Read
@@ -918,7 +937,8 @@ export default function relay(pi: ExtensionAPI) {
                   toAddr: record.addr,
                   body: message,
                   ts: letter.ts,
-                  ...(!signal?.aborted && { waitUntil: Date.now() + timeoutMs }),
+                  askDigest: letterDigest(letter),
+                  ...(!signal?.aborted && { waiterPid: process.pid, waitUntil: Date.now() + timeoutMs }),
                 });
                 reply = waitForReply(senderAddr, letter.id, timeoutMs, signal ?? undefined);
               } catch (error) {
@@ -1062,6 +1082,7 @@ export default function relay(pi: ExtensionAPI) {
               const current = outstanding();
               if (!current) return false;
               prepared = current;
+              if (current.askDigest) letter.askDigest = current.askDigest;
               trackOutgoingAsk(root, senderAddr, { ...current, withdrawing: letter });
               return () => trackOutgoingAsk(root, senderAddr, current);
             },

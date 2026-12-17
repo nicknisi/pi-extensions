@@ -261,7 +261,7 @@ function readRecordFromDirectory(directory: RelayDirectoryHandle, addr: string):
   if (raw === null) return null;
   const parsed = JSON.parse(raw);
   if (parsed && typeof parsed.addr === 'string' && typeof parsed.pid === 'number') return parsed as SessionRecord;
-  return null;
+  throw new TypeError('Malformed relay session record');
 }
 
 export function readRecord(root: string, addr: string, strict = false): SessionRecord | null {
@@ -305,7 +305,7 @@ export function listRecords(root: string): SessionRecord[] {
   }
 }
 
-function pidAlive(pid: number): boolean {
+export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
