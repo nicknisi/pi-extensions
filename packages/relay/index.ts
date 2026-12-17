@@ -41,6 +41,8 @@ import {
   discardClosedAsk,
   withdrawIncomingAsk,
   withAskLock,
+  activeWaiter,
+  holdWaiter,
   letterDigest,
   MAX_BODY_CHARS,
   outgoingAskIds,
@@ -74,7 +76,6 @@ import {
   isValidAliasName,
   listAliases,
   listRecords,
-  pidAlive,
   presenceOf,
   readAlias,
   readRecord,
@@ -295,9 +296,8 @@ export default function relay(pi: ExtensionAPI) {
           return true;
         }
         if (!out.result) {
-          const waiter = askWaiters.get(id);
-          const consumed =
-            !!waiter || (!!out.waiterPid && (out.waitUntil ?? 0) > Date.now() && pidAlive(out.waiterPid));
+          const consumed = activeWaiter(root, me, out);
+          const waiter = consumed ? askWaiters.get(id) : undefined;
           out.result = {
             state: letter.kind === 'reply' ? 'answered' : 'declined',
             body: letter.body.slice(0, MAX_BODY_CHARS),
@@ -600,26 +600,14 @@ export default function relay(pi: ExtensionAPI) {
     timeoutMs: number,
     signal: AbortSignal | undefined,
   ): Promise<WaitOutcome> {
+    const release = signal?.aborted ? undefined : holdWaiter(root, me, askId);
     return new Promise((resolve) => {
       const settle = (reason: string, result?: OutAsk['result']) => {
         clearInterval(poll);
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         askWaiters.delete(askId);
-        if (!result && reason !== 'send failed') {
-          // Early abort or shutdown turns subsequent answers into ordinary mail.
-          try {
-            withAskLock(root, me, () => {
-              const out = readOutgoingAsk(root, me, askId);
-              if (!out || out.result || out.waiterPid !== process.pid) return;
-              delete out.waiterPid;
-              delete out.waitUntil;
-              trackOutgoingAsk(root, me, out);
-            });
-          } catch {
-            // The bounded deadline still expires if the lock or disk is unavailable.
-          }
-        }
+        release?.();
         resolve({ reason, result });
       };
       // Another instance may have claimed the only copy of the response. Read
@@ -630,8 +618,9 @@ export default function relay(pi: ExtensionAPI) {
           const result = out?.withdrawing
             ? withAskLock(root, me, () => recoverOutgoingAsk(root, me, askId)?.result)
             : out?.result;
-          if (result) settle('outcome recorded', result);
-          return !!result;
+          if (!result || (result.state !== 'cancelled' && !result.consumedDigest)) return false;
+          settle('outcome recorded', result);
+          return true;
         } catch {
           return false;
         }
@@ -938,7 +927,7 @@ export default function relay(pi: ExtensionAPI) {
                   body: message,
                   ts: letter.ts,
                   askDigest: letterDigest(letter),
-                  ...(!signal?.aborted && { waiterPid: process.pid, waitUntil: Date.now() + timeoutMs }),
+                  ...(!signal?.aborted && { waitUntil: Date.now() + timeoutMs }),
                 });
                 reply = waitForReply(senderAddr, letter.id, timeoutMs, signal ?? undefined);
               } catch (error) {
@@ -983,7 +972,7 @@ export default function relay(pi: ExtensionAPI) {
               const id = resolveOutAskId(root, senderAddr, reference);
               const out = id && recoverOutgoingAsk(root, senderAddr, id);
               if (!out) return toolResult('No unique retained ask matches that ID in this session.');
-              return askResult(out, askWaiters.has(out.askId));
+              return askResult(out, !out.result && activeWaiter(root, senderAddr, out));
             });
           } catch (error) {
             const cause = error as NodeJS.ErrnoException;
@@ -1004,14 +993,16 @@ export default function relay(pi: ExtensionAPI) {
           }
           const sender = params.to === undefined ? undefined : resolveTarget(params.to);
           if (sender && !sender.record) return toolResult(sender.error!);
+          const pending = pendingAsks(root, self.addr);
           const { target, error: resolveError } = resolveReplyTarget(
             params.replyTo,
-            pendingAsks(root, self.addr),
+            pending,
             ctx.sessionManager.getBranch(),
             sender?.record?.addr,
           );
           if (!target) return toolResult(resolveError!);
           if (declining && !target.ask) return toolResult('Only a pending ask can be declined.');
+          const original = pending.find((ask) => ask.id === target.id && ask.from.addr === target.addr);
           const asker = readRecord(root, target.addr);
           if (!asker || asker.addr !== target.addr)
             return toolResult(
@@ -1023,7 +1014,9 @@ export default function relay(pi: ExtensionAPI) {
             params.message || `(declined ask ${target.id})`,
             target.id,
             () => {
-              if (target.ask && readIncomingAsk(root, senderAddr, target.id)?.from.addr !== target.addr) return false;
+              if (!target.ask) return;
+              const current = readIncomingAsk(root, senderAddr, target.id);
+              if (!current || !original || letterDigest(current) !== letterDigest(original)) return false;
             },
             () => {
               if (target.ask) {

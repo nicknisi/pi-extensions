@@ -478,6 +478,7 @@ function finishClaimedLetter(
                 (typeof parsed.askDigest === 'string' && /^[a-f0-9]{64}$/.test(parsed.askDigest))) &&
               parsed.from &&
               typeof parsed.from.addr === 'string' &&
+              /^[a-f0-9]{12}$/.test(parsed.from.addr) &&
               typeof parsed.from.name === 'string' &&
               typeof parsed.from.cwd === 'string' &&
               Number.isSafeInteger(parsed.ts) &&
@@ -531,7 +532,13 @@ export function requeueClaimedLetter(root: string, addr: string, claimToken: str
 }
 
 /** Retain exact acknowledgement proof for the mail retention window, including live sessions. */
-export function sweepAcknowledgements(root: string, addr: string, now: number, retentionMs: number): number {
+export function sweepAcknowledgements(
+  root: string,
+  addr: string,
+  now: number,
+  retentionMs: number,
+  expiring = false,
+): number {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root);
   if (relay === null) return 0;
@@ -549,14 +556,14 @@ export function sweepAcknowledgements(root: string, addr: string, now: number, r
         }
         const parts = inboxFileTokenParts(entry.name);
         const proof = readAcknowledgement(acks.readFile(entry.name), entry.name);
-        if (parts === null || proof === null || now - proof.acknowledgedAt < retentionMs) {
+        if (!expiring && (parts === null || proof === null || now - proof.acknowledgedAt < retentionMs)) {
           retained++;
           continue;
         }
         // The sender may have crashed immediately after publishing. Do not
         // expire its only proof before that outstanding intent is settled.
-        const w = proof.withdrawal;
-        if (w && /^[a-f0-9]{12}$/.test(w.sender) && MESSAGE_ID_PATTERN.test(w.askId)) {
+        const w = proof?.withdrawal;
+        if (proof && w && /^[a-f0-9]{12}$/.test(w.sender) && MESSAGE_ID_PATTERN.test(w.askId)) {
           const out = readOutgoingAsk(root, w.sender, w.askId);
           if (out?.toAddr === addr && out.withdrawing && letterDigest(out.withdrawing) === proof.digest) {
             retained++;
@@ -686,6 +693,36 @@ export function withAskLock<T>(root: string, addr: string, update: () => T): T {
   }
 }
 
+function waiterLock(root: string, addr: string, id: string, create: boolean) {
+  assertPathSegment(addr, 'relay address');
+  const relay = openRelayRoot(root);
+  if (!relay) return null;
+  try {
+    const asks = relay.openDirectory(`${addr}.asks`);
+    try {
+      return asks?.tryFileLock(`wait-${id}.lock`, create) ?? null;
+    } finally {
+      asks?.close();
+    }
+  } finally {
+    relay.close();
+  }
+}
+
+export function holdWaiter(root: string, addr: string, id: string) {
+  const release = waiterLock(root, addr, id, true);
+  if (!release) throw new Error('Cannot reserve ask waiter');
+  return release;
+}
+
+export function activeWaiter(root: string, addr: string, out: OutAsk): boolean {
+  if ((out.waitUntil ?? 0) <= Date.now()) return false;
+  const probe = waiterLock(root, addr, out.askId, false);
+  if (!probe) return probe === false;
+  probe();
+  return false;
+}
+
 function closedFile(letter: Letter) {
   return `closed-${letterDigest(letter)}.done`;
 }
@@ -757,7 +794,6 @@ export interface OutAsk {
   ts: number;
   result?: AskResult;
   askDigest?: string;
-  waiterPid?: number;
   /** Nonterminal until the exact withdrawal is visible in the peer mailbox. */
   withdrawing?: Letter;
   /** Other instances of the same session cannot see our in-memory waiter. */
@@ -830,7 +866,7 @@ export function planAskEvictions(root: string, addr: string, active: ReadonlyMap
     .flatMap((id) => {
       const out = readOutgoingAsk(root, addr, id);
       // Even a terminal result may still be in transit to another instance's waiter.
-      if (!out || (out.waitUntil !== undefined && out.waitUntil + 1000 > Date.now())) return [];
+      if (!out || activeWaiter(root, addr, out)) return [];
       return [{ id, ts: out.ts }];
     })
     .sort((a, b) => a.ts - b.ts);
@@ -961,6 +997,7 @@ export function clearAsk(root: string, addr: string, askId: string, side?: 'in' 
           // Only legacy cleanup is best effort.
         }
       }
+      if (side !== 'in') asks.unlinkFile(`wait-${askId}.lock`);
     } finally {
       asks.close();
     }

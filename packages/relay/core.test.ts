@@ -48,10 +48,13 @@ describe('/core filesystem boundary', () => {
     expect(() => core.trackIncomingAsk(root, addr, { ...first, body: 'different' })).toThrow(/conflict/i);
     expect(core.pendingAsks(root, addr)).toEqual([first]);
   });
-  it('does not grant delivery proof for a rejected decline', () => {
+  it.each(['replyTo', 'sender'])('does not grant delivery proof for a rejected decline: %s', (field) => {
     const root = fixture(),
       addr = core.deriveAddr('/receiver', 'session');
-    const invalid = letter({ kind: 'decline' });
+    const invalid =
+      field === 'replyTo'
+        ? letter({ kind: 'decline' })
+        : letter({ kind: 'decline', replyTo: 'q', from: { ...letter().from, addr: 'bad' } });
     mailboxDeposit(root, addr, invalid);
     const {
       claimToken,

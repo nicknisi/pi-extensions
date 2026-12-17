@@ -375,6 +375,21 @@ export class RelayDirectoryHandle {
     if (nativeFlock(this.#fd, LOCK_EX | LOCK_NB) < 0) throw syscallError('flock', this.#label);
   }
 
+  /** A waiter holds a separate file lock so abort never needs the session lock.
+   * False means busy; null means no such file. */
+  tryFileLock(name: string, create = false): (() => void) | false | null {
+    this.#assertOpen();
+    const fd = openRegularFileAt(this.#fd, name, fs.constants.O_RDWR | (create ? fs.constants.O_CREAT : 0), 0o600);
+    if (fd === null) return null;
+    if (nativeFlock(fd, 2 | 4) < 0) {
+      const err = syscallError('flock', name);
+      fs.closeSync(fd);
+      if (err.code === 'EAGAIN' || err.code === 'EWOULDBLOCK') return false;
+      throw err;
+    }
+    return () => fs.closeSync(fd);
+  }
+
   readDirectory(): RelayDirent[] {
     this.#assertOpen();
     return readDirectoryFd(this.#fd);

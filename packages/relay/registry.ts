@@ -305,7 +305,7 @@ export function listRecords(root: string): SessionRecord[] {
   }
 }
 
-export function pidAlive(pid: number): boolean {
+function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -413,13 +413,14 @@ function removeClaims(directory: RelayDirectoryHandle, addr: string): void {
  */
 export function sweep(root: string, now: number = Date.now(), sessionExists?: (sessionId: string) => boolean): void {
   for (const record of listRecords(root)) {
-    const retainedAcknowledgements = sweepAcknowledgements(root, record.addr, now, SWEEP_MAIL_KEEP_MS);
-    if (presenceOf(record, now) !== 'offline') continue;
+    const offline = presenceOf(record, now) === 'offline';
+    const expired = offline && now - record.lastSeenAt >= SWEEP_MAIL_KEEP_MS;
+    const retainedAcknowledgements = sweepAcknowledgements(root, record.addr, now, SWEEP_MAIL_KEEP_MS, expired);
+    if (!offline) continue;
     const hasMail =
       dirHasJson(root, `${record.addr}.inbox`) ||
       dirHasJson(root, `${record.addr}.asks`) ||
       claimsHaveJson(root, record.addr);
-    const expired = now - record.lastSeenAt >= SWEEP_MAIL_KEEP_MS;
     // Recent proof keeps a resumable record around, but never past expiry —
     // otherwise one unreadable ack would pin a dead session (and its alias) forever.
     if (retainedAcknowledgements > 0 && !expired) continue;
@@ -430,7 +431,8 @@ export function sweep(root: string, now: number = Date.now(), sessionExists?: (s
       try {
         relay.removeDirectory(`${record.addr}.inbox`);
         relay.removeDirectory(`${record.addr}.asks`);
-        relay.removeDirectory(`${record.addr}.acks`);
+        // Unsettled withdrawal proof outlives an expired recipient, not its registration.
+        if (!retainedAcknowledgements) relay.removeDirectory(`${record.addr}.acks`);
         removeClaims(relay, record.addr);
         try {
           relay.unlinkFile(`${record.addr}.json`);
