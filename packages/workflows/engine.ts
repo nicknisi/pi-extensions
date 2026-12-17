@@ -272,9 +272,9 @@ function pendingPolicy(script: string, args: unknown): ReplayPolicy {
   const body = script.slice(declaration.index + declaration[0].length);
   // A matching descriptive call may be replayed provisionally. A spread
   // or computed key still cannot dispatch new work until metadata resolves.
-  if (!body.includes('requiresJournal')) return 'pending';
   const open = /^\s*\{/.exec(body);
-  if (!open) return 'unknown';
+  if (!open) return 'pending';
+  if (!body.includes('requiresJournal')) return /\.\.\.|\]\s*:|\\[ux]/.test(body) ? 'pending' : false;
   const property =
     /\s*['"]?([\w$]+)['"]?\s*:\s*(true|false|null|-?\d+(?:\.\d+)?|`(?:[^`$\\]|\\.)*`|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|args\.([\w$]+))\s*(,?)/y;
   let offset = open[0].length;

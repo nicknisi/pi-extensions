@@ -397,6 +397,7 @@ function resolveRunRequest(
   stale: ReadonlyMap<string, string | null>,
 ): LaunchRequest | { error: string } {
   if (req.relaunch) {
+    if (req.script != null && !req.script.trim()) return { error: 'A replacement workflow script must not be empty.' };
     const id = findWorkflowRun(runs, req.relaunch)?.id ?? req.relaunch;
     if (runs.get(id)?.status === 'running') return { error: `Workflow ${id} is still running; stop it first.` };
     const stored = readStoredRun(workflowRunsRoot(), id);
@@ -680,6 +681,11 @@ export default function workflows(pi: ExtensionAPI, options: WorkflowsOptions = 
     const ownerSession = ctx.sessionManager.getSessionFile();
     const cwd = req.cwd ?? ctx.cwd;
     let run: WorkflowRun;
+    if (opts.signal?.aborted && req.relaunch)
+      return {
+        error: 'Workflow relaunch cancelled before admission.',
+        details: { id: req.relaunch, label: req.label, status: 'stopped' },
+      };
     if (req.relaunch && req.changedInputs) stale.set(req.relaunch, req.expectedAttempt ?? null);
     try {
       run = startRun(runs, {

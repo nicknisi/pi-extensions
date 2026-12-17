@@ -227,6 +227,20 @@ describe('session_shutdown → session_start relaunch', () => {
     },
   );
 
+  it.each(['', '   '])('refuses a blank replacement script without overwriting a saved run: %j', async (script) => {
+    const ext = loadExtension(),
+      ctx = fakeCtx({ hasUI: false, cwd: tmp() });
+    const run = (args: Record<string, unknown>) =>
+      ext.tool.execute('t', { action: 'run', ...args }, undefined, undefined, ctx);
+    const initial = await run({ script: 'return args;', args: 'saved' });
+    const relaunch = initial.details.id as string;
+    const before = runJson(relaunch);
+    const rejected = await run({ relaunch, script, args: 'changed' });
+    expect(rejected.details.status).not.toBe('completed');
+    expect(runJson(relaunch)).toEqual(before);
+    expect((await run({ relaunch })).content[0]!.text).toContain('saved');
+  });
+
   it.each([true, false])('blocks stale inputs after publish failure (same session: %s)', async (replace) => {
     const first = loadExtension();
     const other = loadExtension();

@@ -168,6 +168,12 @@ describe('draft-review recipe', () => {
     expect(JSON.parse(calls[4]!.prompt).prior).toMatchObject([{ ...fixed }, open]);
   });
 
+  it.each(['never appeared', '   '])('rejects a new finding without exact draft evidence: %s', async (quote) => {
+    const { calls, value } = await execute({ ...first, newFindings: [{ ...date, quote }] });
+    expect(calls).toHaveLength(1);
+    expect(value).toMatchObject({ outcome: 'unverified', lastValid: null });
+  });
+
   it('gives separate IDs to the same issue at distinct passages but rejects exact duplicates', async () => {
     const issue = 'Missing citation';
     const a = { issue, quote: 'Ships' };

@@ -418,6 +418,7 @@ export function formatRunStatus(run: WorkflowRun): string {
 export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun {
   const id = opts.relaunch ?? newRunId();
   if (!isWorkflowRunId(id)) throw new Error('Invalid workflow id');
+  if (opts.relaunch && !opts.script.trim()) throw new Error('A replacement workflow script must not be empty.');
   fs.mkdirSync(opts.root, { recursive: true });
   const dir = path.join(opts.root, id);
   const release = claimWriter(dir);
@@ -580,6 +581,13 @@ function startClaimedRun(runs: WorkflowRuns, opts: StartRunOptions, id: string, 
     dir,
     done: Promise.resolve(),
   };
+  if (previous && opts.signal?.aborted) {
+    controller.abort();
+    run.status = 'stopped';
+    run.summary = 'Stopped before relaunch';
+    run.endedAt = Date.now();
+    return run;
+  }
   const changed = () => {
     try {
       opts.onChange?.();

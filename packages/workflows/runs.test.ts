@@ -311,6 +311,55 @@ return await agent('second');`,
     expect(calls).toEqual(['fast']);
   });
 
+  it('preserves a prior interrupted attempt when a replacement is pre-cancelled', async () => {
+    const opts = {
+      root: tmpRoot(),
+      label: 'demo',
+      args: 'old',
+      cwd: '.',
+      script: 'return args;',
+      spawn: () => recordingSpawn([]),
+    };
+    const old = startRun(new Map(), opts);
+    await old.done;
+    const file = path.join(old.dir, 'run.json');
+    const stored = {
+      ...JSON.parse(fs.readFileSync(file, 'utf8')),
+      interrupted: true,
+      status: 'stopped',
+      ownerSession: 'owner',
+    };
+    fs.writeFileSync(file, JSON.stringify(stored));
+    const retry = startRun(new Map(), {
+      ...opts,
+      relaunch: old.id,
+      signal: AbortSignal.abort(),
+      args: 'cancelled',
+      script: "throw Error('never')",
+    });
+    await retry.done;
+    expect(retry.status).toBe('stopped');
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(stored);
+    expect(findInterruptedRuns(opts.root, 'owner')).toEqual([old.id]);
+  });
+
+  it('finishes an ordinary partial replay before late descriptive metadata', async () => {
+    const calls: string[] = [];
+    const opts = {
+      root: tmpRoot(),
+      label: 'demo',
+      cwd: '.',
+      args: 1,
+      script: "await agent('first'); await agent('second'); export const meta={ name: 'demo' };",
+    };
+    const old = startRun(new Map(), { ...opts, spawn: () => recordingSpawn(calls, new Set(['second'])) });
+    await old.done;
+    const retry = startRun(new Map(), { ...opts, relaunch: old.id, args: 2, spawn: () => recordingSpawn(calls) });
+    await retry.done;
+    expect(retry.status).toBe('completed');
+    expect(calls).toEqual(['first', 'second', 'second']);
+  });
+
   it('releases a pre-aborted foreground writer without starting the script', async () => {
     const opts = { root: tmpRoot(), label: 'cancelled', cwd: '.', args: {}, spawn: () => recordingSpawn([]) };
     const run = startRun(new Map(), {
