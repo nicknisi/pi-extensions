@@ -54,7 +54,6 @@ import {
   sanitizeTerminalLabel,
   parseAmpDispatch,
   parseUnifiedDiff,
-  type PatchHunk,
   type ParsedPatch,
   type RunArtifact,
   type SpawnOptions,
@@ -292,8 +291,14 @@ function formatRunLine(run: RunArtifact): string {
 
 const readArtifactsCached = createCachedArtifactReader();
 
-function collectFleet(live: RunArtifact[]): RunArtifact[] {
-  return mergeFleet(readArtifactsCached(artifactsRoot()), live);
+function collectFleet(live: RunArtifact[], refresh = false): RunArtifact[] {
+  const stored = (refresh ? readRunArtifacts : readArtifactsCached)(artifactsRoot());
+  return mergeFleet(stored, live).map((run) => {
+    // A checkout reservation is already cancellable, before the runtime starts.
+    if (run.interrupted && cancellables.has(run.runId))
+      return { ...run, status: 'queued', endedAt: undefined, interrupted: undefined };
+    return run;
+  });
 }
 
 function collectFleetForScope(
@@ -781,6 +786,8 @@ class FleetOverlay implements Component, Focusable {
 interface PatchEntry {
   runId: string;
   patchPath: string;
+  diff: Buffer;
+  decisionKey: string;
   parsed: ParsedPatch;
   stamp: 'clean' | 'conflicts' | 'stale';
   coverage: string;
@@ -797,10 +804,10 @@ async function stampPatch(
   pi: ExtensionAPI,
   cwd: string,
   parsed: ParsedPatch,
-  patchPath: string,
+  diff: Buffer,
 ): Promise<'clean' | 'conflicts' | 'stale'> {
   try {
-    const check = await pi.exec('git', ['apply', '--check', patchPath], { cwd, timeout: 5000 });
+    const check = await gitApply(pi, cwd, '--check', diff);
     if (check.code === 0) return 'clean';
   } catch {
     // git unavailable / error — treat as conflicts so the user inspects manually
@@ -819,9 +826,7 @@ async function stampPatch(
 const PATCH_CHECK_CONCURRENCY = 4;
 
 /**
- * Every undecided `.patch` handoff across all artifact namespaces (orphans
- * without a run artifact included). Decided patches are dropped before the
- * `git apply --check` pre-flight, which then runs with bounded parallelism.
+ * Pre-flight undecided, completed handoffs with bounded parallelism.
  */
 async function collectPatches(pi: ExtensionAPI, cwd: string, state: PatchState): Promise<PatchEntry[]> {
   const root = artifactsRoot();
@@ -841,15 +846,15 @@ async function collectPatches(pi: ExtensionAPI, cwd: string, state: PatchState):
     } catch {
       continue;
     }
-    for (const f of entries) {
-      if (!f.isFile() || !f.name.endsWith('.patch')) continue;
-      files.push({ runId: f.name.slice(0, -'.patch'.length), patchPath: path.join(dir, f.name) });
+    const siblings = new Set(entries.filter((f) => f.isFile()).map((f) => f.name));
+    for (const name of siblings) {
+      if (!name.endsWith('.patch')) continue;
+      const runId = name.slice(0, -'.patch'.length);
+      if (siblings.has(`${runId}.json`)) files.push({ runId, patchPath: path.join(dir, name) });
     }
   }
   if (files.length === 0) return [];
-  const artifacts = new Map<string, RunArtifact>();
-  for (const a of readRunArtifacts(root)) artifacts.set(a.runId, a);
-  const candidates = selectPendingPatches(files, artifacts, state.decisions);
+  const candidates = selectPendingPatches(files, readRunArtifacts(root), state.decisions);
   const entries = await mapLimit(candidates, PATCH_CHECK_CONCURRENCY, async ({ runId, patchPath, run }) => {
     let diff: Buffer;
     try {
@@ -857,58 +862,36 @@ async function collectPatches(pi: ExtensionAPI, cwd: string, state: PatchState):
     } catch {
       return undefined;
     }
+    const digest = createHash('sha256').update(diff).digest('hex');
+    const decisionKey = `${patchPath}#${digest}`;
+    if (state.decisions[decisionKey]) return undefined;
     const parsed = parseUnifiedDiff(diff.toString('utf8'));
-    const stamp = await stampPatch(pi, cwd, parsed, patchPath);
+    const stamp = await stampPatch(pi, cwd, parsed, diff);
     const entry: PatchEntry = {
       runId,
       patchPath,
+      diff,
+      decisionKey,
       parsed,
       stamp,
-      coverage:
-        run?.verification?.exportSha256 === createHash('sha256').update(diff).digest('hex')
-          ? sanitizeTerminalLabel(runEvidence(run))
-          : 'unverified',
-      promptPreview: run?.promptPreview ?? '',
-      agent: run?.agent,
-      changedFiles: run?.worktree?.changedFiles ?? parsed.files.length,
-      startedAt: run?.startedAt ?? 0,
+      coverage: run.verification?.exportSha256 === digest ? sanitizeTerminalLabel(runEvidence(run)) : 'unverified',
+      promptPreview: run.promptPreview,
+      agent: run.agent,
+      changedFiles: run.worktree?.changedFiles ?? parsed.files.length,
+      startedAt: run.startedAt,
     };
     return entry;
   });
   return entries.filter((e): e is PatchEntry => e !== undefined).sort((a, b) => b.startedAt - a.startedAt);
 }
 
-async function applyWholePatch(
-  pi: ExtensionAPI,
-  cwd: string,
-  patchPath: string,
-): Promise<{ ok: boolean; message: string }> {
-  try {
-    const res = await pi.exec('git', ['apply', '--3way', patchPath], { cwd, timeout: 30000 });
-    if (res.code === 0) return { ok: true, message: '' };
-    return { ok: false, message: (res.stderr || res.stdout || `git apply exited ${res.code}`).trim() };
-  } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-async function applySingleHunk(
-  pi: ExtensionAPI,
-  cwd: string,
-  parsed: ParsedPatch,
-  hunk: PatchHunk,
-): Promise<{ ok: boolean; message: string }> {
-  const sub = buildHunkPatch(parsed, hunk);
-  if (sub === undefined) return { ok: false, message: 'hunk has no owning file' };
+/** Never reopen the mutable handoff after preview, even after a writer wait. */
+async function gitApply(pi: ExtensionAPI, cwd: string, mode: '--check' | '--3way', diff: Buffer | string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-patch-'));
-  const tmp = path.join(dir, 'hunk.patch');
+  const tmp = path.join(dir, 'snapshot.patch');
   try {
-    fs.writeFileSync(tmp, sub);
-    const res = await pi.exec('git', ['apply', '--3way', tmp], { cwd, timeout: 30000 });
-    if (res.code === 0) return { ok: true, message: '' };
-    return { ok: false, message: (res.stderr || res.stdout || `git apply exited ${res.code}`).trim() };
-  } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    fs.writeFileSync(tmp, diff, { flag: 'wx', mode: 0o600 });
+    return await pi.exec('git', ['apply', mode, tmp], { cwd, timeout: mode === '--check' ? 5000 : 30000 });
   } finally {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -950,6 +933,7 @@ class PatchesOverlay implements Component, Focusable {
   private contentTotal = 0;
   private status: string | null = null;
   private busy = false;
+  private waiting?: AbortController | undefined;
   private cachedWidth: number | undefined;
   private cachedLines: string[] | undefined;
 
@@ -1022,16 +1006,32 @@ class PatchesOverlay implements Component, Focusable {
   }
 
   private setDecision(entry: PatchEntry, decision: 'applied' | 'discarded'): void {
-    this.state = recordPatchDecision(patchesStateDir(), entry.patchPath, decision);
+    this.state = recordPatchDecision(patchesStateDir(), entry.decisionKey, decision);
     this.patches = this.patches.filter((p) => p.patchPath !== entry.patchPath);
     if (this.diff?.patchPath === entry.patchPath) this.diff = null;
   }
 
-  private async apply(write: () => Promise<{ ok: boolean; message: string }>) {
+  private async apply(diff: Buffer | string | undefined) {
+    if (diff === undefined) return { ok: false, message: 'hunk has no owning file' };
     try {
-      return await withWriters(this.cwd, this.signal, async () => {}, write);
+      const waiting = new AbortController();
+      this.waiting = waiting;
+      const res = await withWriters(
+        this.cwd,
+        AbortSignal.any([this.signal, waiting.signal]),
+        async () => {},
+        () => {
+          this.waiting = undefined;
+          return gitApply(this.pi, this.cwd, '--3way', diff);
+        },
+      );
+      if (res.code === 0) return { ok: true, message: '' };
+      return { ok: false, message: (res.stderr || res.stdout || `git apply exited ${res.code}`).trim() };
     } catch (error) {
+      if (this.waiting?.signal.aborted || this.signal.aborted) return;
       return { ok: false, message: String(error) };
+    } finally {
+      this.waiting = undefined;
     }
   }
 
@@ -1039,8 +1039,9 @@ class PatchesOverlay implements Component, Focusable {
     this.busy = true;
     this.status = `applying ${entry.runId.slice(0, 8)}…`;
     this.tui.requestRender();
-    const res = await this.apply(() => applyWholePatch(this.pi, this.cwd, entry.patchPath));
+    const res = await this.apply(entry.diff);
     this.busy = false;
+    if (!res) return;
     if (res.ok) {
       this.setDecision(entry, 'applied');
       this.status = `applied ${entry.runId.slice(0, 8)}`;
@@ -1064,8 +1065,9 @@ class PatchesOverlay implements Component, Focusable {
     this.busy = true;
     this.status = `applying hunk ${this.focusedHunk + 1}…`;
     this.tui.requestRender();
-    const res = await this.apply(() => applySingleHunk(this.pi, this.cwd, entry.parsed, hunk));
+    const res = await this.apply(buildHunkPatch(entry.parsed, hunk));
     this.busy = false;
+    if (!res) return;
     if (res.ok) {
       this.status = `applied hunk ${this.focusedHunk + 1} of ${entry.parsed.hunks.length}`;
       this.notify(`Applied hunk ${this.focusedHunk + 1} (other hunks remain pending).`, 'info');
@@ -1092,7 +1094,13 @@ class PatchesOverlay implements Component, Focusable {
   }
 
   handleInput(data: string): void {
-    if (this.busy) return;
+    if (this.busy) {
+      if (this.waiting && matchesKey(data, Key.escape)) {
+        this.waiting.abort();
+        this.close();
+      }
+      return;
+    }
     if (this.mode === 'diff' && this.diff) {
       const entry = this.diff;
       if (matchesKey(data, Key.escape) || matchesKey(data, 'e')) {
@@ -1512,7 +1520,10 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     ctx.isProjectTrusted?.() === true &&
     pi.getActiveTools().includes('bash') &&
     pi.getAllTools().some((t) => t.name === 'bash' && t.sourceInfo.source === 'builtin');
+  const authorizeLaunch = (opts?: ManagedOptions) =>
+    !opts?.projectProfile || (parentCtx?.isProjectTrusted?.() === true && opts.cwd === parentCtx.cwd);
   const runtime = createSubagentRuntime({
+    authorizeLaunch,
     namespace: 'subagents',
     artifactsDir: artifactsRoot(),
     parent: () => parentCtx,
@@ -1573,8 +1584,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     if (!sessionFile) return;
     const interrupted = readRunArtifacts(artifactsRoot()).filter((run) => {
       if (run.namespace !== runtime.namespace || !run.interrupted || run.ownerSession !== sessionFile) return false;
-      const opts = run.resume as ManagedOptions | undefined;
-      if (opts?.projectProfile && (opts.cwd !== ctx.cwd || ctx.isProjectTrusted?.() !== true)) {
+      if (!authorizeLaunch(run.resume)) {
         ctx.ui.notify(`Cannot resume ${run.runId.slice(0, 8)}: original project profile is not trusted.`, 'warning');
         return false;
       }
@@ -1592,19 +1602,44 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         resumable = { ...run, resume };
       }
       const resume = async (signal: AbortSignal) => {
-        const start = () => runtime.resumeDetached(resumable, { signal }).done;
+        const stopped = (error: string): SpawnResult => ({
+          ok: false,
+          runId: run.runId,
+          kind: 'aborted',
+          error,
+          text: '',
+          durationMs: 0,
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        });
+        let started = false;
+        const start = async () => {
+          signal.throwIfAborted();
+          if (!authorizeLaunch(resumable.resume)) {
+            const message = `Cannot resume ${run.runId.slice(0, 8)}: original project profile is not trusted.`;
+            ctx.ui.notify(message, 'warning');
+            return stopped(message);
+          }
+          started = true;
+          return runtime.resumeDetached(resumable, { signal }).done;
+        };
         const opts = resumable.resume;
         if (!opts || opts.worktree) return start();
         const cwd = opts.cwd ?? ctx.cwd;
-        // Missing tools on a legacy resume mean SDK defaults, not our read-only list.
-        if (!opts.tools || wantsTreeMutation(opts)) return withWriters(cwd, signal, async () => {}, start);
-        if (!fresh(run)) return start();
-        const release = await acquireVerifier(cwd, signal);
         try {
-          signal.throwIfAborted();
-          return await start();
-        } finally {
-          release();
+          // Missing tools on a legacy resume mean SDK defaults, not our read-only list.
+          if (!opts.tools || wantsTreeMutation(opts)) return await withWriters(cwd, signal, async () => {}, start);
+          if (!fresh(run)) return start();
+          const release = await acquireVerifier(cwd, signal);
+          try {
+            return await start();
+          } finally {
+            release();
+          }
+        } catch (error) {
+          if (started || !signal.aborted) throw error;
+          // Only explicit cancellation consumes the durable claim. Exit leaves it retryable.
+          if (signal.reason === HOST_EXIT) return stopped('Host exited before resume');
+          return runtime.resumeDetached(resumable, { signal }).done;
         }
       };
       const done = startCancellable((signal) => ({ runId: run.runId, done: resume(signal) }));
@@ -1856,11 +1891,25 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
           lines.push(`## ✗ ${task.label} — refused\n\n${error}`);
         }
 
+        const checkout = ctx.cwd;
+        const stillTrusted = (spec: TaskSpec) => {
+          if (!spec.projectProfile || (ctx.cwd === checkout && ctx.isProjectTrusted?.() === true)) return true;
+          const task = progress.get(spec)!;
+          task.status = 'error';
+          task.doneAt = Date.now();
+          task.error = 'Original project profile is not trusted.';
+          lines.push(`## ✗ ${task.label} refused: ${task.error}`);
+          return false;
+        };
         const detach = (spec: TaskSpec, release?: () => void) => {
+          if (!stillTrusted(spec)) {
+            release?.();
+            return;
+          }
           const task = progress.get(spec)!;
           // Deliberately no tool signal for background runs: pi may abort tool
           // signals after execute returns, which would kill the child.
-          const done = spawnCancellable(runtime, toSpawnOptions(spec, ctx.cwd, parentSession), undefined);
+          const done = spawnCancellable(runtime, toSpawnOptions(spec, checkout, parentSession), undefined);
           if (release) void done.then(release, release);
           const runId = (done as Promise<SpawnResult> & { runId: string }).runId;
           task.status = 'background';
@@ -1874,6 +1923,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
 
         const run = async (spec: TaskSpec) => {
           stop.throwIfAborted();
+          if (!stillTrusted(spec)) return '';
           const task = progress.get(spec)!;
           task.status = 'working';
           task.startedAt = Date.now();
@@ -1881,7 +1931,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
           const result = await spawnCancellable(
             runtime,
             {
-              ...toSpawnOptions(spec, ctx.cwd, parentSession),
+              ...toSpawnOptions(spec, checkout, parentSession),
               onUsage: (usage) => {
                 task.tokens = usage;
                 emit();
@@ -1907,7 +1957,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
           lines.push(...(await Promise.all(foreground.map(run))));
         };
         const verify = async (spec: TaskSpec) => {
-          let release: (() => void) | undefined = await acquireVerifier(ctx.cwd, stop);
+          let release: (() => void) | undefined = await acquireVerifier(checkout, stop);
           try {
             stop.throwIfAborted();
             if (spec.background) {
@@ -1921,7 +1971,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         };
         try {
           if (mutating.length) {
-            await withWriters(ctx.cwd, stop, parallel, async () => {
+            await withWriters(checkout, stop, parallel, async () => {
               for (const spec of mutating) lines.push(await run(spec));
             });
           } else await parallel();
@@ -2006,7 +2056,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const all = collectFleet(runtime.listRuns() as RunArtifact[]);
+      const all = collectFleet(runtime.listRuns() as RunArtifact[], params.action === 'result');
       if (params.action === 'list') {
         const scope = (params.scope ?? 'current') as FleetScope;
         const runs = scopeFleetRuns(all, scope, ctx.sessionManager.getSessionFile());
@@ -2049,9 +2099,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         run.verification
           ? `check: ${run.verification.command} · exit: ${run.verification.exitCode ?? 'none'} · base: ${run.verification.baseCommit} · input: ${run.verification.inputSha256 ?? 'none'} · export: ${run.verification.exportSha256 ?? 'none'}`
           : undefined,
-        ...Array.from(new Set([...(run.recoveryPatches ?? []), run.verification?.recoveryPath]), (file) =>
-          file ? `original patch: ${file}` : undefined,
-        ),
+        ...(run.recoveryPatches ?? []).map((file) => `original patch: ${file}`),
         run.endedAt && run.storage
           ? `storage: report ${run.storage.report}, transcript ${run.storage.transcript}${run.storage.patch ? ', patch ' + run.storage.patch : ''}`
           : undefined,
@@ -2078,15 +2126,26 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
     description: 'Show active subagents, `all` for history, or `freshness <runId>` to compare a verified export',
     handler: async (args, ctx) => {
       const query = args.trim();
-      if (query.startsWith('freshness ')) {
-        const id = query.slice('freshness '.length).trim();
-        const run = collectFleet(runtime.listRuns()).find((r) => r.runId === id);
-        const receipt = run?.verification;
+      if (/^freshness(?:\s|$)/u.test(query)) {
+        const id = query.slice('freshness'.length).trim();
+        const matches = id ? collectFleet(runtime.listRuns()).filter((r) => r.runId.startsWith(id)) : [];
+        const run = matches.find((r) => r.runId === id) ?? (matches.length === 1 ? matches[0] : undefined);
+        if (!run) {
+          const message = !id
+            ? 'Usage: /fleet freshness <runId or unique prefix>'
+            : matches.length
+              ? 'Ambiguous runId prefix; use a longer prefix.'
+              : 'No run matches that runId or prefix.';
+          if (ctx.hasUI) ctx.ui.notify(message, 'warning');
+          else postText(pi, message);
+          return;
+        }
+        const receipt = run.verification;
         const state =
           receipt && trustedBash(ctx) && pi.getActiveTools().includes('read')
             ? compareHandoff(ctx.cwd, receipt)
             : 'unknown';
-        const message = `Git export: ${state}. Historical: ${run && receipt ? runEvidence(run) : 'no exact receipt'}. No check was rerun.`;
+        const message = `Git export: ${state}. Historical: ${receipt ? runEvidence(run) : 'no receipt'}. No check was rerun.`;
         if (ctx.hasUI) ctx.ui.notify(sanitizeTerminalLabel(message), state === 'same-snapshot' ? 'info' : 'warning');
         else postText(pi, message);
         return;
@@ -2159,7 +2218,7 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
       let pending = await collectPatches(pi, ctx.cwd, loadPatchState(patchesStateDir()));
       // Re-read after the (slow) pre-flight: another pi process may have decided some meanwhile.
       const state = loadPatchState(patchesStateDir());
-      pending = pending.filter((p) => !state.decisions[p.patchPath]);
+      pending = pending.filter((p) => !state.decisions[p.patchPath] && !state.decisions[p.decisionKey]);
       if (!ctx.hasUI) {
         postText(
           pi,

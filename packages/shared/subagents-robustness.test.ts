@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import * as worktrees from './worktree.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -84,7 +85,7 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
 }));
 
 import { ModelRuntime, resolveCliModel } from '@earendil-works/pi-coding-agent';
-import { childExtensions, createSubagentRuntime } from './subagents.js';
+import { childExtensions, createSubagentRuntime, readRunArtifacts } from './subagents.js';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -329,7 +330,7 @@ describe('subagent runtime robustness', () => {
       expect(fs.existsSync(run.worktree!.path)).toBe(true); // left for the normal sweep
     });
 
-    it('captures the patch but removes the worktree when the caller cancels', async () => {
+    it('captures the patch and retains a dirty checkout on cancellation for safe recovery', async () => {
       const controller = new AbortController();
       harness.turns.push(async (_emit, _reply, aborted) => {
         fs.writeFileSync(path.join(harness.loaderOptions[0].cwd, 'work.txt'), 'progress');
@@ -345,11 +346,118 @@ describe('subagent runtime robustness', () => {
         signal: controller.signal,
       });
       expect(result).toMatchObject({ ok: false, kind: 'aborted', error: 'Aborted by caller' });
-      expect(runtime.listRuns()[0]!.worktree).toBeUndefined();
-      expect(leftoverWorktrees()).toEqual([]);
+      const checkout = runtime.listRuns()[0]!.worktree!;
+      expect(fs.readFileSync(path.join(checkout.path, 'work.txt'), 'utf8')).toBe('progress');
+      expect(readRunArtifacts(path.join(root, 'runs'))[0]?.recoveryPatches).toContain(
+        path.join(root, 'runs', 'wt-cancel', result.runId + '.patch'),
+      );
+      expect(leftoverWorktrees()).toEqual([result.runId]);
       expect(fs.readFileSync(path.join(root, 'runs', 'wt-cancel', `${result.runId}.patch`), 'utf8')).toContain(
         'work.txt',
       );
+    });
+
+    it('does not discard a new edit made between patch capture and cancellation cleanup', async () => {
+      const controller = new AbortController();
+      harness.turns.push(async (_emit, _reply, aborted) => {
+        fs.writeFileSync(path.join(harness.loaderOptions[0].cwd, 'initial'), 'captured');
+        controller.abort();
+        await aborted;
+      });
+      const original = worktrees.captureVerifiedHandoff;
+      const late = vi.spyOn(worktrees, 'captureVerifiedHandoff').mockImplementation(async (wt, file, check) => {
+        const result = await original(wt, file, check);
+        fs.writeFileSync(path.join(wt.path, 'late'), 'only copy');
+        return result;
+      });
+      try {
+        const runtime = createSubagentRuntime({ namespace: 'cancel-late', artifactsDir: path.join(root, 'runs') });
+        const result = await runtime.spawn({ prompt: 'work', cwd: repo, worktree: true, signal: controller.signal });
+        expect(result).toMatchObject({ ok: false, kind: 'aborted', storage: { patch: 'saved' } });
+        const wt = runtime.listRuns()[0]!.worktree!;
+        expect(fs.readFileSync(path.join(wt.path, 'late'), 'utf8')).toBe('only copy');
+        expect(fs.readFileSync(wt.patchPath!, 'utf8')).not.toContain('only copy');
+      } finally {
+        late.mockRestore();
+      }
+    });
+
+    it('removes a clean cancelled checkout even without artifact storage', async () => {
+      const runtime = createSubagentRuntime({ namespace: 'no-artifacts' });
+      expect(
+        await runtime.spawn({ cwd: repo, worktree: true, prompt: 'cancel', signal: AbortSignal.abort() }),
+      ).toMatchObject({ kind: 'aborted' });
+      expect(leftoverWorktrees()).toEqual([]);
+      harness.loaderOptions = [];
+      editThenHang();
+      const stop = new AbortController();
+      const dirty = runtime.spawn({ cwd: repo, worktree: true, prompt: 'edit', signal: stop.signal });
+      await vi.waitFor(() => expect(runtime.listRuns()[0]?.worktree?.path).toBeDefined());
+      stop.abort();
+      await dirty;
+      expect(leftoverWorktrees()).toHaveLength(1);
+    });
+
+    it.each([true, false])('keeps hidden tracked edits without a usable export (storage=%s)', async (enabled) => {
+      const original = path.join(repo, 'hidden');
+      fs.writeFileSync(original, 'base');
+      execFileSync('git', ['add', 'hidden'], { cwd: repo });
+      execFileSync(
+        'git',
+        ['-c', 'commit.gpgsign=false', '-c', 'user.name=t', '-c', 'user.email=t@example.org', 'commit', '-qm', 'base'],
+        { cwd: repo },
+      );
+      const artifactsDir = path.join(root, 'disabled');
+      if (enabled) fs.writeFileSync(artifactsDir, 'not a directory');
+      const stop = new AbortController();
+      harness.turns.push(async (_emit, _reply, aborted) => {
+        const cwd = harness.loaderOptions[0].cwd;
+        execFileSync('git', ['update-index', '--assume-unchanged', 'hidden'], { cwd });
+        fs.writeFileSync(path.join(cwd, 'hidden'), 'only copy');
+        stop.abort();
+        await aborted;
+      });
+      const runtime = createSubagentRuntime({ namespace: 'hidden', ...(enabled ? { artifactsDir } : {}) });
+      expect(await runtime.spawn({ cwd: repo, worktree: true, prompt: 'cancel', signal: stop.signal })).toMatchObject({
+        kind: 'aborted',
+        storage: { patch: 'unavailable' },
+      });
+      const run = runtime.listRuns()[0]!;
+      expect(run.worktree).toBeDefined();
+      expect(fs.readFileSync(path.join(run.worktree!.path, 'hidden'), 'utf8')).toBe('only copy');
+    });
+
+    it('retains ignored work even when a separate patch was saved on cancellation', async () => {
+      const controller = new AbortController();
+      harness.turns.push(async (_emit, _reply, aborted) => {
+        const dir = harness.loaderOptions[0].cwd;
+        fs.writeFileSync(path.join(dir, '.gitignore'), 'private\n');
+        fs.writeFileSync(path.join(dir, 'private'), 'only copy');
+        controller.abort();
+        await aborted;
+      });
+      const runtime = createSubagentRuntime({ namespace: 'ignored', artifactsDir: path.join(root, 'runs') });
+      expect(
+        await runtime.spawn({ cwd: repo, prompt: 'cancel', worktree: true, signal: controller.signal }),
+      ).toMatchObject({ storage: { patch: 'saved' } });
+      expect(fs.readFileSync(path.join(runtime.listRuns()[0]!.worktree!.path, 'private'), 'utf8')).toBe('only copy');
+    });
+
+    it('keeps a cancelled checkout when the index has the only copy of an edit', async () => {
+      const controller = new AbortController();
+      harness.turns.push(async (_emit, _reply, aborted) => {
+        const cwd = harness.loaderOptions[0].cwd;
+        fs.writeFileSync(path.join(cwd, 'in-index'), 'only copy');
+        execFileSync('git', ['add', 'in-index'], { cwd });
+        fs.unlinkSync(path.join(cwd, 'in-index'));
+        controller.abort();
+        await aborted;
+      });
+      const runtime = createSubagentRuntime({ namespace: 'wt-index', artifactsDir: path.join(root, 'runs') });
+      const result = await runtime.spawn({ prompt: 'build', cwd: repo, worktree: true, signal: controller.signal });
+      expect(result).toMatchObject({ ok: false, kind: 'aborted', storage: { patch: 'unavailable' } });
+      const cwd = runtime.listRuns()[0]!.worktree!.path;
+      expect(execFileSync('git', ['show', ':in-index'], { cwd, encoding: 'utf8' })).toBe('only copy');
     });
 
     it('removes the worktree and marks the run failed for an unknown model', async () => {

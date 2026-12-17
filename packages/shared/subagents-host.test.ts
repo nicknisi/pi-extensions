@@ -17,7 +17,7 @@ import type { AddressInfo } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { Api, Model, Provider } from '@earendil-works/pi-ai';
-import { ModelRegistry, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
+import { AgentSession, ModelRegistry, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { subagentsDir } from './subagents-dir.js';
 import {
@@ -26,6 +26,7 @@ import {
   HOST_EXIT,
   parentModelRuntime,
   readRunArtifacts,
+  sweepRunArtifacts,
 } from './subagents.js';
 import { runWorkflow } from './workflow.js';
 import { addWorktree, removeWorktree } from './worktree.js';
@@ -693,10 +694,10 @@ describe('durable runs', () => {
         worktree: true,
         verification: 'audit',
       };
-      expect(await runtime.spawn({ ...spec, tools: ['write'] })).toMatchObject({
-        ok: false,
-        kind: 'verification_failed',
-      });
+      const refused = await runtime.spawn({ ...spec, tools: ['write'] });
+      expect(refused).toMatchObject({ ok: false, kind: 'verification_failed', storage: { report: 'saved' } });
+      expect(runtime.listRuns()[0]).toMatchObject({ runId: refused.runId, status: 'failed' });
+      expect(readRunArtifacts(artifactsDir)[0]).toMatchObject({ runId: refused.runId, status: 'failed' });
       expect(await runtime.spawn({ ...spec, verification: 'echo arbitrary' })).toMatchObject({
         ok: false,
         kind: 'verification_failed',
@@ -723,6 +724,34 @@ describe('durable runs', () => {
       expect(fs.existsSync(path.join(repo, 'report'))).toBe(false);
     },
   );
+
+  it('preserves earlier work if the reader guard rejects a later correction request', { timeout: 30000 }, async () => {
+    const { registry, model } = await parentRegistry();
+    const runtime = createSubagentRuntime({
+      namespace: 'late-guard',
+      artifactsDir: path.join(agentDir, 'runs'),
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    // Simulate the SDK exposing another tool only after the first model response.
+    const result = await runtime.spawn({
+      prompt: 'check',
+      cwd: repo,
+      worktree: true,
+      tools: ['read'],
+      builtinReadersOnly: true,
+      outputSchema: { type: 'object' },
+      onUsage: () => {
+        const dir = runtime.listRuns()[0]!.worktree!.path;
+        fs.writeFileSync(path.join(dir, 'partial'), 'before rejection');
+        vi.spyOn(AgentSession.prototype, 'getActiveToolNames').mockReturnValue(['read', 'write']);
+      },
+    });
+    const run = runtime.listRuns()[0]!;
+    if (run.worktree) worktrees.push(run.worktree.path);
+    expect(result).toMatchObject({ ok: false, kind: 'crashed', error: expect.stringContaining('original built-in') });
+    expect(stub.requests).toHaveLength(1);
+    expect(fs.readFileSync(run.worktree!.patchPath!, 'utf8')).toContain('before rejection');
+  });
 
   it('refuses a replacement reader while allowing the original builtins', async () => {
     const { registry, model } = await parentRegistry();
@@ -802,6 +831,547 @@ describe('durable runs', () => {
       expect(stub.requests).toHaveLength(1);
     },
   );
+
+  it(
+    'keeps the interrupted checkout and original receipt while a pinned model is unavailable',
+    { timeout: 30000 },
+    async () => {
+      const { registry, model } = await parentRegistry();
+      const artifactsDir = path.join(agentDir, 'runs');
+      const controller = new AbortController();
+      const runtime = (r = registry) =>
+        createSubagentRuntime({ namespace: 'pin', artifactsDir, parent: () => ({ modelRegistry: r, model }) });
+      const original = runtime();
+      const job = original.spawnDetached({
+        prompt: 'pause',
+        cwd: repo,
+        tools: [],
+        parentSession: path.join(repo, 'parent.jsonl'),
+        worktree: true,
+        signal: controller.signal,
+        onUsage: () => {
+          const dir = original.listRuns()[0]!.worktree!.path;
+          fs.writeFileSync(path.join(dir, 'partial.txt'), 'partial');
+          controller.abort(HOST_EXIT);
+        },
+      });
+      await job.done;
+      const saved = () => readRunArtifacts(artifactsDir)[0]!;
+      const before = saved();
+      worktrees.push(before.worktree!.path);
+      const bytes = fs.readFileSync(before.worktree!.patchPath!);
+      expect(before).toMatchObject({ interrupted: true, storage: { patch: 'saved' } });
+      const missing = new ModelRegistry(await ModelRuntime.create());
+      const blocked = await runtime(missing).resumeDetached(before).done;
+      expect(blocked).toMatchObject({ ok: false, kind: 'crashed' });
+      expect(stub.requests).toHaveLength(1);
+      expect(saved()).toMatchObject({
+        status: 'aborted',
+        interrupted: true,
+        storage: { patch: 'saved' },
+        sessionFile: before.sessionFile,
+      });
+      expect(fs.readFileSync(saved().worktree!.patchPath!)).toEqual(bytes);
+      expect(await runtime().resumeDetached(saved()).done).toMatchObject({ ok: true });
+      expect(stub.requests).toHaveLength(2);
+    },
+  );
+
+  it('resumes from the live registry without a separate artifact directory', async () => {
+    const { registry, model } = await parentRegistry();
+    const runtime = createSubagentRuntime({ namespace: 'live', parent: () => ({ modelRegistry: registry, model }) });
+    const controller = new AbortController();
+    await runtime.spawn({
+      prompt: 'first',
+      cwd: repo,
+      tools: [],
+      parentSession: path.join(repo, 'parent.jsonl'),
+      signal: controller.signal,
+      onUsage: () => controller.abort(HOST_EXIT),
+    });
+    const run = runtime.listRuns()[0]!;
+    expect(run).toMatchObject({ interrupted: true, storage: { report: 'disabled', transcript: 'saved' } });
+    expect(await runtime.resumeDetached(run).done).toMatchObject({
+      ok: true,
+      storage: { report: 'disabled', transcript: 'saved' },
+    });
+    expect(await runtime.resumeDetached(run).done).toMatchObject({ ok: false });
+    const other = createSubagentRuntime({ namespace: 'live', parent: () => ({ modelRegistry: registry, model }) });
+    expect(await other.resumeDetached(run).done).toMatchObject({ ok: false });
+    expect(stub.requests).toHaveLength(2);
+  });
+
+  it.each([false, true])('does not report a missing final append as saved (resume=%s)', async (resume) => {
+    const { registry, model } = await parentRegistry();
+    const runtime = createSubagentRuntime({
+      namespace: 'receipt',
+      artifactsDir: path.join(agentDir, 'runs'),
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const opts = { prompt: 'respond', cwd: repo, tools: [], parentSession: path.join(repo, 'parent.jsonl') };
+    if (resume) {
+      const stop = new AbortController();
+      await runtime.spawn({ ...opts, signal: stop.signal, onUsage: () => stop.abort(HOST_EXIT) });
+    }
+    const write = SessionManager.prototype._persist;
+    const dropped = vi.fn();
+    vi.spyOn(SessionManager.prototype, '_persist').mockImplementation(function (this: SessionManager, entry) {
+      if (entry.type === 'message' && entry.message.role === 'assistant') {
+        dropped();
+        return;
+      }
+      write.call(this, entry);
+    });
+    const result = await (resume ? runtime.resumeDetached(runtime.listRuns()[0]!).done : runtime.spawn(opts));
+    expect(dropped).toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: true, storage: { report: 'saved', transcript: 'unavailable' } });
+    expect(runtime.listRuns()[0]?.storage?.transcript).toBe('unavailable');
+  });
+
+  it('excludes a second live-only resume before the first transcript exists', async () => {
+    const { registry, model } = await parentRegistry();
+    const runtime = createSubagentRuntime({
+      namespace: 'in-process',
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const stop = new AbortController();
+    stop.abort(HOST_EXIT);
+    await runtime.spawn({
+      prompt: 'run once',
+      cwd: repo,
+      parentSession: path.join(repo, 'parent.jsonl'),
+      tools: [],
+      signal: stop.signal,
+    });
+    const run = runtime.listRuns()[0]!;
+    expect(run.sessionFile).toBeUndefined();
+    const a = runtime.resumeDetached(run);
+    const b = runtime.resumeDetached(runtime.listRuns()[0]!);
+    expect(await b.done).toMatchObject({ ok: false });
+    expect(await a.done).toMatchObject({ ok: true });
+    expect(stub.requests).toHaveLength(1);
+  });
+
+  it('does not start a resume if the admitted state cannot be stored', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'admission',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const stop = new AbortController();
+    await runtime.spawn({
+      prompt: 'one',
+      tools: [],
+      cwd: repo,
+      parentSession: path.join(repo, 'p.jsonl'),
+      signal: stop.signal,
+      onUsage: () => stop.abort(HOST_EXIT),
+    });
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    const transcript = fs.readFileSync(saved.sessionFile!);
+    const tmp = path.join(artifactsDir, 'admission', saved.runId + '.json.' + process.pid + '.tmp');
+    childExtensions().set('block-write', (pi) => {
+      pi.on('before_agent_start', () => {
+        fs.mkdirSync(tmp);
+      });
+    });
+    try {
+      expect(await runtime.resumeDetached(saved).done).toMatchObject({ ok: false, storage: { report: 'unavailable' } });
+      expect(stub.requests).toHaveLength(1);
+      expect(fs.readFileSync(saved.sessionFile!)).toEqual(transcript);
+      expect(readRunArtifacts(artifactsDir)[0]?.interrupted).toBe(true);
+    } finally {
+      childExtensions().delete('block-write');
+    }
+  });
+
+  it.each([false, true])(
+    'gives explicit cancellation priority over revoked trust while waiting for a runtime slot (worktree=%s)',
+    async (worktree) => {
+      const { registry, model } = await parentRegistry();
+      const artifactsDir = path.join(agentDir, 'runs');
+      let trusted = true;
+      const runtime = createSubagentRuntime({
+        namespace: 'queued',
+        maxConcurrent: 1,
+        artifactsDir,
+        authorizeLaunch: () => trusted,
+        parent: () => ({ modelRegistry: registry, model }),
+      });
+      const stop = new AbortController();
+      await runtime.spawn({
+        prompt: 'once',
+        tools: [],
+        worktree,
+        cwd: repo,
+        parentSession: path.join(repo, 'parent.jsonl'),
+        signal: stop.signal,
+        onUsage: () => stop.abort(HOST_EXIT),
+      });
+      const saved = readRunArtifacts(artifactsDir)[0]!;
+      if (saved.worktree) worktrees.push(saved.worktree.path);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      stub.hold = () => gate;
+      const blocker = runtime.spawn({ prompt: 'hold', cwd: repo, tools: [] });
+      try {
+        await vi.waitFor(() => expect(stub.requests).toHaveLength(2));
+        const cancel = new AbortController();
+        const queued = runtime.resumeDetached(saved, { signal: cancel.signal });
+        cancel.abort();
+        trusted = false;
+        // A host may exit without ever releasing the other slot.
+        await vi.waitFor(() =>
+          expect(readRunArtifacts(artifactsDir).find((r) => r.runId === saved.runId)?.interrupted).toBeFalsy(),
+        );
+        release();
+        expect(await queued.done).toMatchObject({ ok: false, kind: 'aborted' });
+        expect(readRunArtifacts(artifactsDir).find((r) => r.runId === saved.runId)?.interrupted).toBeFalsy();
+        expect(stub.requests).toHaveLength(2);
+      } finally {
+        release();
+        await blocker;
+      }
+    },
+  );
+
+  it('keeps a transcript-less resume retryable when prompt preflight fails', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'retry-preflight',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const stopped = new AbortController();
+    stopped.abort(HOST_EXIT);
+    await runtime.spawn({
+      prompt: 'one',
+      cwd: repo,
+      tools: [],
+      parentSession: path.join(repo, 'p.jsonl'),
+      signal: stopped.signal,
+    });
+    const saved = () => readRunArtifacts(artifactsDir)[0]!;
+    expect(saved().sessionFile).toBeUndefined();
+    const failing = vi.spyOn(AgentSession.prototype, 'prompt').mockRejectedValueOnce(new Error('auth preflight'));
+    try {
+      expect(await runtime.resumeDetached(saved()).done).toMatchObject({
+        ok: false,
+        kind: 'crashed',
+        error: 'auth preflight',
+      });
+      expect(saved()).toMatchObject({ status: 'aborted', interrupted: true });
+      expect(stub.requests).toHaveLength(0);
+    } finally {
+      failing.mockRestore();
+    }
+    expect(await runtime.resumeDetached(saved()).done).toMatchObject({ ok: true });
+    expect(stub.requests).toHaveLength(1);
+  });
+
+  it('rejects a transcript-less retry when admission cannot be persisted in memory-only fallback', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'memory-admit',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const stop = new AbortController();
+    stop.abort(HOST_EXIT);
+    await runtime.spawn({
+      prompt: 'try',
+      cwd: repo,
+      parentSession: path.join(repo, 'parent.jsonl'),
+      tools: [],
+      signal: stop.signal,
+    });
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    const dir = path.join(agentDir, 'sessions');
+    if (fs.existsSync(dir)) fs.renameSync(dir, dir + '-original');
+    fs.writeFileSync(dir, 'blocked');
+    const tmp = path.join(artifactsDir, 'memory-admit', saved.runId + '.json.' + process.pid + '.tmp');
+    childExtensions().set('block-admission', (pi) => {
+      pi.on('before_agent_start', () => {
+        fs.mkdirSync(tmp);
+      });
+    });
+    try {
+      expect(await runtime.resumeDetached(saved).done).toMatchObject({ ok: false });
+      expect(stub.requests).toHaveLength(0);
+      expect(readRunArtifacts(artifactsDir)[0]).toMatchObject({ interrupted: true, resume: { prompt: 'try' } });
+    } finally {
+      childExtensions().delete('block-admission');
+    }
+  });
+
+  it('does not certify a resumed transcript when only the new suffix survived', async () => {
+    const { registry, model } = await parentRegistry();
+    const runtime = createSubagentRuntime({
+      namespace: 'prefix',
+      artifactsDir: path.join(agentDir, 'runs'),
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const stop = new AbortController();
+    await runtime.spawn({
+      prompt: 'first',
+      cwd: repo,
+      tools: [],
+      parentSession: path.join(repo, 'parent.jsonl'),
+      signal: stop.signal,
+      onUsage: () => stop.abort(HOST_EXIT),
+    });
+    const run = runtime.listRuns()[0]!;
+    const length = fs.statSync(run.sessionFile!).size;
+    const write = SessionManager.prototype._persist;
+    vi.spyOn(SessionManager.prototype, '_persist').mockImplementation(function (this: SessionManager, entry) {
+      write.call(this, entry);
+      if (entry.type === 'message' && entry.message.role === 'assistant') {
+        const file = this.getSessionFile()!;
+        fs.writeFileSync(file, fs.readFileSync(file).subarray(length));
+      }
+    });
+    const result = await runtime.resumeDetached(run).done;
+    expect(result).toMatchObject({ ok: true, storage: { report: 'saved', transcript: 'unavailable' } });
+  });
+
+  it('does not auto-replay a child after a dropped response during host exit', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'drop',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const write = SessionManager.prototype._persist;
+    vi.spyOn(SessionManager.prototype, '_persist').mockImplementation(function (this: SessionManager, entry) {
+      if (entry.type !== 'message' || entry.message.role !== 'assistant') write.call(this, entry);
+    });
+    const stop = new AbortController();
+    const result = await runtime.spawn({
+      prompt: 'work',
+      tools: [],
+      cwd: repo,
+      parentSession: path.join(repo, 'parent.jsonl'),
+      signal: stop.signal,
+      onUsage: () => stop.abort(HOST_EXIT),
+    });
+    expect(result).toMatchObject({ ok: false, storage: { transcript: 'unavailable' } });
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    expect(saved.interrupted).toBeFalsy();
+    expect(saved.resume).toBeUndefined();
+  });
+
+  it('publishes a flushed transcript path while a multi-turn child is still running', async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    let held = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    stub.hold = () => {
+      if (stub.requests.length > 1) {
+        held = true;
+        return gate;
+      }
+      return Promise.resolve();
+    };
+    const runtime = createSubagentRuntime({
+      namespace: 'crash',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+    });
+    const result = runtime.spawn({
+      prompt: 'write',
+      tools: ['write'],
+      cwd: repo,
+      parentSession: path.join(repo, 'parent.jsonl'),
+    });
+    try {
+      await vi.waitFor(() => expect(held).toBe(true));
+      const saved = readRunArtifacts(artifactsDir)[0]!;
+      expect(saved.status).toBe('running');
+      expect(saved.contract).toBeDefined();
+      expect(fs.readFileSync(saved.sessionFile!, 'utf8')).toContain('child.txt');
+    } finally {
+      release();
+      await result;
+    }
+  });
+
+  it('does not auto-resume a child whose host disappeared during a running check', { timeout: 30000 }, async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const ready = path.join(agentDir, 'checking');
+    const runtime = createSubagentRuntime({
+      namespace: 'in-check',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+      resolveVerification: () => `touch '${ready}'; sleep 30`,
+    });
+    const controller = new AbortController();
+    const job = runtime.spawnDetached({
+      prompt: 'write',
+      tools: ['write', 'bash'],
+      cwd: repo,
+      worktree: true,
+      parentSession: path.join(repo, 'parent.jsonl'),
+      signal: controller.signal,
+      verification: 'test',
+    });
+    try {
+      await vi.waitFor(() => expect(fs.existsSync(ready)).toBe(true), { timeout: 12000 });
+      const snapshot = readRunArtifacts(artifactsDir)[0]!;
+      worktrees.push(snapshot.worktree!.path);
+      expect(snapshot.status).toBe('running');
+      const copy = path.join(agentDir, 'dead');
+      fs.mkdirSync(path.join(copy, snapshot.namespace), { recursive: true });
+      fs.writeFileSync(
+        path.join(copy, snapshot.namespace, snapshot.runId + '.json'),
+        JSON.stringify({ ...snapshot, hostPid: 999999999 }),
+      );
+      expect(sweepRunArtifacts(copy).reaped).toBe(1);
+      const stopped = readRunArtifacts(copy)[0]!;
+      expect(stopped.interrupted).toBeFalsy();
+      expect(stopped.resume).toBeUndefined();
+      expect(stopped.error).toMatch(/verification/i);
+      expect(stopped.worktree?.path).toBe(snapshot.worktree!.path);
+      const next = createSubagentRuntime({
+        namespace: snapshot.namespace,
+        artifactsDir: copy,
+        parent: () => ({ modelRegistry: registry, model }),
+      });
+      expect((await next.resumeDetached(stopped).done).ok).toBe(false);
+      expect(stub.requests).toHaveLength(2);
+    } finally {
+      controller.abort();
+      await job.done;
+    }
+  });
+
+  it('does not resume an interrupted check with a separate job-control group', { timeout: 30000 }, async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'job-control',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+      resolveVerification: () => 'set -m; (sleep 1; echo late > later) & touch ready; wait',
+    });
+    const abort = new AbortController();
+    const job = runtime.spawnDetached({
+      prompt: 'write',
+      cwd: repo,
+      worktree: true,
+      tools: ['write', 'bash'],
+      parentSession: path.join(repo, 'parent.jsonl'),
+      signal: abort.signal,
+      verification: 'test',
+    });
+    let dir: string | undefined;
+    try {
+      await vi.waitFor(
+        () => {
+          dir = runtime.listRuns()[0]?.worktree?.path;
+          expect(dir && fs.existsSync(path.join(dir, 'ready'))).toBe(true);
+        },
+        { timeout: 12000 },
+      );
+    } finally {
+      abort.abort(HOST_EXIT);
+      await job.done;
+      if (dir) worktrees.push(dir);
+    }
+    const record = readRunArtifacts(artifactsDir)[0]!;
+    expect(record.interrupted).toBeFalsy();
+    expect(record.resume).toBeUndefined();
+    expect(record.worktree?.path).toBe(dir);
+    expect((await runtime.resumeDetached(record).done).ok).toBe(false);
+    expect(stub.requests).toHaveLength(2);
+  });
+
+  it('will not start verification when its crash guard cannot be persisted', { timeout: 30000 }, async () => {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const runtime = createSubagentRuntime({
+      namespace: 'guard',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model }),
+      resolveVerification: () => 'touch should-not-run',
+    });
+    const job = runtime.spawnDetached({
+      prompt: 'write',
+      cwd: repo,
+      tools: ['write', 'bash'],
+      worktree: true,
+      verification: 'test',
+      onUsage: () =>
+        fs.mkdirSync(path.join(artifactsDir, 'guard', job.runId + '.json.' + process.pid + '.tmp'), {
+          recursive: true,
+        }),
+    });
+    const result = await job.done;
+    const dir = runtime.listRuns()[0]!.worktree!.path;
+    worktrees.push(dir);
+    expect(result).toMatchObject({
+      ok: false,
+      kind: 'verification_failed',
+      verification: { outcome: 'not-run' },
+      storage: { report: 'unavailable' },
+    });
+    expect(fs.existsSync(path.join(dir, 'should-not-run'))).toBe(false);
+  });
+
+  it('charges the verification command to the child deadline', { timeout: 15000 }, async () => {
+    const { registry, model } = await parentRegistry();
+    const runtime = createSubagentRuntime({
+      namespace: 'deadline',
+      artifactsDir: path.join(agentDir, 'runs'),
+      parent: () => ({ modelRegistry: registry, model }),
+      resolveVerification: () => 'sleep 3; touch too-late',
+    });
+    const result = await runtime.spawn({
+      prompt: 'write',
+      cwd: repo,
+      tools: ['write', 'bash'],
+      worktree: true,
+      verification: 'slow',
+      timeoutMs: 1800,
+    });
+    const run = runtime.listRuns()[0]!;
+    if (run.worktree) worktrees.push(run.worktree.path);
+    expect(result).toMatchObject({ ok: false, verification: { outcome: 'timed-out', verdict: 'unverified' } });
+    expect(fs.existsSync(path.join(run.worktree!.path, 'too-late'))).toBe(false);
+  });
+
+  it('does not run a check when final structured output is invalid', { timeout: 30000 }, async () => {
+    const { registry, model } = await parentRegistry();
+    const runtime = createSubagentRuntime({
+      namespace: 'bad-schema',
+      artifactsDir: path.join(agentDir, 'runs'),
+      parent: () => ({ modelRegistry: registry, model }),
+      resolveVerification: () => 'touch must-not-run; exit 1',
+    });
+    const result = await runtime.spawn({
+      prompt: 'write',
+      cwd: repo,
+      tools: ['write', 'bash'],
+      worktree: true,
+      verification: 'check',
+      outputSchema: { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } },
+    });
+    const wt = runtime.listRuns()[0]!.worktree!;
+    worktrees.push(wt.path);
+    expect(result).toMatchObject({ ok: false, kind: 'schema_invalid', verification: { outcome: 'not-run' } });
+    expect(fs.existsSync(path.join(wt.path, 'must-not-run'))).toBe(false);
+    expect(fs.readFileSync(wt.patchPath!, 'utf8')).toContain('child.txt');
+  });
 
   it('a plain cancel is not resumable and removes the worktree', { timeout: 30_000 }, async () => {
     const { registry, model } = await parentRegistry();
@@ -1461,6 +2031,116 @@ describe('conversation forking (fork: true)', () => {
       expect(header.parentSession).toBe(path.resolve(parentFile));
     },
   );
+
+  it.each([true, false])(
+    'keeps only the active fork in memory if transcript storage is blocked (disk parent=%s)',
+    async (disk) => {
+      const { registry, model } = await parentRegistry();
+      const sm = SessionManager.create(repo, path.join(root, 'parent-sessions'));
+      sm.appendMessage(seedUser('shared parent'));
+      const active = sm.appendMessage(seedAssistant(model, 'keep this branch'));
+      sm.appendMessage(seedUser('abandoned branch'));
+      sm.branch(active);
+      fs.writeFileSync(path.join(root, 'sessions'), 'blocked');
+      const onStorageWarning = vi.fn();
+      const runtime = createSubagentRuntime({
+        namespace: 'fork-memory',
+        artifactsDir: subagentsDir('runs')!,
+        onStorageWarning,
+        parent: () => ({ modelRegistry: registry, model, sessionManager: sm }),
+      });
+      const result = await runtime.spawn({
+        prompt: 'new task',
+        cwd: repo,
+        tools: [],
+        fork: true,
+        parentSession: disk ? sm.getSessionFile()! : path.join(repo, 'absent.jsonl'),
+      });
+      expect(result).toMatchObject({ ok: true, storage: { report: 'saved', transcript: 'unavailable' } });
+      expect(runtime.listRuns()[0]?.resume).toBeUndefined();
+      expect(onStorageWarning).toHaveBeenCalledWith(expect.stringContaining('transcript directory'));
+      const input = JSON.stringify(stub.requests[0]!.messages);
+      expect(input).toContain('keep this branch');
+      expect(input).not.toContain('abandoned branch');
+    },
+  );
+
+  it('falls back to the active branch when child storage is denied after directory preflight', async () => {
+    const { registry, model } = await parentRegistry();
+    const sm = SessionManager.create(repo, path.join(root, 'parent-sessions'));
+    sm.appendMessage(seedUser('question'));
+    const leaf = sm.appendMessage(seedAssistant(model, 'keep original branch'));
+    sm.appendMessage(seedUser('other branch'));
+    sm.branch(leaf);
+    const parentFile = sm.getSessionFile()!;
+    const original = fs.readFileSync(parentFile);
+    const runtime = createSubagentRuntime({
+      namespace: 'write-denied',
+      artifactsDir: subagentsDir('runs')!,
+      parent: () => ({ modelRegistry: registry, model, sessionManager: sm }),
+    });
+    const spy = vi.spyOn(SessionManager, 'forkFrom').mockImplementationOnce((_src, _cwd, dir, opts) => {
+      const target = path.join(dir!, 'partial_' + opts!.id + '.jsonl');
+      fs.writeFileSync(target, 'partial');
+      throw Object.assign(new Error('write denied'), { code: 'EACCES', path: target });
+    });
+    try {
+      const result = await runtime.spawn({
+        prompt: 'continue',
+        cwd: repo,
+        tools: [],
+        fork: true,
+        parentSession: parentFile,
+      });
+      expect(result).toMatchObject({ ok: true, storage: { report: 'saved', transcript: 'unavailable' } });
+      const input = JSON.stringify(stub.requests[0]!.messages);
+      expect(input).toContain('keep original branch');
+      expect(input).not.toContain('other branch');
+      expect(runtime.listRuns()[0]?.resume).toBeUndefined();
+      expect(fs.readFileSync(parentFile)).toEqual(original);
+      expect(filesUnder(path.join(root, 'sessions'))).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('restarts a disk fork interrupted in preflight without reopening an uncontracted child', async () => {
+    const { registry, model } = await parentRegistry();
+    const sm = SessionManager.create(repo, path.join(root, 'parent-sessions'));
+    sm.appendMessage(seedUser('original parent'));
+    sm.appendMessage(seedAssistant(model, 'parent detail'));
+    const artifactsDir = subagentsDir('runs')!;
+    const runtime = createSubagentRuntime({
+      namespace: 'early',
+      artifactsDir,
+      parent: () => ({ modelRegistry: registry, model, sessionManager: sm }),
+    });
+    const stop = new AbortController();
+    childExtensions().set('preflight-exit', (pi) => {
+      pi.on('before_agent_start', () => {
+        stop.abort(HOST_EXIT);
+      });
+    });
+    try {
+      const res = await runtime.spawn({
+        prompt: 'continue',
+        tools: [],
+        cwd: repo,
+        parentSession: sm.getSessionFile()!,
+        fork: true,
+        signal: stop.signal,
+      });
+      expect(res).toMatchObject({ ok: false, kind: 'aborted' });
+    } finally {
+      childExtensions().delete('preflight-exit');
+    }
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    expect(saved.interrupted).toBe(true);
+    expect(saved.sessionFile).toBeUndefined();
+    expect(await runtime.resumeDetached(saved).done).toMatchObject({ ok: true });
+    expect(stub.requests).toHaveLength(1);
+    expect(JSON.stringify(stub.requests[0])).toContain('parent detail');
+  });
 
   it('does not leak the parent last assistant message when a forked child produces empty output', async () => {
     const { registry, model } = await parentRegistry();

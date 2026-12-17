@@ -76,6 +76,44 @@ export function childContract(session: AgentSession) {
 
 export type ChildContract = ReturnType<typeof childContract>;
 
+// message_end fires before persistence. Count this attempt's replies and verify
+// the entire native transcript: a valid suffix alone cannot establish continuity.
+export function transcriptSaved(
+  file: string,
+  manager: SessionManager,
+  start: number,
+  messages: readonly { role: string }[],
+): boolean {
+  try {
+    const header = manager.getHeader();
+    if (!header) return false;
+    const entries = manager.getEntries();
+    const replies = messages.filter((m) => m.role === 'assistant');
+    if (
+      !replies.length ||
+      entries.slice(start).filter((e) => e.type === 'message' && e.message.role === 'assistant').length !==
+        replies.length
+    )
+      return false;
+    const fd = fs.openSync(file, 'r');
+    try {
+      let end = fs.fstatSync(fd).size;
+      for (let i = entries.length - 1; i >= -1; i--) {
+        const expected = Buffer.from(JSON.stringify(i === -1 ? header : entries[i]) + '\n');
+        end -= expected.length;
+        if (end < 0) return false;
+        const bytes = Buffer.allocUnsafe(expected.length);
+        if (fs.readSync(fd, bytes, 0, bytes.length, end) !== bytes.length || !bytes.equals(expected)) return false;
+      }
+      return end === 0;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 // Pi appends the continuation input before preparing its first request. Stage
 // those writes alongside the original so an incompatible start cannot alter it.
 export function stageTranscript(original: string, warn: (message: string) => void) {

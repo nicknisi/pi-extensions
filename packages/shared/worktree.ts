@@ -86,6 +86,11 @@ function stamp(file: string): string {
   return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${fs.realpathSync(file)}`;
 }
 
+function registeredGitFile(admin: string): string {
+  const target = fs.readFileSync(path.join(admin, 'gitdir'), 'utf8').replace(/\n$/, '');
+  return fs.realpathSync(path.resolve(admin, target));
+}
+
 function inspect(checkout: string): Worktree['identity'] {
   const rootId = stamp(checkout);
   const root = fs.realpathSync(checkout);
@@ -104,8 +109,7 @@ function inspect(checkout: string): Worktree['identity'] {
     !common ||
     head !== 'HEAD' ||
     path.dirname(dir) !== path.join(common, 'worktrees') ||
-    fs.realpathSync(path.resolve(dir, fs.readFileSync(path.join(dir, 'gitdir'), 'utf8').replace(/\n$/, ''))) !==
-      gitFile ||
+    registeredGitFile(dir) !== gitFile ||
     !run(root, ['worktree', 'list', '--porcelain', '-z']).split('\0').includes(`worktree ${root}`)
   ) {
     throw new Error('Not a registered detached worktree');
@@ -141,10 +145,45 @@ export function verifyWorktree(wt: Partial<Worktree>): boolean {
   }
 }
 
-/** A final filesystem diff need not preserve intermediate commits. Keep those checkouts on cancel. */
-export function unchangedHead(wt: Pick<Worktree, 'path'> & Partial<Worktree>): boolean {
-  const head = git(['rev-parse', '--verify', 'HEAD'], wt.path);
-  return head.ok && head.stdout.trim() === wt.baseCommit;
+/** An export can precede a later write. Never force a cancellation cleanup. */
+export function removeCleanWorktree(wt: Partial<Worktree> & { path: string; repoRoot?: string | undefined }): boolean {
+  if (!wt.repoRoot || !verifyWorktree(wt)) return false;
+  try {
+    const local = (...args: string[]) => run(wt.path, ['-c', 'core.fsmonitor=false', ...args]);
+    if (local('rev-parse', 'HEAD') !== wt.baseCommit) return false;
+    // Without exclude rules this includes ignored files.
+    if (local('ls-files', '--others', '--directory', '-z')) return false;
+    if (local('diff-index', '--cached', '--name-only', 'HEAD', '--')) return false;
+    // A clean filter can normalize away a real edit. Compare raw bytes with
+    // ordinary stage-0 blobs; retain symlinks, gitlinks and hidden entries.
+    for (const entry of local('ls-files', '--stage', '-v', '-z').split('\0')) {
+      if (!entry) continue;
+      const match = /^H 100(?:644|755) ([a-f0-9]+) 0\t(.+)$/s.exec(entry);
+      if (!match || entry.includes('\ufffd')) return false;
+      const file = path.join(wt.path, match[2]!);
+      if (!fs.lstatSync(file).isFile() || digest(file, match[1]) !== match[1]) return false;
+    }
+    if (
+      !verifyWorktree(wt) ||
+      !git(['-C', wt.repoRoot, '-c', 'core.fsmonitor=false', 'worktree', 'remove', wt.path]).ok
+    )
+      return false;
+    created.delete(wt.path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// inspect may itself have failed. Require reciprocal links to this repo, and
+// never fall back to recursively deleting an unrecognized path.
+function linkedTo(checkout: string, commonDir: string): boolean {
+  const file = path.join(checkout, '.git');
+  if (!fs.lstatSync(file).isFile()) return false;
+  const link = fs.readFileSync(file, 'utf8').replace(/\n$/, '');
+  if (!link.startsWith('gitdir: ')) return false;
+  const admin = path.resolve(checkout, link.slice('gitdir: '.length));
+  return path.dirname(admin) === path.join(commonDir, 'worktrees') && registeredGitFile(admin) === file;
 }
 
 /** Create a detached checkout of the exact commit resolved before worktree add. */
@@ -154,15 +193,35 @@ export function addWorktree(repoRoot: string, runId: string): Worktree | { error
     if (!runId || path.basename(runId) !== runId || runId === '.' || runId === '..')
       throw new Error('Invalid worktree id');
     const baseCommit = run(repoRoot, ['rev-parse', '--verify', 'HEAD^{commit}']);
-    const common = stamp(run(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
+    const commonDir = run(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+    const common = stamp(commonDir);
     fs.mkdirSync(root, { recursive: true });
     const wtPath = path.resolve(root, runId);
     // Never erase a previous run's only recovery copy.
     if (fs.existsSync(wtPath)) throw new Error(`Worktree already exists: ${wtPath}`);
-    run(repoRoot, ['worktree', 'add', '--detach', '--force', path.join(fs.realpathSync(root), runId), baseCommit]);
-    const identity = inspect(wtPath);
-    if (identity.commonDir !== common || run(wtPath, ['rev-parse', 'HEAD']) !== baseCommit)
-      throw new Error('Unexpected checkout');
+    // Reserve the directory before Git (including post-checkout hooks) can touch it.
+    fs.mkdirSync(wtPath);
+    const owned = stamp(wtPath);
+    const checkout = fs.realpathSync(wtPath);
+    let identity: Worktree['identity'];
+    try {
+      run(repoRoot, ['worktree', 'add', '--detach', '--force', checkout, baseCommit]);
+      identity = inspect(wtPath);
+      if (identity.root !== owned || identity.commonDir !== common || run(wtPath, ['rev-parse', 'HEAD']) !== baseCommit)
+        throw new Error('Unexpected checkout');
+    } catch (err) {
+      try {
+        if (stamp(wtPath) === owned && stamp(commonDir) === common) {
+          // A post-checkout hook can fail after Git registered the worktree.
+          if (!fs.existsSync(path.join(checkout, '.git'))) fs.rmdirSync(wtPath);
+          else if (linkedTo(checkout, commonDir) && stamp(wtPath) === owned)
+            git(['worktree', 'remove', '--force', checkout], repoRoot);
+        }
+      } catch {
+        // Preserve the original setup error if ownership is uncertain or cleanup fails.
+      }
+      throw err;
+    }
     const wt = { path: wtPath, baseCommit, identity };
     created.set(wtPath, structuredClone(wt));
     return wt;
@@ -180,16 +239,25 @@ export interface Handoff {
   error?: string;
 }
 
-function digest(file: string): string {
-  const hash = createHash('sha256');
+function digest(file: string, gitBlob?: string): string {
+  const hash = createHash(gitBlob?.length === 40 ? 'sha1' : 'sha256');
   const fd = fs.openSync(file, 'r');
   try {
+    if (gitBlob) hash.update(`blob ${fs.fstatSync(fd).size}\0`);
     const buf = Buffer.allocUnsafe(64 * 1024);
     let n;
     while ((n = fs.readSync(fd, buf)) > 0) hash.update(buf.subarray(0, n));
     return hash.digest('hex');
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+export function matchesPatch(file: string, expected: string) {
+  try {
+    return fs.lstatSync(file).isFile() && digest(file) === expected;
+  } catch {
+    return false;
   }
 }
 
@@ -224,6 +292,21 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     }
     local('read-tree', tree);
     local('add', '-A', '--', '.');
+    // Compare against the pinned base, not the child's index: a builder can
+    // stage an embedded repository whose objects still live only in this checkout.
+    const raw = local('diff', '--cached', '--raw', '-z', '--no-renames', '--ignore-submodules=none', base, '--').split(
+      '\0',
+    );
+    for (let i = 0; i < raw.length - 1; i += 2) {
+      if (!/^:(?!160000 )\d+ 160000 /.test(raw[i]!)) continue;
+      const nested = path.join(root, raw[i + 1]!);
+      if (!fs.lstatSync(path.join(nested, '.git'), { throwIfNoEntry: false })?.isFile()) {
+        throw new Error('Cannot export an embedded nested repository');
+      }
+    }
+    // Gitlinks cannot represent uncommitted content in nested repositories.
+    const unstaged = local('diff-files', '--raw', '--ignore-submodules=none', '--');
+    if (/^:160000 /m.test(unstaged)) throw new Error('Cannot export dirty submodule contents');
     const diff = [
       'diff',
       '--cached',
@@ -235,6 +318,9 @@ function snapshot(root: string, base: string, output: string): Omit<Handoff, 'pa
     ];
     const status = local(...diff, '--name-status', base, '--').replace(/^([A-Z])\t/gm, '$1  ');
     const changedFiles = status ? status.split('\n').length : 0;
+    if (!changedFiles && tree !== 'HEAD' && tree !== local('rev-parse', `${base}^{tree}`)) {
+      throw new Error('Index-only changes require manual recovery');
+    }
     local(...diff, '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/', `--output=${output}`, base, '--');
     if ((fs.statSync(output).size === 0) !== (changedFiles === 0)) throw new Error('Incomplete Git patch');
     if (changedFiles) {
@@ -255,6 +341,25 @@ export function captureHandoff(worktree: string | Worktree, patchPath: string): 
   return capture(typeof worktree === 'string' ? created.get(worktree) : worktree, patchPath);
 }
 
+// Publish an independent copy before a command can erase the checkout delta.
+// A prior attempt's recovery file may still be referenced by an older receipt.
+function preserveInput(patchPath: string, backup: string, sha: string): boolean {
+  if (fs.existsSync(backup)) {
+    if (!fs.lstatSync(backup).isFile() || digest(backup) !== sha) throw new Error('Invalid recovery patch');
+    return false;
+  }
+  const dir = fs.mkdtempSync(path.join(path.dirname(patchPath), '.capture-'));
+  try {
+    const copy = path.join(dir, 'input');
+    fs.copyFileSync(patchPath, copy);
+    if (digest(copy) !== sha) throw new Error('Input patch changed during check');
+    fs.renameSync(copy, backup);
+    return true;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function capture(wt: Worktree | undefined, patchPath: string, input?: Verification): Handoff {
   try {
     if (!wt || !verifyWorktree(wt)) throw new Error('Invalid worktree identity');
@@ -265,16 +370,15 @@ function capture(wt: Worktree | undefined, patchPath: string, input?: Verificati
       const output = path.join(dir, 'snapshot.patch');
       const result = snapshot(wt.path, wt.baseCommit, output);
       if (!verifyWorktree(wt)) throw new Error('Worktree identity changed during capture');
+      // A clean retry also supersedes the old receipt. Keep the prior patch
+      // discoverable even if there is no new patch to rename over it.
+      if (!input && fs.existsSync(patchPath)) {
+        const prior = digest(patchPath);
+        if (prior !== result.patchSha256) preserveInput(patchPath, `${patchPath}.${prior}.input`, prior);
+      }
       if (result.changedFiles) {
-        // A check can replace the entire delta. Preserve the builder's original
-        // patch separately before publishing different bytes over it.
-        if (input?.inputSha256 && result.patchSha256 !== input.inputSha256) {
-          const backup = `${patchPath}.${input.inputSha256}.input`;
-          if (digest(patchPath) !== input.inputSha256) throw new Error('Input patch changed during check');
-          fs.copyFileSync(patchPath, path.join(dir, 'input'));
-          fs.renameSync(path.join(dir, 'input'), backup);
-          input.recoveryPath = backup;
-        }
+        if (input?.inputSha256 && result.patchSha256 !== input.inputSha256 && digest(patchPath) !== input.inputSha256)
+          throw new Error('Input patch changed during check');
         fs.renameSync(output, patchPath);
       }
       return { ...result, patchPath: result.changedFiles ? patchPath : null };
@@ -293,6 +397,8 @@ export interface HandoffCheck {
   authorized: (command: string) => boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Child wall-clock deadline, including time spent capturing the input. */
+  deadline?: number;
 }
 
 export interface Verification {
@@ -329,6 +435,16 @@ function commandStart(root: string, command: string): boolean {
   });
 }
 
+// A hard-killed host cannot run its abort handler. Only this group leader
+// and its watcher inherit the host pipe; the configured command never sees it.
+const HOST_BOUND_CHECK = `( IFS= read -r _ <&3 || kill -KILL -- "-$$" ) &
+watch=$!
+bash --noprofile --norc -c "$1" 3<&-
+status=$?
+kill "$watch" 2>/dev/null
+wait "$watch" 2>/dev/null
+exit "$status"`;
+
 function runCheck(
   root: string,
   command: string,
@@ -336,14 +452,18 @@ function runCheck(
 ): Promise<Pick<Verification, 'outcome' | 'exitCode'>> {
   return new Promise((resolve) => {
     const { signal, timeoutMs = 60_000 } = check;
-    const limit = Number.isFinite(timeoutMs) ? Math.max(1, Math.min(timeoutMs, 300_000)) : 60_000;
-    const child = spawn('bash', ['--noprofile', '--norc', '-c', command], {
+    const remaining = (check.deadline ?? Infinity) - Date.now();
+    if (remaining <= 0) return resolve({ outcome: 'timed-out' });
+    const limit = Math.min(remaining, Number.isFinite(timeoutMs) ? Math.max(1, Math.min(timeoutMs, 300_000)) : 60_000);
+    const posix = process.platform !== 'win32';
+    const args = posix ? [HOST_BOUND_CHECK, 'pi-verify', command] : [command];
+    const child = spawn('bash', ['--noprofile', '--norc', '-c', ...args], {
       cwd: root,
       env: checkoutEnv(),
-      detached: process.platform !== 'win32',
-      stdio: 'ignore',
+      detached: posix,
+      stdio: posix ? ['ignore', 'ignore', 'ignore', 'pipe'] : 'ignore',
     });
-    let stopped: 'cancelled' | 'timed-out' | undefined;
+    let stopped: 'cancelled' | 'timed-out' | 'failed' | undefined;
     const stop = (reason: typeof stopped) => {
       if (stopped || !child.pid) return;
       stopped = reason;
@@ -361,6 +481,15 @@ function runCheck(
     child.once('close', (code) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
+      // The shell exited but a background writer may still own the isolated group.
+      if (!stopped && child.pid && process.platform !== 'win32') {
+        try {
+          process.kill(-child.pid, 0);
+          stop('failed');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') stopped = 'failed';
+        }
+      }
       resolve({ outcome: stopped ?? (code === 0 ? 'passed' : 'failed'), ...(code !== null && { exitCode: code }) });
     });
     child.once('error', () => {
@@ -381,7 +510,8 @@ export async function captureVerifiedHandoff(
   const verification: Verification = { baseCommit: wt.baseCommit, outcome: 'not-run', verdict: 'unverified' };
   if (input.patchPath && input.patchSha256) verification.inputSha256 = verification.exportSha256 = input.patchSha256;
   const command = check?.command;
-  if (!input.patchPath || !check || typeof command !== 'string' || !commandStart(wt.path, command))
+  const sha = input.patchSha256;
+  if (!input.patchPath || !sha || !check || typeof command !== 'string' || !commandStart(wt.path, command))
     return { ...input, verification };
   verification.command = command;
   const authorized = () => {
@@ -394,13 +524,30 @@ export async function captureVerifiedHandoff(
   if (check.signal?.aborted) verification.outcome = 'cancelled';
   else if (!authorized()) verification.outcome = 'denied';
   else {
-    if (verifyWorktree(wt) && !check.signal?.aborted) {
-      Object.assign(verification, await runCheck(wt.path, command, check).catch(() => ({ outcome: 'failed' })));
+    const backup = `${patchPath}.${sha}.input`;
+    let fresh: boolean;
+    try {
+      fresh = preserveInput(patchPath, backup, sha);
+      if (verifyWorktree(wt) && !check.signal?.aborted) {
+        Object.assign(verification, await runCheck(wt.path, command, check).catch(() => ({ outcome: 'failed' })));
+      }
+      // Revalidate before overwriting the mutable handoff or advertising recovery.
+      preserveInput(patchPath, backup, sha);
+    } catch (err) {
+      delete verification.exportSha256;
+      return { status: '', patchPath: null, changedFiles: 0, error: errorMessage(err), verification };
     }
     const result = capture(wt, patchPath, verification);
     if (result.patchPath && result.patchSha256) verification.exportSha256 = result.patchSha256;
     else delete verification.exportSha256;
-    if (!result.patchPath) verification.recoveryPath = input.patchPath;
+    if (result.patchSha256 !== sha || check.signal?.aborted) verification.recoveryPath = backup;
+    else if (fresh) {
+      try {
+        fs.unlinkSync(backup);
+      } catch {
+        // A redundant recovery copy is harmless.
+      }
+    }
     const stillAllowed = verification.outcome === 'passed' && authorized();
     if (check.signal?.aborted) verification.outcome = 'cancelled';
     else if (stillAllowed && result.patchPath && verifyWorktree(wt)) {
@@ -413,13 +560,16 @@ export async function captureVerifiedHandoff(
 
 /** Compare only Git state. A newer HEAD is not the original snapshot, even if the files match. */
 export function compareHandoff(
-  root: string,
+  cwd: string,
   record: Pick<Verification, 'baseCommit' | 'exportSha256'>,
 ): 'same-snapshot' | 'changed' | 'unknown' {
   try {
     if (!validCommit(record.baseCommit) || !record.exportSha256 || !/^[a-f0-9]{64}$/.test(record.exportSha256))
       return 'unknown';
-    if (findRepoRoot(root) !== fs.realpathSync(root)) return 'unknown';
+    const root = findRepoRoot(cwd);
+    if (!root || !path.isAbsolute(root)) return 'unknown';
+    const actual = fs.realpathSync(cwd);
+    if (actual !== root && !actual.startsWith(root + path.sep)) return 'unknown';
     const checkout = stamp(root);
     const head = () => run(root, ['rev-parse', '--verify', 'HEAD^{commit}']);
     if (head() !== record.baseCommit) return 'changed';

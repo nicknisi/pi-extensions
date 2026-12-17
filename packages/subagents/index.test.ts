@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -6,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as shared from '@nicknisi/pi-shared';
 import { readRunArtifacts, type SpawnOptions, type SpawnResult } from '@nicknisi/pi-shared';
 import subagents, { type SubagentsOptions } from './index.js';
+import { acquireVerifier, withWriters } from './checkout-barrier.js';
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 interface Tool {
@@ -54,6 +56,7 @@ function loadExtension(options?: SubagentsOptions, builtins: string[] = []) {
   const entries: Array<{ customType: string; data: unknown }> = [];
   let active: string[] = [...builtins];
   const pi = {
+    exec: vi.fn<ExtensionAPI['exec']>(),
     on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
     registerTool: (tool: Tool) => tools.set(tool.name, tool),
     registerCommand: (name: string, command: { handler: Handler }) => commands.set(name, command),
@@ -70,6 +73,12 @@ function loadExtension(options?: SubagentsOptions, builtins: string[] = []) {
   return {
     messages,
     entries,
+    exec: pi.exec,
+    command: (name: string, args: string, ctx: unknown) => commands.get(name)!.handler(args, ctx),
+    fleet: (params: Record<string, unknown>, ctx: unknown) =>
+      tools.get('fleet')!.execute('list', params, undefined, undefined, ctx),
+    cancel: (runId: string, ctx: unknown) =>
+      tools.get('fleet')!.execute('cancel', { action: 'cancel', runId }, undefined, undefined, ctx),
     get dispatch() {
       return tools.get('dispatch')!;
     },
@@ -189,16 +198,22 @@ describe('profile trust and admission', () => {
     const call = (task: object) => ext.dispatch.execute('checks', { tasks: [task] }, undefined, undefined, ctx);
     expect((await call(spec)).content[0]?.text).toContain('refused');
     trust = true;
+    await ext.emit('session_start', {}, ctx);
+    expect(ext.dispatch.description).toContain('builder');
     for (const task of [
       { ...spec, worktree: false },
       { ...spec, verification: 'true' },
       { ...spec, tools: undefined, profile: 'reviewer' },
     ]) {
-      expect((await call(task)).content[0]?.text).toContain('refused');
+      expect((await call(task)).content[0]?.text).toContain('explicitly requested bash');
     }
     expect(runtime.started).toEqual([]);
-    const allowed = call(spec);
-    expect(await runtime.until('verify')).toMatchObject({ verification: 'check', worktree: true });
+    const allowed = call({ ...spec, profile: 'reviewer' });
+    expect(await runtime.until('verify')).toMatchObject({
+      verification: 'check',
+      worktree: true,
+      systemPrompt: 'builder',
+    });
     runtime.finish('verify');
     await allowed;
   });
@@ -270,7 +285,290 @@ describe('profile trust and admission', () => {
   });
 });
 
+function saveRun(runId: string, fields: object) {
+  const dir = path.join(subagentsRoot, 'runs', 'subagents');
+  fs.mkdirSync(dir, { recursive: true });
+  const run = {
+    namespace: 'subagents',
+    runId,
+    status: 'completed',
+    startedAt: Date.now(),
+    promptPreview: runId,
+    ...fields,
+  };
+  fs.writeFileSync(path.join(dir, `${runId}.json`), JSON.stringify(run));
+  return path.join(dir, `${runId}.patch`);
+}
+
+describe('handoff commands', () => {
+  it('uses the preview bytes for git even if the patch is replaced while waiting for a writer slot', async () => {
+    const cwd = tmp();
+    const preview = Buffer.concat([Buffer.from('diff --git a/f b/f\nGIT binary patch\n'), Buffer.from([0, 255, 128])]);
+    const digest = createHash('sha256').update(preview).digest('hex');
+    const patch = saveRun('snapshot', {
+      worktree: { path: '/wt' },
+      storage: { report: 'saved', transcript: 'disabled', patch: 'saved' },
+      verification: { outcome: 'passed', verdict: 'same-patch', inputSha256: digest, exportSha256: digest },
+    });
+    fs.writeFileSync(patch, preview);
+    const ext = loadExtension();
+    const seen: Buffer[] = [];
+    ext.exec.mockImplementation(async (_, args) => {
+      seen.push(fs.readFileSync(args[2]!));
+      return { code: 0, stdout: '', stderr: '', killed: false, truncated: false };
+    });
+    const ctx = fakeCtx({ cwd, hasUI: true });
+    const release = await acquireVerifier(cwd, new AbortController().signal);
+    try {
+      Object.assign(ctx.ui, {
+        custom(build: (tui: object, theme: object) => { handleInput(data: string): void }) {
+          const overlay = build({ requestRender() {} }, { fg: (_: string, text: string) => text });
+          overlay.handleInput('\r');
+        },
+      });
+      await ext.command('patches', '', ctx);
+      expect(seen).toEqual([preview]);
+      fs.writeFileSync(patch, 'replacement');
+    } finally {
+      release();
+    }
+    await waitFor(() => ctx.notes[0]);
+    expect(ctx.notes[0]).toContain('Applied patch');
+    expect(seen).toEqual([preview, preview]);
+    expect(ext.exec.mock.calls[1]?.[1][1]).toBe('--3way');
+    // A decision belongs to the bytes actually integrated, not a newer file at the same path.
+    Object.assign(ctx.ui, { custom: vi.fn() });
+    await ext.command('patches', '', ctx);
+    expect(seen.at(-1)).toEqual(Buffer.from('replacement'));
+    fs.writeFileSync(patch, preview);
+    const count = seen.length;
+    await ext.command('patches', '', ctx);
+    expect(seen).toHaveLength(count);
+  });
+
+  it('lets Escape dismiss a queued patch without applying it when the writer releases', async () => {
+    const cwd = tmp();
+    fs.writeFileSync(saveRun('blocked', { worktree: { path: '/wt' } }), 'preview');
+    const ext = loadExtension();
+    ext.exec.mockResolvedValue({ code: 0, stdout: '', stderr: '', killed: false, truncated: false });
+    const close = vi.fn();
+    const ctx = fakeCtx({ cwd, hasUI: true });
+    Object.assign(ctx.ui, {
+      custom(build: (...args: unknown[]) => { handleInput(key: string): void }) {
+        const overlay = build({ requestRender() {} }, { fg: (_: string, t: string) => t }, {}, close);
+        overlay.handleInput('\r');
+        overlay.handleInput('\x1b');
+      },
+    });
+    const release = await acquireVerifier(cwd, new AbortController().signal);
+    try {
+      await ext.command('patches', '', ctx);
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+    }
+    await withWriters(
+      cwd,
+      new AbortController().signal,
+      async () => {},
+      async () => {},
+    );
+    expect(ext.exec).toHaveBeenCalledTimes(1);
+    expect(ext.exec.mock.calls[0]![1][1]).toBe('--check');
+  });
+
+  it('never restores a stale live recovery path over validated backup metadata', async () => {
+    const runId = 'stale-copy';
+    const digest = createHash('sha256').update('old').digest('hex');
+    const backup = path.join(subagentsRoot, 'runs', 'subagents', runId + '.patch.' + digest + '.input');
+    const run = {
+      runId,
+      namespace: 'subagents',
+      status: 'failed' as const,
+      startedAt: Date.now(),
+      promptPreview: 'changed',
+      verification: {
+        command: 'run',
+        outcome: 'passed' as const,
+        verdict: 'recheck-required' as const,
+        baseCommit: 'b'.repeat(40),
+        inputSha256: digest,
+        exportSha256: 'c'.repeat(64),
+        recoveryPath: backup,
+      },
+    };
+    saveRun(runId, run);
+    fs.writeFileSync(backup, 'old');
+    controlledRuntime();
+    const ext = loadExtension();
+    const live = vi.mocked(shared.createSubagentRuntime).mock.results.at(-1)!.value;
+    live.listRuns = () => [run];
+    const ctx = fakeCtx({ cwd: tmp(), hasUI: true });
+    const inspect = () => ext.fleet({ action: 'result', runId }, ctx);
+    expect((await inspect()).content[0]?.text).toContain(backup);
+    fs.writeFileSync(backup, 'corrupt');
+    const result = await inspect();
+    expect(result.content[0]?.text).not.toContain(backup);
+    expect(JSON.stringify(result.details)).not.toContain(backup);
+  });
+
+  it('does not authorize a missing run through a differently named JSON file', async () => {
+    const ext = loadExtension();
+    const patch = saveRun('orphan', { worktree: { path: '/wt' } });
+    fs.renameSync(patch.replace('.patch', '.json'), path.join(path.dirname(patch), 'other.json'));
+    fs.writeFileSync(patch.replace('.patch', '.json'), '{');
+    fs.writeFileSync(patch, 'untrusted');
+    await ext.command('patches', '', fakeCtx({ cwd: tmp(), hasUI: true }));
+    expect(ext.exec).not.toHaveBeenCalled();
+  });
+
+  it('never preflights orphan, corrupt or history-limited handoffs', async () => {
+    const ext = loadExtension();
+    const patch = saveRun('broken', { worktree: { path: '/wt' } });
+    fs.writeFileSync(patch, 'diff');
+    fs.writeFileSync(patch.replace('.patch', '.json'), '{');
+    fs.writeFileSync(path.join(path.dirname(patch), 'orphan.patch'), 'diff');
+    // Don't depend on filesystem traversal order to decide which run falls outside the cap.
+    const paths = Array.from({ length: 501 }, (_, i) => saveRun(`run-${i}`, { worktree: { path: '/wt' } }));
+    const visible = new Set(readRunArtifacts(path.join(subagentsRoot, 'runs')).map((run) => run.runId));
+    const hidden = paths.find((file) => !visible.has(path.basename(file, '.patch')));
+    expect(hidden).toBeDefined();
+    fs.writeFileSync(hidden!, 'diff');
+    const ctx = fakeCtx({ cwd: tmp(), hasUI: true });
+    await ext.command('patches', '', ctx);
+    expect(ctx.notes).toEqual(['No pending patches.']);
+    expect(ext.exec).not.toHaveBeenCalled();
+  });
+
+  it('compares only an exact or unique visible freshness prefix, never ambiguous or missing IDs', async () => {
+    const ext = loadExtension(undefined, ['bash', 'read']);
+    const ctx = { ...fakeCtx({ cwd: tmp(), hasUI: true }), isProjectTrusted: () => true };
+    for (const runId of ['abcdef12-123', 'abcdef34-456']) {
+      saveRun(runId, { verification: { outcome: 'passed', verdict: 'same-patch', baseCommit: runId } });
+    }
+    const compare = vi.spyOn(shared, 'compareHandoff').mockReturnValue('changed');
+    for (const id of ['abcdef12', 'abcdef34-456', 'abcdef', 'missing', '']) {
+      await ext.command('fleet', `freshness ${id}`, ctx);
+    }
+    expect(compare.mock.calls.map(([, receipt]) => receipt.baseCommit)).toEqual(['abcdef12-123', 'abcdef34-456']);
+    expect(ctx.notes).toEqual([
+      expect.stringContaining('Git export: changed'),
+      expect.stringContaining('Git export: changed'),
+      expect.stringContaining('Ambiguous'),
+      expect.stringContaining('No run matches'),
+      expect.stringContaining('Usage:'),
+    ]);
+  });
+});
+
 describe('checkout scheduling', () => {
+  function queuedPair() {
+    const cwd = tmp();
+    const sessionFile = path.join(tmp(), 'parent.jsonl');
+    for (const [runId, options] of [
+      ['writer', { tools: ['edit'] }],
+      ['verifier', { tools: ['read'], freshVerifier: true }],
+    ] as const) {
+      saveRun(runId, {
+        status: 'aborted',
+        interrupted: true,
+        ownerSession: sessionFile,
+        resume: { prompt: runId, projectProfile: true, cwd, parentSession: sessionFile, ...options },
+      });
+    }
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const blocker = withWriters(
+      cwd,
+      new AbortController().signal,
+      async () => {},
+      () => held,
+    );
+    return {
+      ctx: { ...fakeCtx({ cwd, sessionFile, hasUI: true }), isProjectTrusted: () => true },
+      unblock: () => {
+        release();
+        return blocker;
+      },
+    };
+  }
+
+  it.each(['trust', 'cwd'])('refuses queued writer and verifier resumes after a change of %s', async (change) => {
+    const runtime = controlledRuntime();
+    const ext = loadExtension();
+    const { ctx, unblock } = queuedPair();
+    try {
+      await ext.emit('session_start', {}, ctx);
+      expect(runtime.started).toEqual([]);
+      if (change === 'trust') ctx.isProjectTrusted = () => false;
+      else ctx.cwd = tmp();
+      await unblock();
+      await waitFor(() => ext.messages[1]);
+      expect(ctx.notes.filter((note) => note.includes('not trusted'))).toHaveLength(2);
+      expect(runtime.started).toEqual([]);
+    } finally {
+      await unblock();
+      await ext.emit('session_shutdown', {}, ctx);
+    }
+  });
+
+  it('retries both queued roles after host exit but durably cancels both before the next restart', async () => {
+    const ext = loadExtension();
+    const { ctx, unblock } = queuedPair();
+    const saved = () => readRunArtifacts(path.join(subagentsRoot, 'runs'));
+    try {
+      await ext.emit('session_start', {}, ctx);
+      await ext.emit('session_shutdown', {}, ctx);
+      expect(saved().filter((run) => run.interrupted)).toHaveLength(2);
+      await ext.emit('session_start', {}, ctx);
+      const list = await ext.fleet({ action: 'list' }, ctx);
+      expect(list.details.runs).toEqual(
+        expect.arrayContaining(
+          ['writer', 'verifier'].map((runId) => expect.objectContaining({ runId, status: 'queued' })),
+        ),
+      );
+      for (const id of ['writer', 'verifier'])
+        expect((await ext.cancel(id, ctx)).content[0]?.text).toContain('Cancelled');
+      await ext.emit('session_shutdown', {}, ctx);
+      expect(saved()).toHaveLength(2);
+      for (const run of saved()) {
+        expect(run.status).toBe('aborted');
+        expect(run.interrupted).toBeFalsy();
+      }
+      ctx.notes.length = 0;
+      await ext.emit('session_start', {}, ctx);
+      expect(ctx.notes.join(' ')).not.toContain('Resuming');
+    } finally {
+      await ext.emit('session_shutdown', {}, ctx);
+      await unblock();
+    }
+  });
+  it.each(['writer', 'verifier'])('rechecks trust before launching a queued project %s', async (role) => {
+    const cwd = tmp();
+    const runtime = controlledRuntime();
+    profile(path.join(cwd, '.pi', 'agents'), 'delayed', role === 'writer' ? 'write' : 'read');
+    const ext = loadExtension();
+    let trusted = true;
+    const ctx = { ...fakeCtx({ cwd, hasUI: false }), isProjectTrusted: () => trusted };
+    await ext.emit('session_start', {}, ctx);
+    const delayed = {
+      task: 'later',
+      profile: 'reviewer',
+      ...(role === 'writer' ? { allowTreeMutation: true } : { freshVerifier: true, background: true }),
+    };
+    const result = ext.dispatch.execute('wait', { tasks: [{ task: 'first' }, delayed] }, undefined, undefined, ctx);
+    await runtime.until('first');
+    trusted = false;
+    runtime.finish('first');
+    await vi.waitFor(() => expect(runtime.started).toHaveLength(1));
+    await new Promise((resolve) => setImmediate(resolve));
+    if (runtime.started.length > 1) runtime.finish('later');
+    expect((await result).content[0]?.text).toMatch(/not trusted/);
+    expect(runtime.started.map((s) => s.prompt)).toEqual(['first']);
+  });
+
   it('does not strand writer reservations on cancellation or a failed parallel batch', async () => {
     const runtime = controlledRuntime();
     const ext = loadExtension();

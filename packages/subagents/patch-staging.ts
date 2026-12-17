@@ -73,34 +73,47 @@ export interface PatchFileRef {
 }
 
 export interface PatchCandidate extends PatchFileRef {
-  /** The run artifact, when one exists (orphan patches have none). */
-  run: RunArtifact | undefined;
+  run: RunArtifact;
 }
 
 /**
- * Keep only patches worth stamping and offering: every patch without an
- * apply/discard decision, from any namespace or repository, orphans included.
- * Decided patches are skipped up front so they never pay for a pre-flight.
+ * Only a completed worktree run can attest to a settled export. Missing
+ * records (including those outside the bounded history) are not permission.
  */
 export function selectPendingPatches(
   files: PatchFileRef[],
-  artifacts: Map<string, RunArtifact>,
+  artifacts: RunArtifact[],
   decisions: Record<string, unknown>,
 ): PatchCandidate[] {
-  return (
-    files
-      .filter((file) => !decisions[file.patchPath])
-      .map((file) => ({ ...file, run: artifacts.get(file.runId) }))
-      // A pre-check or interrupted snapshot is recovery material, not a settled export.
-      .filter(
-        ({ run }) =>
-          !run ||
-          (!run.interrupted &&
-            run.status !== 'running' &&
-            run.status !== 'queued' &&
-            (!run.storage?.patch || run.storage.patch === 'saved')),
-      )
-  );
+  const runs = new Map<string, RunArtifact | undefined>();
+  for (const run of artifacts) {
+    if (typeof run.namespace !== 'string') continue;
+    const key = `${run.namespace}/${run.runId}`;
+    // Conflicting records cannot establish which snapshot is final.
+    runs.set(key, runs.has(key) ? undefined : run);
+  }
+  const pending: PatchCandidate[] = [];
+  for (const file of files) {
+    if (decisions[file.patchPath]) continue;
+    const namespace = path.basename(path.dirname(file.patchPath));
+    const run = runs.get(`${namespace}/${file.runId}`);
+    if (!run || run.status !== 'completed' || run.interrupted || !Number.isFinite(run.startedAt)) continue;
+    if (typeof run.worktree?.path !== 'string' || !run.worktree.path) continue;
+    if (run.worktree.patchPath !== undefined && run.worktree.patchPath !== file.patchPath) continue;
+    // Legacy runs have no storage record. A new, incomplete record is not legacy.
+    const { storage, verification } = run;
+    if (
+      storage !== undefined &&
+      (storage?.patch !== 'saved' ||
+        !['saved', 'partial'].includes(storage.report) ||
+        !['saved', 'unavailable', 'disabled'].includes(storage.transcript))
+    )
+      continue;
+    if (verification !== undefined && (verification?.outcome !== 'passed' || verification.verdict !== 'same-patch'))
+      continue;
+    pending.push({ ...file, run });
+  }
+  return pending;
 }
 
 /** A standalone patch holding one hunk under its owning file's header, for `git apply`. */

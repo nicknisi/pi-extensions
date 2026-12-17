@@ -12,7 +12,13 @@ export function mergeFleet(persisted: RunArtifact[], live: RunArtifact[]): RunAr
   for (const record of persisted) byId.set(record.runId, record);
   for (const record of live) {
     const stored = byId.get(record.runId);
-    byId.set(record.runId, { ...stored, ...record, output: record.output ?? stored?.output });
+    const merged = { ...stored, ...record, output: record.output ?? stored?.output };
+    // Live receipts predate on-disk backup validation.
+    if (merged.verification?.recoveryPath && !stored?.recoveryPatches?.includes(merged.verification.recoveryPath)) {
+      const { recoveryPath: _stale, ...receipt } = merged.verification;
+      merged.verification = receipt;
+    }
+    byId.set(record.runId, merged);
   }
   return [...byId.values()].sort((a, b) => b.startedAt - a.startedAt);
 }

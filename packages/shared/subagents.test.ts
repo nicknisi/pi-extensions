@@ -5,6 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -58,6 +59,21 @@ function gitRepo(): string {
 }
 
 describe('createSharedSlots', () => {
+  it('removes an aborted waiter and admits the next eligible runtime without waiting for release', async () => {
+    const slots = createSharedSlots();
+    await slots.acquire(1);
+    const controller = new AbortController();
+    const blocked = slots.acquire(1, controller.signal);
+    const next = slots.acquire(2);
+    controller.abort();
+    await expect(blocked).rejects.toMatchObject({ name: 'AbortError' });
+    await next;
+    expect(slots.active()).toBe(2);
+    slots.release();
+    slots.release();
+    expect(slots.active()).toBe(0);
+  });
+
   it('admits each waiter against its own ceiling, first come first served', async () => {
     const slots = createSharedSlots();
     for (let i = 0; i < 8; i++) await slots.acquire(16);
@@ -129,13 +145,26 @@ describe('sweepRunArtifacts', () => {
     const root = tmpRoot();
     const file = writeArtifact(root, 'workers', { runId: 'retry', endedAt: 1 });
     const patch = file.replace(/\.json$/, '.patch');
-    const backup = patch + '.' + 'a'.repeat(64) + '.input';
+    const backup = patch + '.' + createHash('sha256').update('recover').digest('hex') + '.input';
     const unrelated = [patch + '.garbage.input', backup + '.copy', backup.replace('retry.', 'other.')];
     for (const f of [backup, ...unrelated]) fs.writeFileSync(f, 'recover');
     expect(readRunArtifacts(root)[0]).toMatchObject({ recoveryPatches: [backup] });
     expect(sweepRunArtifacts(root).deleted).toBe(1);
     expect(fs.existsSync(backup)).toBe(false);
     for (const f of unrelated) expect(fs.existsSync(f)).toBe(true);
+  });
+
+  it('only identifies the surviving input as recovery when a named backup was corrupted', () => {
+    const root = tmpRoot();
+    const hash = createHash('sha256').update('original').digest('hex');
+    const file = writeArtifact(root, 'workers', {
+      runId: 'broken',
+      verification: { baseCommit: 'a'.repeat(40), inputSha256: hash, verdict: 'unverified', outcome: 'failed' },
+    });
+    const patch = file.replace(/\.json$/, '.patch');
+    fs.writeFileSync(patch, 'original');
+    fs.writeFileSync(patch + '.' + hash + '.input', 'broken');
+    expect(readRunArtifacts(root)[0]?.recoveryPatches).toEqual([patch]);
   });
 
   it('reaps queued/running records whose hostPid belongs to a dead process', () => {
@@ -183,7 +212,7 @@ describe('sweepRunArtifacts', () => {
     expect(sweepRunArtifacts(root).reaped).toBe(1);
   });
 
-  it("removes a ghost run's worktree when reaping (no leak on hard exit)", () => {
+  it('retains even a legacy ghost checkout when ownership and export cannot be proven', () => {
     const root = tmpRoot();
     const repo = gitRepo();
     const added = addWorktree(repo, 'ghost-wt');
@@ -199,10 +228,62 @@ describe('sweepRunArtifacts', () => {
 
     const result = sweepRunArtifacts(root);
     expect(result.reaped).toBe(1);
-    expect(fs.existsSync(added.path)).toBe(false);
+    expect(fs.existsSync(added.path)).toBe(true);
     const reaped = JSON.parse(fs.readFileSync(path.join(root, 'subagents', 'ghost-wt-run.json'), 'utf8'));
     expect(reaped.status).toBe('aborted');
-    expect(reaped.worktree).toBeUndefined();
+    expect(reaped.worktree.path).toBe(added.path);
+    expect(reaped.error).toContain('manual recovery');
+    removeWorktree(repo, added.path);
+  });
+
+  it('keeps a dead worker’s unexported edits and its recovery record across sweeps', () => {
+    const root = tmpRoot();
+    const repo = gitRepo();
+    const added = addWorktree(repo, 'dirty-ghost-' + path.basename(root));
+    if ('error' in added) throw new Error(added.error);
+    try {
+      const work = path.join(added.path, 'only.txt');
+      fs.writeFileSync(work, 'not exported');
+      const file = writeArtifact(root, 'subagents', {
+        runId: 'dirty',
+        status: 'running',
+        hostPid: 999999999,
+        worktree: { ...added, repoRoot: repo },
+      });
+      expect(sweepRunArtifacts(root).reaped).toBe(1);
+      expect(fs.readFileSync(work, 'utf8')).toBe('not exported');
+      expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({
+        status: 'aborted',
+        worktree: { path: added.path },
+      });
+      expect(sweepRunArtifacts(root, { now: Date.now() + ARTIFACT_RETENTION_MS + 1 }).deleted).toBe(0);
+      expect(fs.readFileSync(work, 'utf8')).toBe('not exported');
+    } finally {
+      removeWorktree(repo, added.path);
+    }
+  });
+
+  it('does not run a repository monitor hook while reaping a dead host', () => {
+    const root = tmpRoot(),
+      repo = gitRepo();
+    const wt = addWorktree(repo, 'monitor-' + path.basename(root));
+    if ('error' in wt) throw new Error(wt.error);
+    const monitor = path.join(root, 'monitor');
+    const sentinel = path.join(root, 'ran');
+    fs.writeFileSync(monitor, `#!/bin/sh\ntouch '${sentinel}'\n`, { mode: 0o700 });
+    execFileSync('git', ['config', 'core.fsmonitor', monitor], { cwd: repo });
+    try {
+      writeArtifact(root, 'workers', {
+        runId: 'ghost',
+        status: 'running',
+        hostPid: 999999999,
+        worktree: { ...wt, repoRoot: repo },
+      });
+      expect(sweepRunArtifacts(root).reaped).toBe(1);
+      expect(fs.existsSync(sentinel)).toBe(false);
+    } finally {
+      removeWorktree(repo, wt.path);
+    }
   });
 
   it('marks a durable ghost interrupted and keeps its worktree for resume', () => {

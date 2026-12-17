@@ -26,32 +26,37 @@ describe('selectPendingPatches', () => {
   it('does not offer an interrupted, pre-check or unavailable export for integration', () => {
     for (const state of [
       { interrupted: true },
-      { status: 'running' as const },
+      ...(['running', 'queued', 'aborted', 'failed'] as const).map((status) => ({ status })),
+      { namespace: 'other' },
+      { worktree: undefined },
+      { worktree: { path: '/wt', patchPath: '/other/run.patch' } },
+      { storage: { report: 'saved', transcript: 'saved' } as const },
       { storage: { report: 'saved', transcript: 'saved', patch: 'unavailable' } as const },
+      ...(['not-run', 'cancelled'] as const).map((outcome) => ({
+        verification: { baseCommit: 'base', outcome, verdict: 'unverified' as const },
+      })),
     ]) {
-      const runs = new Map([['run', { ...artifact('run'), ...state }]]);
-      expect(selectPendingPatches([{ runId: 'run', patchPath: 'run.patch' }], runs, {})).toEqual([]);
+      const runs = [{ ...artifact('run'), ...state }];
+      expect(selectPendingPatches([{ runId: 'run', patchPath: '/subagents/run.patch' }], runs, {})).toEqual([]);
     }
   });
 
-  it('keeps every undecided patch, from any repo, orphans included', () => {
+  it('keeps completed legacy and saved exports across repos, but never orphans or another namespace’s metadata', () => {
     const files = ['here', 'decided', 'other-repo', 'no-root', 'no-artifact'].map((runId) => ({
       runId,
       patchPath: `/runs/subagents/${runId}.patch`,
     }));
-    const artifacts = new Map(
-      [
-        artifact('here', '/repo'),
-        artifact('decided', '/repo'),
-        artifact('other-repo', '/elsewhere'),
-        artifact('no-root'),
-      ].map((a) => [a.runId, a] as const),
-    );
+    const artifacts: RunArtifact[] = [
+      { ...artifact('here', '/repo'), storage: { report: 'saved', transcript: 'disabled', patch: 'saved' } },
+      { ...artifact('here'), namespace: 'other', interrupted: true },
+      artifact('decided', '/repo'),
+      artifact('other-repo', '/elsewhere'),
+      artifact('no-root'),
+    ];
     const decisions = { '/runs/subagents/decided.patch': { decision: 'applied', at: 1 } };
     const pending = selectPendingPatches(files, artifacts, decisions);
-    expect(pending.map((c) => c.runId)).toEqual(['here', 'other-repo', 'no-root', 'no-artifact']);
-    expect(pending[0]!.run?.runId).toBe('here');
-    expect(pending[3]!.run).toBeUndefined();
+    expect(pending.map((c) => c.runId)).toEqual(['here', 'other-repo', 'no-root']);
+    expect(pending[0]!.run.namespace).toBe('subagents');
   });
 });
 

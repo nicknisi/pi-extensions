@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -9,6 +10,7 @@ import {
   captureHandoff,
   captureVerifiedHandoff,
   compareHandoff,
+  removeCleanWorktree,
   verifyWorktree,
   type Worktree,
 } from './worktree.js';
@@ -51,6 +53,89 @@ describe('pinned worktree capture', () => {
     const added = addWorktree(repo, 'another');
     if ('error' in added) throw new Error(added.error);
     expect(verifyWorktree(added)).toBe(true);
+  });
+
+  it.each(['unexpected HEAD', 'attached HEAD', 'replacement'] as const)(
+    'rolls back only its own checkout on %s',
+    (mode) => {
+      const target = path.join(path.dirname(wt.path), 'second');
+      const before = git(repo, 'worktree', 'list', '--porcelain');
+      const hooks = path.join(dir, 'hooks');
+      fs.mkdirSync(hooks);
+      git(repo, 'config', 'core.hooksPath', hooks);
+      const action = {
+        'unexpected HEAD': 'git commit --allow-empty -qm unexpected',
+        'attached HEAD': 'git symbolic-ref HEAD refs/heads/other',
+        replacement: 'mv "$PWD" "$PWD.old"; cp -R "$PWD.old" "$PWD"; touch "$PWD/keep"',
+      }[mode];
+      git(repo, 'branch', 'other');
+      fs.writeFileSync(path.join(hooks, 'post-checkout'), `#!/bin/sh\nset -e\n${action}\n`, { mode: 0o700 });
+      expect(addWorktree(repo, 'second')).toEqual({
+        error: mode === 'attached HEAD' ? 'Not a registered detached worktree' : 'Unexpected checkout',
+      });
+      if (mode === 'replacement') {
+        expect(fs.existsSync(path.join(target, 'keep'))).toBe(true);
+        expect(git(repo, 'worktree', 'list', '--porcelain')).toContain(`worktree ${target}`);
+      } else {
+        expect(fs.existsSync(target)).toBe(false);
+        expect(git(repo, 'worktree', 'list', '--porcelain')).toBe(before);
+      }
+    },
+  );
+
+  it('cleans a registered checkout even when post-checkout returns a failure', () => {
+    const hooks = path.join(dir, 'failing-hooks');
+    fs.mkdirSync(hooks);
+    git(repo, 'config', 'core.hooksPath', hooks);
+    fs.writeFileSync(path.join(hooks, 'post-checkout'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    const before = git(repo, 'worktree', 'list', '--porcelain');
+    expect(addWorktree(repo, 'retry')).toHaveProperty('error');
+    expect(git(repo, 'worktree', 'list', '--porcelain')).toBe(before);
+    expect(fs.existsSync(path.join(path.dirname(wt.path), 'retry'))).toBe(false);
+  });
+
+  it.each([true, false])('rejects a clean nested repository that would reduce to a gitlink (staged=%s)', (staged) => {
+    const nested = path.join(wt.path, 'unique');
+    git(wt.path, 'init', '-q', 'unique');
+    fs.writeFileSync(path.join(nested, 'only-copy'), 'keep');
+    git(nested, 'add', 'only-copy');
+    git(
+      nested,
+      '-c',
+      'commit.gpgsign=false',
+      '-c',
+      'user.email=t@example.org',
+      '-c',
+      'user.name=Test',
+      'commit',
+      '-qm',
+      'only commit',
+    );
+    if (staged) git(wt.path, '-c', 'advice.addEmbeddedRepo=false', 'add', 'unique');
+    expect(captureHandoff(wt, patch).error).toMatch(/nested repository/);
+    expect(git(nested, 'show', 'HEAD:only-copy')).toBe('keep');
+  });
+
+  it('allows Git to remove an unchanged checkout with ordinary tracked files', () => {
+    expect(removeCleanWorktree({ ...wt, repoRoot: repo })).toBe(true);
+    expect(fs.existsSync(wt.path)).toBe(false);
+    expect(git(repo, 'worktree', 'list', '--porcelain')).not.toContain(wt.path);
+  });
+
+  it('never removes bytes a Git clean filter would conceal', () => {
+    git(repo, 'config', 'filter.normalize.clean', 'sed s/changed/initial/');
+    fs.writeFileSync(path.join(repo, '.git', 'info', 'attributes'), 'a filter=normalize\n');
+    write('a', 'changed\n');
+    expect(git(wt.path, 'status', '--porcelain')).toBe('');
+    expect(removeCleanWorktree({ ...wt, repoRoot: repo })).toBe(false);
+    expect(fs.readFileSync(path.join(wt.path, 'a'), 'utf8')).toBe('changed\n');
+  });
+
+  it('leaves an existing checkout alone', () => {
+    write('keep');
+    expect(addWorktree(repo, 'run')).toEqual({ error: `Worktree already exists: ${wt.path}` });
+    expect(verifyWorktree(wt)).toBe(true);
+    expect(fs.existsSync(path.join(wt.path, 'keep'))).toBe(true);
   });
 
   it('captures unmerged contents and force-added files without resolving the real index', () => {
@@ -106,6 +191,31 @@ done
     expect(result.verification.verdict).toBe('unverified');
     expect(auth).not.toHaveBeenCalled();
     expect(sha()).toBe(prior);
+  });
+
+  it('does not certify a Git link when the nested working files are dirty', async () => {
+    git(wt.path, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', repo, 'nested');
+    const clean = await captureVerifiedHandoff(wt, patch, { command: 'true', authorized });
+    expect(clean.verification.verdict).toBe('same-patch');
+    git(wt.path, 'commit', '-qm', 'track submodule');
+    write('nested/a', 'committed update\n');
+    git(
+      path.join(wt.path, 'nested'),
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=t@example.org',
+      '-c',
+      'commit.gpgsign=false',
+      'commit',
+      '-qam',
+      'advance',
+    );
+    expect(captureHandoff(wt, patch)).toMatchObject({ patchPath: patch });
+    write('nested/a', 'uncommitted\n');
+    const dirty = await captureVerifiedHandoff(wt, patch, { command: 'true', authorized });
+    expect(dirty.verification.verdict).toBe('unverified');
+    expect(dirty.error).toMatch(/submodule/);
   });
 
   it('retains commit-only edits on both the old string API and a resumed record', () => {
@@ -192,6 +302,9 @@ describe('check evidence', () => {
     expect(compareHandoff(repo, verification)).toBe('changed');
     fs.writeFileSync(path.join(repo, 'a'), 'edited\n');
     expect(compareHandoff(repo, verification)).toBe('same-snapshot');
+    const sub = path.join(repo, 'src');
+    fs.mkdirSync(sub);
+    expect(compareHandoff(sub, verification)).toBe('same-snapshot');
     fs.writeFileSync(path.join(repo, 'extra'), 'extra');
     expect(compareHandoff(repo, verification)).toBe('changed');
     expect(compareHandoff(dir, verification)).toBe('unknown');
@@ -247,6 +360,95 @@ describe('check evidence', () => {
     });
   });
 
+  it.each(['empty', 'failed'])('preserves input through interrupted %s re-export and resumed capture', async (mode) => {
+    write('a');
+    const controller = new AbortController();
+    const marker = path.join(dir, 'ready');
+    const pending = captureVerifiedHandoff(wt, patch, {
+      command: `git restore a && ${mode === 'failed' ? 'mv .git missing && ' : ''}touch '${marker}' && sleep 10`,
+      authorized,
+      signal: controller.signal,
+    });
+    const original = fs.readFileSync(patch);
+    const hash = sha();
+    const backup = `${patch}.${hash}.input`;
+    try {
+      await vi.waitFor(() => expect(fs.existsSync(marker)).toBe(true));
+      expect(fs.readFileSync(backup)).toEqual(original);
+    } finally {
+      controller.abort('HOST_EXIT');
+    }
+    const result = await pending;
+    expect(result.patchPath).toBeNull();
+    expect(result.verification).toMatchObject({
+      outcome: 'cancelled',
+      verdict: 'unverified',
+      recoveryPath: backup,
+      inputSha256: hash,
+    });
+    expect(result.verification.exportSha256).toBeUndefined();
+    expect(sha()).toBe(hash);
+    if (mode === 'failed') {
+      expect(result.error).toContain('Invalid worktree identity');
+      expect(result.patchSha256).toBeUndefined();
+      fs.renameSync(path.join(wt.path, 'missing'), path.join(wt.path, '.git'));
+    } else {
+      expect(result.error).toBeUndefined();
+      expect(result.patchSha256).toBe(createHash('sha256').digest('hex'));
+    }
+    write('different');
+    expect(captureHandoff(wt, patch)).toMatchObject({ changedFiles: 1, patchPath: patch });
+    expect(sha()).not.toBe(hash);
+    expect(fs.readFileSync(backup)).toEqual(original);
+    // A later same-patch check must not unlink a previous attempt's backup.
+    fs.unlinkSync(path.join(wt.path, 'different'));
+    write('a');
+    const retry = await captureVerifiedHandoff(wt, patch, { command: 'true', authorized });
+    expect(retry.verification.verdict).toBe('same-patch');
+    expect(fs.readFileSync(backup)).toEqual(original);
+  });
+
+  it('does not run a destructive check or claim recovery if the backup cannot be published', async () => {
+    write('a');
+    captureHandoff(wt, patch);
+    const hash = sha();
+    fs.mkdirSync(`${patch}.${hash}.input`);
+    const result = await captureVerifiedHandoff(wt, patch, { command: 'git restore a', authorized });
+    expect(result.error).toBeTruthy();
+    expect(result.verification).toMatchObject({ outcome: 'not-run', verdict: 'unverified' });
+    expect(result.verification.recoveryPath).toBeUndefined();
+    expect(sha()).toBe(hash);
+    expect(fs.readFileSync(path.join(wt.path, 'a'), 'utf8')).toBe('edited\n');
+  });
+
+  it('fails closed before replacing the handoff if the check corrupts its backup', async () => {
+    write('a');
+    captureHandoff(wt, patch);
+    const hash = sha();
+    const result = await captureVerifiedHandoff(wt, patch, {
+      command: `echo different > a && echo broken > '${patch}.${hash}.input'`,
+      authorized,
+    });
+    expect(result.error).toContain('Invalid recovery patch');
+    expect(result.verification).toMatchObject({ outcome: 'passed', verdict: 'unverified' });
+    expect(result.verification.recoveryPath).toBeUndefined();
+    expect(result.verification.exportSha256).toBeUndefined();
+    expect(sha()).toBe(hash);
+    // A later attempt has no previous verification metadata.
+    expect(captureHandoff(wt, patch).error).toContain('Invalid recovery patch');
+    expect(sha()).toBe(hash);
+  });
+
+  it('preserves the sole previous patch during a clean recapture', () => {
+    write('a');
+    expect(captureHandoff(wt, patch).patchPath).toBe(patch);
+    const original = fs.readFileSync(patch);
+    const backup = patch + '.' + sha() + '.input';
+    git(wt.path, 'restore', 'a');
+    expect(captureHandoff(wt, patch)).toMatchObject({ changedFiles: 0, patchPath: null });
+    expect(fs.readFileSync(backup)).toEqual(original);
+  });
+
   it('keeps the original patch when a check removes the entire delta', async () => {
     write('a');
     const result = await captureVerifiedHandoff(wt, patch, { command: 'git restore a', authorized });
@@ -254,7 +456,7 @@ describe('check evidence', () => {
     expect(result.verification).toMatchObject({
       outcome: 'passed',
       verdict: 'unverified',
-      recoveryPath: patch,
+      recoveryPath: `${patch}.${sha()}.input`,
       inputSha256: sha(),
     });
   });
@@ -277,10 +479,56 @@ describe('check evidence', () => {
     expect(result.verification).toMatchObject({
       outcome: 'passed',
       verdict: 'unverified',
-      recoveryPath: patch,
+      recoveryPath: `${patch}.${sha()}.input`,
       inputSha256: sha(),
     });
     expect(result.verification.exportSha256).toBeUndefined();
+  });
+
+  it(
+    'stops the foreground check if its host is killed without running shutdown handlers',
+    { timeout: 15000 },
+    async () => {
+      write('a');
+      const entry = new URL('./worktree.ts', import.meta.url).href;
+      const host = spawn(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+      import { registerHooks } from 'node:module';
+      registerHooks({resolve(s,c,next){return next(s === './subagents-dir.js' ? './subagents-dir.ts' : s,c)}});
+      const {captureVerifiedHandoff} = await import(${JSON.stringify(entry)});
+      await captureVerifiedHandoff(JSON.parse(process.argv[1]),process.argv[2],{
+        command:'touch ready; sleep 1; touch late',authorized:()=>true,
+      });
+    `,
+          JSON.stringify(wt),
+          patch,
+        ],
+        { stdio: 'ignore' },
+      );
+      const ended = once(host, 'exit');
+      try {
+        await vi.waitFor(() => expect(fs.existsSync(path.join(wt.path, 'ready'))).toBe(true), { timeout: 9000 });
+      } finally {
+        host.kill('SIGKILL');
+        await ended;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      expect(fs.existsSync(path.join(wt.path, 'late'))).toBe(false);
+      expect(fs.readFileSync(patch, 'utf8')).toContain('+edited');
+    },
+  );
+
+  it('does not certify a shell leaving a background writer in its process group', async () => {
+    write('a');
+    const late = path.join(dir, 'late');
+    const result = await captureVerifiedHandoff(wt, patch, { command: `(sleep 0.7; touch '${late}') &`, authorized });
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    expect(fs.existsSync(late)).toBe(false);
+    expect(result.verification.verdict).toBe('unverified');
   });
 
   it.each(['cancelled', 'timed-out'] as const)(

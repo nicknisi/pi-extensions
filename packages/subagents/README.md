@@ -121,15 +121,17 @@ Request it explicitly on a task:
 }
 ```
 
-Names use letters, digits, underscores or hyphens (1 to 64 characters). Use a foreground Bash command of at most 8192 characters, not a service. The command runs directly under the host account in the isolated checkout with a 60-second deadline. Only configure checks you trust to execute on child-edited code. The checkout needs its own dependencies. A worktree isolates edits, not secrets or network access. A trusted project and active built-in bash in both sessions are required. Project files cannot define checks and inherited profile tools alone cannot authorize one.
+Names use letters, digits, underscores or hyphens (1 to 64 characters). Use a foreground Bash command of at most 8192 characters, not a service. The command runs under the host account in the isolated checkout for up to 60 seconds or the remaining child deadline, whichever is shorter. On POSIX the verification process group watches a host pipe and stops when it closes. Jobs that start a separate session or process group can escape those signals. A host lost mid-check or a forced stop during verification requires manual recovery: check for surviving writers before using the checkout. Only configure checks you trust to execute on child-edited code. The checkout needs its own dependencies. A worktree isolates edits, not secrets or network access. A trusted project and active built-in bash in both sessions are required. Project files cannot define checks and inherited profile tools alone cannot authorize one.
 
 The runtime records command outcome separately from patch coverage. `same-patch` means a check exited successfully and the exported Git bytes match its input. `recheck-required` means the export changed during the check. `unverified` means the check did not establish coverage (including no real edit). A requested check without `same-patch` is not a successful dispatch. Inspect the original recovery path when the check rewrote or removed the delta. No check can certify the correctness of the tests themselves.
 
-Use `fleet { action: "result", runId: "..." }` for the hashes and storage status. `/fleet freshness <full-run-id>` compares the current trusted checkout root and HEAD with a recorded export without applying it or running the command. Requires active read and bash. Results are `same-snapshot`, `changed` or `unknown`. The historical verdict is independent of this comparison.
+Use `fleet { action: "result", runId: "..." }` for the hashes and storage status. `/fleet freshness <runId>` accepts a full ID or a unique prefix (including the short ID shown by fleet). Missing or ambiguous IDs stop before comparison. It compares the current trusted checkout root and HEAD with a recorded export without applying it or running the command. Requires active read and bash. Results are `same-snapshot`, `changed` or `unknown`. The historical verdict is independent of this comparison.
 
 #### `/patches` staging area
 
-Instead of hunting for `.patch` files by hand, run `/patches`. It scans every completed worktree run's patch alongside its run artifact, skips already-applied or discarded ones, skips live and interrupted snapshots, pre-flights each remaining one **without applying** (`git apply --check`, up to 4 at a time), and stamps it:
+`/patches` offers undecided exports only from completed worktree runs in the same artifact namespace. Orphans (missing, unreadable, corrupt or outside the bounded run history) stay on disk for manual inspection, not integration. Live, interrupted, cancelled, failed and pre-check snapshots are also withheld. Legacy completed runs without storage metadata remain eligible; newer records must report a saved patch.
+
+Pre-flight (`git apply --check`, up to 4 at a time) and whole-patch apply use the same bytes as the preview, including binary data. Replacing the file while the overlay is open or waiting for another writer does not change what gets applied. Each patch gets a stamp:
 
 - `clean` — applies cleanly to the current tree.
 - `conflicts` — `--check` fails; the context no longer matches (inspect before applying).
@@ -141,9 +143,9 @@ Cuts (honest): `s` applies a **single focused hunk** (reconstructed as a sub-pat
 
 #### Worktree cleanup policy
 
-- **Completed / failed / empty / schema-invalid runs** (the child finished): the worktree and its `.patch` are kept side-by-side under `~/.pi/agent/subagent-runs/subagents/` for a **7-day inspection window**, then removed together by the startup GC sweep (the `.json` artifact, the `.patch`, and the worktree itself). This is the "kept until artifact GC" window the fleet result view refers to.
-- **Cancelled runs**: the runtime attempts to save the partial patch for recovery. It removes the checkout only after successful capture if the child hasn't advanced HEAD. A failed capture or a child commit keeps the checkout for inspection.
-- **Interrupted runs** (pi quits, reloads, switches session, or dies): the worktree is **kept** so the run can resume in it (see **Durable runs**). After a hard exit (SIGKILL, crash, power loss) the next host startup marks any `running`/`queued` record whose `hostPid` is no longer alive as interrupted. A ghost run with no resume record (another extension's run, or one from an in-memory session) is reaped as `aborted` and **its worktree is removed at reap time**. The 7-day age GC is the final backstop for both.
+- **Finished runs**: the JSON record and patch under `~/.pi/agent/subagent-runs/subagents/` and the checkout under `~/.pi/agent/subagent-worktrees/` normally have a seven-day retention window. Failed exports with a surviving checkout are kept for manual recovery.
+- **Cancelled runs**: a partial patch is recovery material, not a completed export. Only a clean, unchanged checkout is removed. Changed, ignored, staged-only or unverifiable files keep the checkout and its run record available. Check `fleet` with `action: "result"` for the paths. After saving the work elsewhere, remove the checkout manually with Git.
+- **Interrupted runs**: eligible children resume when the original session reopens. A dead host without a resumable child leaves an aborted run and its checkout for manual recovery. The startup sweep does not run repository commands to inspect an abandoned checkout.
 - **Storage**: the result reports JSON report, session transcript and patch status independently. A partial report means output was clipped. Known storage problems trigger an advisory before inference. Recording can fail even after a successful preflight; a patch without a report carries no verification claim.
 
 #### Cascading cancellation
@@ -162,7 +164,7 @@ A hard `SIGKILL` of the host can't be intercepted from an extension: in-process 
 Every dispatch run (tool, background, or inline `&`) owned by a saved pi session is durable:
 
 - **The transcript is written as the child runs.** The child's own session is a standard pi JSONL (see below), appended after every message, so a crash loses at most the reply in flight.
-- **Interruption is recorded, not treated as a cancel.** On quit/reload/session switch the run is marked `interrupted` (`/fleet all` shows `interrupted`); after a crash the next startup does the same. Its worktree is kept.
+- **Interruption is recorded, not treated as a cancel.** Eligible runs get an `interrupted` marker and keep their checkout. If a host crashes or a command is forcibly stopped during verification, inspect the retained checkout instead of expecting automatic resume.
 - **Reopening the session resumes it.** On `session_start` the extension resumes every interrupted run that this session owns. Each one keeps its runId, model, tools, prompt, and worktree, and the child gets its transcript back plus _"You were interrupted… continue from where you left off"_. Pi fills in a placeholder result for any tool call that was in flight. Resumed runs show in the background widget and fleet like any background run. When one finishes, a `Resumed subagent <id> (<label>) completed` notice lands in the transcript with its answer, since the tool call that started it is gone. A run interrupted before its first reply starts over from its prompt.
 - **Cancel stays a cancel.** Esc and `fleet` `cancel` abort for good: no automatic resume; see recovery rules above.
 

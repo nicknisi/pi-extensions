@@ -30,14 +30,16 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { subagentsDir } from './subagents-dir.js';
-import { childContract, claimRun, stageTranscript, type ChildContract } from './child-resume.js';
+import { childContract, claimRun, stageTranscript, transcriptSaved, type ChildContract } from './child-resume.js';
 import {
   addWorktree,
+  captureHandoff,
   captureVerifiedHandoff,
   findRepoRoot,
   removeWorktree,
   verifyWorktree,
-  unchangedHead,
+  removeCleanWorktree,
+  matchesPatch,
   type Worktree,
   type Verification,
 } from './worktree.js';
@@ -326,6 +328,8 @@ export interface RunRecord {
   sessionFile?: string | undefined;
   storage?: RunStorage | undefined;
   verification?: Verification | undefined;
+  /** Persisted before a verifier can start and cleared only on normal settlement. */
+  verificationPending?: boolean | undefined;
   contract?: ChildContract | undefined;
   /** Durable runs only (parentSession set, no schema/supervisor): what resumeDetached() needs. */
   resume?: ResumeSpec | undefined;
@@ -382,23 +386,44 @@ const GLOBAL_MAX_CHILDREN = 8;
  * head waiter is admitted once the shared active count drops below ITS limit.
  * Strict FIFO so a low-limit waiter can't be starved by high-limit arrivals.
  */
-export function createSharedSlots(): { acquire(limit: number): Promise<void>; release(): void; active(): number } {
+export function createSharedSlots() {
   let active = 0;
   const waiters: Array<{ limit: number; resolve: () => void }> = [];
+  function admit() {
+    while (waiters.length && active < waiters[0]!.limit) {
+      active++;
+      waiters.shift()!.resolve();
+    }
+  }
   return {
-    acquire(limit) {
+    acquire(limit: number, signal?: AbortSignal): Promise<void> {
+      if (signal?.aborted) return Promise.reject(signal.reason);
       if (waiters.length === 0 && active < limit) {
         active++;
         return Promise.resolve();
       }
-      return new Promise<void>((resolve) => waiters.push({ limit, resolve }));
+      return new Promise<void>((resolve, reject) => {
+        const waiter = {
+          limit,
+          resolve: () => {
+            signal?.removeEventListener('abort', cancel);
+            resolve();
+          },
+        };
+        function cancel() {
+          const i = waiters.indexOf(waiter);
+          if (i < 0) return;
+          waiters.splice(i, 1);
+          reject(signal?.reason);
+          admit();
+        }
+        waiters.push(waiter);
+        signal?.addEventListener('abort', cancel, { once: true });
+      });
     },
     release() {
       active--;
-      while (waiters.length > 0 && active < waiters[0]!.limit) {
-        active++;
-        waiters.shift()!.resolve();
-      }
+      admit();
     },
     active: () => active,
   };
@@ -517,12 +542,11 @@ function extractJson(text: string): { ok: true; value: unknown } | { ok: false }
   return { ok: false };
 }
 
-/** Why `text` fails `schema`, or undefined when it parses and validates. */
-function schemaProblem(schema: TSchema, text: string): string | undefined {
+function structuredOutput(schema: TSchema, text: string) {
   const parsed = extractJson(text);
-  if (!parsed.ok) return 'Final message did not contain parseable JSON';
-  const validated = validateOutput(schema, parsed.value);
-  return validated.ok ? undefined : validated.error;
+  return parsed.ok
+    ? validateOutput(schema, parsed.value)
+    : { ok: false as const, error: 'Final message did not contain parseable JSON' };
 }
 
 function schemaInstructions(schema: TSchema): string {
@@ -626,10 +650,27 @@ export function readRunArtifacts(rootDir: string): RunArtifact[] {
         if (
           parsed &&
           typeof parsed.runId === 'string' &&
+          parsed.namespace === ns.name &&
+          file.name === `${parsed.runId}.json` &&
           typeof parsed.status === 'string' &&
           typeof parsed.promptPreview === 'string'
         ) {
-          parsed.recoveryPatches = backups.get(file.name);
+          const patch = path.join(dir, parsed.runId + '.patch');
+          const paths = (backups.get(file.name) ?? []).filter((f) =>
+            matchesPatch(f, f.slice(patch.length + 1, -'.input'.length)),
+          );
+          const input = parsed.verification?.inputSha256;
+          if (input && !parsed.verification.exportSha256 && matchesPatch(patch, input)) paths.push(patch);
+          else if (
+            parsed.storage?.patch === 'saved' &&
+            parsed.status === 'aborted' &&
+            fs.lstatSync(patch, { throwIfNoEntry: false })?.isFile()
+          )
+            paths.push(patch);
+          if (parsed.verification?.recoveryPath && !paths.includes(parsed.verification.recoveryPath))
+            delete parsed.verification.recoveryPath;
+          if (paths.length) parsed.recoveryPatches = paths;
+          else delete parsed.recoveryPatches;
           out.push(parsed as RunArtifact);
         }
       } catch {
@@ -721,19 +762,19 @@ export function sweepRunArtifacts(
             record.endedAt = now;
             record.error =
               'Host pi process exited while this run was active (in-process children cannot outlive their host).';
-            if (record.resume) {
-              // Durable run: keep its worktree; it resumes when its session reopens.
+            if (record.verificationPending) {
+              // No proof of shutdown: never run another writer in this checkout.
+              record.interrupted = undefined;
+              record.resume = undefined;
+              record.error =
+                'Host exited during verification. Check for running processes and recover the checkout manually.';
+            } else if (record.resume) {
               record.interrupted = true;
               record.error += ' It resumes when its session reopens.';
             } else if (record.worktree?.path) {
-              // A ghost run's host died before runChild could clean up — remove
-              // its worktree now so a hard exit (SIGKILL/crash) can't leak one.
-              // .patch siblings are reaped by the age-based GC below when their
-              // artifact ages out (a hard-killed host never got to capture one).
-              if (!record.worktree.identity || verifyWorktree(record.worktree)) {
-                removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
-                record.worktree = undefined;
-              }
+              // No prior proof of export or current project trust. Even Git status
+              // can run the abandoned repository's filters or monitor hook.
+              record.error += ' Checkout retained for manual recovery.';
             }
             writeArtifact(filePath, record);
             reaped++;
@@ -743,8 +784,13 @@ export function sweepRunArtifacts(
           continue;
         }
 
-        if (record.worktree?.path && (!record.worktree.identity || verifyWorktree(record.worktree))) {
-          removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
+        if (record.worktree?.path && fs.lstatSync(record.worktree.path, { throwIfNoEntry: false })) {
+          // Never turn age alone into permission to erase unrecovered work.
+          if (record.status === 'aborted' || record.storage?.patch === 'unavailable' || record.verificationPending)
+            continue;
+          if (record.worktree.identity && verifyWorktree(record.worktree)) {
+            removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
+          } else continue;
         }
         for (const backup of backups.get(file.name) ?? []) fs.rmSync(backup, { force: true });
         fs.rmSync(filePath.replace(/\.json$/, '.patch'), { force: true });
@@ -954,6 +1000,8 @@ export function createSubagentRuntime(options: {
   artifactsDir?: string;
   /** Warn before inference; actual persistence is reported separately at settlement. */
   onStorageWarning?: (message: string) => void;
+  /** Revalidate the owner's current grants, including after waiting for a runtime slot. */
+  authorizeLaunch?: (options: SpawnOptions) => boolean;
   /** Return a trusted command only if the owning host still authorizes this check. */
   resolveVerification?: (name: string, cwd: string) => string | undefined;
   /**
@@ -983,8 +1031,7 @@ export function createSubagentRuntime(options: {
   const toolNamespace = namespace.replace(/[^a-zA-Z0-9]/g, '_');
 
   const runs: RunRecord[] = [];
-  let active = 0;
-  const waiters: Array<() => void> = [];
+  const localSlots = createSharedSlots();
   let modelRuntimePromise: Promise<ModelRuntime> | undefined;
 
   function modelRuntime(): Promise<ModelRuntime> {
@@ -1035,23 +1082,6 @@ export function createSubagentRuntime(options: {
     }
   }
 
-  function acquire(): Promise<void> {
-    if (active < maxConcurrent) {
-      active++;
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => waiters.push(resolve));
-  }
-
-  function release(): void {
-    active--;
-    const next = waiters.shift();
-    if (next) {
-      active++;
-      next();
-    }
-  }
-
   function warnStorage(message: string) {
     try {
       options.onStorageWarning?.(message);
@@ -1078,16 +1108,24 @@ export function createSubagentRuntime(options: {
   /** Fail a run and persist it, so its artifact never stays 'queued'/'running' on disk. */
   function failRun(record: RunRecord, result: SpawnFailure): SpawnResult {
     markFailed(record, result);
+    if (record.interrupted) record.status = 'aborted';
     persist(record);
     return { ...result, ...(record.storage && { storage: record.storage }) };
   }
 
-  function recordRun(record: RunRecord): void {
+  function rememberRun(record: RunRecord): void {
     const previous = runs.findIndex((run) => run.runId === record.runId);
     if (previous >= 0) runs.splice(previous, 1);
     runs.unshift(record);
     if (runs.length > MAX_RETAINED_RUNS) runs.length = MAX_RETAINED_RUNS;
-    persist(record);
+  }
+
+  function authorized(opts: SpawnOptions) {
+    try {
+      return !options.authorizeLaunch || options.authorizeLaunch(opts) === true;
+    } catch {
+      return false;
+    }
   }
 
   function spawn(opts: SpawnOptions): Promise<SpawnResult> {
@@ -1097,6 +1135,31 @@ export function createSubagentRuntime(options: {
   function spawnDetached(opts: SpawnOptions): { runId: string; done: Promise<SpawnResult> } {
     const runId = randomUUID();
     return { runId, done: spawnChild(runId, opts) };
+  }
+
+  function cancelWaiting(record: RunRecord, signal: AbortSignal): SpawnResult {
+    const interrupted = signal.reason === HOST_EXIT;
+    const stopped = fail(record.runId, 'aborted', interrupted ? INTERRUPTED_ERROR : 'Aborted by caller', Date.now());
+    record.status = 'aborted';
+    record.interrupted = interrupted || undefined;
+    record.endedAt = Date.now();
+    record.error = stopped.error;
+    // Cancellation wins over launch authorization. Never open an untrusted
+    // checkout, but preserve any new edits in a still-authorized one.
+    const wt = record.worktree;
+    if (!interrupted && artifactsDir && wt?.identity && wt.baseCommit && record.resume && authorized(record.resume)) {
+      const handoff = captureHandoff(
+        { path: wt.path, identity: wt.identity, baseCommit: wt.baseCommit },
+        path.join(artifactsDir, namespace, `${record.runId}.patch`),
+      );
+      wt.patchPath = handoff.patchPath ?? undefined;
+      wt.changedFiles = handoff.error ? undefined : handoff.changedFiles;
+      record.verification = undefined;
+      if (record.storage) record.storage.patch = handoff.error ? 'unavailable' : handoff.patchPath ? 'saved' : 'empty';
+    }
+    if (artifactsDir) writeArtifact(path.join(artifactsDir, namespace, `${record.runId}.json`), record);
+    rememberRun(record);
+    return { ...stopped, ...(record.storage && { storage: record.storage }) };
   }
 
   function resumeDetached(
@@ -1110,12 +1173,17 @@ export function createSubagentRuntime(options: {
       }
       let unlock: (() => void) | undefined;
       try {
-        if (!artifactsDir) throw new Error('Cannot verify ownership without the saved run');
-        const file = path.join(artifactsDir, namespace, `${runId}.json`);
-        unlock = claimRun(file, pidAlive);
-        const current = JSON.parse(fs.readFileSync(file, 'utf8')) as RunRecord;
+        const file = artifactsDir ? path.join(artifactsDir, namespace, `${runId}.json`) : undefined;
+        // Hosts without a report directory still own their live records and native transcripts.
+        const live = runs.find((r) => r.runId === runId);
+        if (!file && !live) throw new Error('Interrupted child is not in this runtime');
+        const lease = file ?? live?.sessionFile;
+        if (lease) unlock = claimRun(lease, pidAlive);
+        const current: RunRecord = file ? JSON.parse(fs.readFileSync(file, 'utf8')) : { ...live! };
         if (
           !current.interrupted ||
+          current.verificationPending ||
+          (!file && (current.status === 'queued' || current.status === 'running')) ||
           current.runId !== runId ||
           current.namespace !== namespace ||
           current.ownerSession !== run.ownerSession ||
@@ -1125,6 +1193,9 @@ export function createSubagentRuntime(options: {
         ) {
           throw new Error('Child already resumed or saved run changed');
         }
+        // Settle a cancelled checkout reservation under the same lease, without an SDK launch.
+        if (extra.signal?.aborted) return cancelWaiting(current, extra.signal);
+        if (!authorized(current.resume)) throw new Error('Child resume is no longer authorized');
         // Session-start callers deliberately strip stale per-run extension paths.
         if (run.resume.extensionPaths === undefined) delete current.resume.extensionPaths;
         return await spawnChild(runId, { ...current.resume, ...extra }, current);
@@ -1166,25 +1237,16 @@ export function createSubagentRuntime(options: {
       }
     };
     const command = resolveCheck();
-    if (verification !== undefined && (typeof command !== 'string' || !command.trim())) {
-      return fail(
-        runId,
-        'verification_failed',
-        'Verification requires a configured check, trusted project, worktree and explicit bash access.',
-        startedAt,
-      );
-    }
     let record: RunRecord;
     if (resumed) {
-      // Same runId, fresh lifecycle; clearing `interrupted` on disk now stops a second resume.
+      // The lease excludes other writers. Keep the previous receipt retryable until admission.
       record = {
         ...resumed,
         status: 'queued',
         startedAt,
         endedAt: undefined,
         error: undefined,
-        interrupted: undefined,
-        verification: undefined,
+        interrupted: true,
       };
       delete (record as RunArtifact).output;
     } else {
@@ -1210,19 +1272,33 @@ export function createSubagentRuntime(options: {
     record.storage = {
       report: artifactsDir ? 'unavailable' : 'disabled',
       transcript: resumed?.sessionFile ? 'saved' : opts.parentSession ? 'unavailable' : 'disabled',
+      ...(resumed?.storage?.patch && { patch: resumed.storage.patch }),
     };
-    recordRun(record);
+    rememberRun(record);
+    persist(record);
     const warnings = [];
     if (record.storage.report === 'unavailable')
       warnings.push('Run storage unavailable; reports and patches may not be saved.');
     if (!opts.parentSession) warnings.push('No persistent parent session; child transcript will not be saved.');
     if (warnings.length) warnStorage(warnings.join(' '));
-    if (resumed && record.storage.report !== 'saved') {
+    if (resumed && artifactsDir && record.storage.report !== 'saved') {
       const error = 'Cannot record exclusive resume; saved run left intact.';
       const result = fail(runId, 'crashed', error, startedAt);
       markFailed(record, result);
       record.interrupted = true;
       return { ...result, storage: record.storage };
+    }
+
+    if (verification !== undefined && (typeof command !== 'string' || !command.trim())) {
+      return failRun(
+        record,
+        fail(
+          runId,
+          'verification_failed',
+          'Verification requires a configured check, trusted project, worktree and explicit bash access.',
+          startedAt,
+        ),
+      );
     }
 
     if (hostExtensionError !== undefined) {
@@ -1271,11 +1347,23 @@ export function createSubagentRuntime(options: {
       }
     }
 
-    await acquire();
-    await globalSlots.acquire(globalLimit);
-    record.status = 'running';
-    persist(record);
+    // A cancelled resume must consume its interrupted state even when other
+    // children never free a slot. Keep the lease through both queues.
+    const waiting = resumed ? opts.signal : undefined;
+    let local = false;
+    let global = false;
     try {
+      try {
+        await localSlots.acquire(maxConcurrent, waiting);
+        local = true;
+        await globalSlots.acquire(globalLimit, waiting);
+        global = true;
+      } catch (error) {
+        if (waiting?.aborted) return cancelWaiting(record, waiting);
+        throw error;
+      }
+      record.status = 'running';
+      persist(record);
       return await runChild(
         runId,
         opts,
@@ -1287,8 +1375,8 @@ export function createSubagentRuntime(options: {
         command ? { command, authorized: () => resolveCheck() === command } : undefined,
       );
     } finally {
-      release();
-      globalSlots.release();
+      if (global) globalSlots.release();
+      if (local) localSlots.release();
     }
   }
 
@@ -1302,6 +1390,9 @@ export function createSubagentRuntime(options: {
     forkSnapshot?: { leafId: string | null; entries: SessionEntry[] },
     check?: { command: string; authorized: () => boolean },
   ): Promise<SpawnResult> {
+    if (resumed && opts.signal?.aborted) return cancelWaiting(record, opts.signal);
+    if (!authorized(opts))
+      return failRun(record, fail(runId, 'crashed', 'Child launch is no longer authorized', startedAt));
     // Before any worktree exists, so a failed import leaves nothing to clean up.
     let sdk: PiSdk;
     try {
@@ -1372,7 +1463,7 @@ export function createSubagentRuntime(options: {
       ...fail(runId, kind, error, startedAt),
       ...(record.storage && { storage: record.storage }),
     });
-    const cleanupFailedSetup = (error: string, { preserveInterrupted = false } = {}): void => {
+    const cleanupFailedSetup = (error: string): void => {
       if (createdForkFile) {
         try {
           fs.rmSync(createdForkFile, { force: true });
@@ -1385,12 +1476,13 @@ export function createSubagentRuntime(options: {
         removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
         record.worktree = undefined;
       }
-      if (preserveInterrupted && resumed) {
+      if (record.interrupted && (!opts.signal?.aborted || opts.signal.reason === HOST_EXIT)) {
         record.status = 'aborted';
         record.endedAt = Date.now();
         record.error = error;
         record.interrupted = true;
       } else {
+        record.interrupted = undefined;
         markFailed(record, fail(runId, 'crashed', error, startedAt));
       }
       persist(record);
@@ -1439,9 +1531,9 @@ export function createSubagentRuntime(options: {
     // survives a host crash and resumeDetached() can reopen it.
     const resumeFile = resumed ? record.sessionFile : undefined;
     let staged: ReturnType<typeof stageTranscript> | undefined;
+    let memoryOnly = false;
     let sessionManager: SessionManager;
     let session: Awaited<ReturnType<PiSdk['createAgentSession']>>['session'];
-    let inExtensionSetup = false;
     try {
       const runtime = parent ? await parentModelRuntime(parent.modelRegistry) : await modelRuntime();
 
@@ -1464,15 +1556,14 @@ export function createSubagentRuntime(options: {
 
       const agentDir = sdk.getAgentDir();
       const settingsManager = sdk.SettingsManager.inMemory();
-      inExtensionSetup = true;
       const hostResolved = await resolveExtensionSpecs(sdk, hostExtensionPaths, hostCwd, agentDir, settingsManager);
       if (hostResolved.error) {
-        cleanupFailedSetup(hostResolved.error, { preserveInterrupted: true });
+        cleanupFailedSetup(hostResolved.error);
         return setupFailure(hostResolved.error);
       }
       const spawnResolved = await resolveExtensionSpecs(sdk, opts.extensionPaths ?? [], cwd, agentDir, settingsManager);
       if (spawnResolved.error) {
-        cleanupFailedSetup(spawnResolved.error, { preserveInterrupted: true });
+        cleanupFailedSetup(spawnResolved.error);
         return setupFailure(spawnResolved.error);
       }
       const extensionPaths = mergeExtensionPaths(hostResolved.paths, spawnResolved.paths);
@@ -1500,18 +1591,63 @@ export function createSubagentRuntime(options: {
         extensionPaths,
       );
       if (loadError) {
-        cleanupFailedSetup(loadError, { preserveInterrupted: true });
+        cleanupFailedSetup(loadError);
         return setupFailure(loadError);
       }
-      inExtensionSetup = false;
 
-      // Create the child sessionManager last so model/extension failures never write a forked file.
+      // Check the destination before either forkFrom or the manual branch seed writes.
+      const fresh =
+        !resumeFile && opts.parentSession !== undefined
+          ? sdk.SessionManager.create(cwd, subagentsDir('sessions'), {
+              parentSession: path.resolve(opts.parentSession),
+            })
+          : undefined;
+      const useMemory = () => {
+        memoryOnly = true;
+        warnStorage('Child transcript directory unavailable; running in memory without automatic resume.');
+        if (!resumed) record.resume = undefined;
+        persist(record);
+      };
+      if (fresh) {
+        try {
+          const dir = fresh.getSessionDir();
+          fs.mkdirSync(dir, { recursive: true });
+          fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
+        } catch {
+          useMemory();
+        }
+      }
       if (resumeFile) {
         if (!record.contract) throw new Error('Saved child has no runtime contract; start a fresh task instead.');
         staged = stageTranscript(resumeFile, warnStorage);
         sessionManager = sdk.SessionManager.open(staged.file);
       } else if (opts.fork) {
-        if (opts.parentSession !== undefined && fs.existsSync(opts.parentSession)) {
+        const memoryFork = (error?: unknown) => {
+          if (error) {
+            const { code, path: failedPath } = error as NodeJS.ErrnoException;
+            // A writable preflight does not guarantee that creating the file succeeds.
+            // Never hide a failure to read the parent, or an invalid parent transcript.
+            if (
+              !fresh ||
+              !code ||
+              !['EACCES', 'EPERM', 'ENOSPC', 'EROFS', 'EDQUOT'].includes(code) ||
+              (failedPath && path.resolve(failedPath) === path.resolve(opts.parentSession!))
+            )
+              throw error;
+            useMemory();
+          }
+          const branch =
+            forkSnapshot?.entries ??
+            parent?.sessionManager?.getBranch() ??
+            (opts.parentSession && fs.existsSync(opts.parentSession)
+              ? sdk.SessionManager.open(opts.parentSession).getBranch()
+              : undefined);
+          if (!branch) throw new Error('fork requested but no parent session is available');
+          return sdk.SessionManager.inMemory(cwd, undefined, [...branch]);
+        };
+        if (memoryOnly) {
+          sessionManager = memoryFork();
+        } else if (opts.parentSession !== undefined && fs.existsSync(opts.parentSession)) {
           const sessionsDir = subagentsDir('sessions');
           const forkId = randomUUID();
           try {
@@ -1530,7 +1666,7 @@ export function createSubagentRuntime(options: {
             } catch {
               // best-effort
             }
-            throw err;
+            sessionManager = memoryFork(err);
           }
           const leafId = forkSnapshot !== undefined ? forkSnapshot.leafId : parent?.sessionManager?.getLeafId();
           if (leafId === null) {
@@ -1540,11 +1676,9 @@ export function createSubagentRuntime(options: {
           }
         } else if (forkSnapshot !== undefined || parent?.sessionManager) {
           const branch = forkSnapshot ? forkSnapshot.entries : parent!.sessionManager!.getBranch();
-          if (opts.parentSession !== undefined) {
+          if (fresh) {
             const sessionsDir = subagentsDir('sessions');
-            const seed = sdk.SessionManager.create(cwd, sessionsDir, {
-              parentSession: path.resolve(opts.parentSession),
-            });
+            const seed = fresh;
             if (branch.length === 0) {
               sessionManager = seed;
             } else {
@@ -1553,20 +1687,21 @@ export function createSubagentRuntime(options: {
               if (!dest || !header) throw new Error('SessionManager.create did not initialize a persisted session');
               const tmp = `${dest}.${randomUUID()}.tmp`;
               const lines = `${[header, ...branch].map((e) => JSON.stringify(e)).join('\n')}\n`;
-              fs.mkdirSync(path.dirname(dest), { recursive: true });
               try {
+                fs.mkdirSync(path.dirname(dest), { recursive: true });
                 fs.writeFileSync(tmp, lines, { flag: 'wx' });
                 fs.renameSync(tmp, dest);
+                createdForkFile = dest;
+                sessionManager = sdk.SessionManager.open(dest, sessionsDir);
               } catch (err) {
                 try {
                   fs.rmSync(tmp, { force: true });
                 } catch {
                   // best-effort
                 }
-                throw err;
+                if (createdForkFile) throw err;
+                sessionManager = memoryFork(err);
               }
-              createdForkFile = dest;
-              sessionManager = sdk.SessionManager.open(dest, sessionsDir);
             }
           } else {
             sessionManager = sdk.SessionManager.inMemory(cwd, undefined, [...branch]);
@@ -1576,24 +1711,8 @@ export function createSubagentRuntime(options: {
           cleanupFailedSetup(error);
           return setupFailure(error);
         }
-      } else if (opts.parentSession !== undefined) {
-        sessionManager = sdk.SessionManager.create(cwd, subagentsDir('sessions'), {
-          parentSession: opts.parentSession,
-        });
-        // Pi opens the file lazily. A known storage failure must not discard a
-        // useful answer or promise a restart from a transcript we cannot save.
-        try {
-          const dir = sessionManager.getSessionDir();
-          fs.mkdirSync(dir, { recursive: true });
-          fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
-        } catch {
-          warnStorage('Child transcript directory unavailable; running in memory without automatic resume.');
-          sessionManager = sdk.SessionManager.inMemory(cwd);
-          record.resume = undefined;
-          persist(record);
-        }
       } else {
-        sessionManager = sdk.SessionManager.inMemory(cwd);
+        sessionManager = fresh && !memoryOnly ? fresh : sdk.SessionManager.inMemory(cwd);
       }
 
       ({ session } = await sdk.createAgentSession({
@@ -1612,7 +1731,7 @@ export function createSubagentRuntime(options: {
       // spawn() never rejects: a setup throw settles as a typed crash.
       const error = err instanceof Error ? err.message : String(err);
       staged?.discard();
-      cleanupFailedSetup(error, { preserveInterrupted: inExtensionSetup || !!resumeFile });
+      cleanupFailedSetup(error);
       return setupFailure(error);
     }
 
@@ -1635,6 +1754,7 @@ export function createSubagentRuntime(options: {
       if (opts.signal.aborted) onSignalAbort();
       else opts.signal.addEventListener('abort', onSignalAbort, { once: true });
     }
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity;
     const timer =
       timeoutMs > 0
         ? setTimeout(() => {
@@ -1663,6 +1783,7 @@ export function createSubagentRuntime(options: {
     };
     armStall();
 
+    const previousEntries = opts.parentSession ? sessionManager.getEntryCount() : 0;
     let turnCount = 0;
     let toolCallCount = 0;
     let responseStarted = false;
@@ -1760,6 +1881,10 @@ export function createSubagentRuntime(options: {
     session.agent.prepareRequest = (request, signal) => {
       checkAbort(signal);
       if (rejected) throw new Error(rejected);
+      if (firstRequest && !authorized(opts)) {
+        rejected = 'Child launch is no longer authorized';
+        throw new Error(rejected);
+      }
       if (
         opts.builtinReadersOnly &&
         session
@@ -1779,17 +1904,34 @@ export function createSubagentRuntime(options: {
             );
             if (changed.length) throw new Error(`Child configuration changed: ${changed.join(', ')}`);
           }
-          staged?.accept(sessionManager);
-          staged = undefined;
-          if (restoreCompaction) session.setAutoCompactionEnabled(true);
+          // Publish the non-retryable state before changing the old transcript or sending a request.
+          const priorCheck = record.verification;
+          const priorSpec = record.resume;
+          if (memoryOnly) record.resume = undefined;
           record.contract = contract;
-          firstRequest = false;
+          record.interrupted = undefined;
+          record.verification = undefined;
           persist(record);
+          try {
+            if (resumed && artifactsDir && record.storage?.report !== 'saved')
+              throw new Error('Cannot persist resume admission');
+            staged?.accept(sessionManager);
+            staged = undefined;
+          } catch (error) {
+            if (resumed) {
+              record.interrupted = true;
+              record.verification = priorCheck;
+              record.resume = priorSpec;
+            }
+            throw error;
+          }
+          if (restoreCompaction) session.setAutoCompactionEnabled(true);
         } catch (error) {
           rejected = error instanceof Error ? error.message : String(error);
           throw error;
         }
       }
+      firstRequest = false;
       return prepare?.(request, signal);
     };
     const transform = session.agent.transformContext;
@@ -1817,10 +1959,11 @@ export function createSubagentRuntime(options: {
         if (childSessionError(session)) break;
         if (last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted')) break;
         const text = lastAssistantText(candidateMessages);
-        const problem = text ? schemaProblem(opts.outputSchema, text) : undefined;
-        if (!problem) break;
+        if (!text) break;
+        const candidate = structuredOutput(opts.outputSchema, text);
+        if (candidate.ok) break;
         await session.prompt(
-          `Your final message must be only JSON that validates against the required schema. Problem: ${problem}. Reply with only the corrected JSON.`,
+          `Your final message must be only JSON that validates against the required schema. Problem: ${candidate.error}. Reply with only the corrected JSON.`,
         );
       }
     } catch (err) {
@@ -1833,26 +1976,33 @@ export function createSubagentRuntime(options: {
     }
 
     await pendingAbort;
-    if ((staged && !abortReason) || rejected) {
+    if (firstRequest && (rejected || (resumed && !abortReason))) {
       unsubscribe();
       session.dispose();
       staged?.discard();
-      const error = rejected ?? abortReason ?? String(promptError ?? 'Resume ended before inference');
-      cleanupFailedSetup(error, { preserveInterrupted: !abortReason || interrupted });
+      const error =
+        rejected ??
+        abortReason ??
+        (promptError instanceof Error ? promptError.message : String(promptError ?? 'Resume ended before inference'));
+      cleanupFailedSetup(error);
       return setupFailure(error, abortReason ? 'aborted' : 'crashed');
     }
     const messages = session.messages as readonly any[];
     const text = lastAssistantText(opts.fork || resumed ? ownMessages : messages);
     const usage = opts.fork || resumed ? { ...liveUsage } : sumUsage(messages);
     const stateError = childSessionError(session);
-    const canCheck = check && !abortReason && !promptError && !stateError && text && builtinActive('bash');
+    if (rejected) promptError = new Error(rejected);
+    const structured =
+      opts.outputSchema && text && !abortReason && !promptError ? structuredOutput(opts.outputSchema, text) : undefined;
+    const canCheck =
+      check && !abortReason && !promptError && !stateError && text && structured?.ok !== false && builtinActive('bash');
     unsubscribe();
     session.dispose();
     staged?.discard();
     // If a forked child never prompted (e.g. aborted before prompt()), drop the
     // untouched fork file so neither cancels nor pre-prompt interrupts leave an
     // unused copy of the parent (an interrupted run restarts from opts.prompt instead).
-    if (createdForkFile && !prompted) {
+    if (createdForkFile && firstRequest) {
       try {
         fs.rmSync(createdForkFile, { force: true });
       } catch {
@@ -1866,15 +2016,33 @@ export function createSubagentRuntime(options: {
       record.storage.patch = 'unavailable';
       if (artifactsDir && wt.baseCommit && wt.identity) {
         const patchPath = path.join(artifactsDir, namespace, `${runId}.patch`);
+        if (canCheck) {
+          record.verificationPending = true;
+          persist(record);
+        }
         const handoff = await captureVerifiedHandoff(
           { path: wt.path, baseCommit: wt.baseCommit, identity: wt.identity },
           patchPath,
-          canCheck && check ? { ...check, ...(opts.signal ? { signal: opts.signal } : {}) } : undefined,
+          canCheck && check && record.storage.report === 'saved'
+            ? { ...check, deadline, ...(opts.signal ? { signal: opts.signal } : {}) }
+            : undefined,
         );
+        // A command can start jobs outside its own process group. A forced
+        // stop is not proof that another writer can reuse this checkout.
+        if (handoff.verification.outcome === 'cancelled' || handoff.verification.outcome === 'timed-out') {
+          record.resume = undefined;
+          record.verificationPending = true;
+        } else {
+          record.verificationPending = undefined;
+        }
         wt.patchPath = handoff.patchPath ?? undefined;
         wt.changedFiles = handoff.error ? undefined : handoff.changedFiles;
         if (!handoff.error) record.storage.patch = handoff.patchPath ? 'saved' : 'empty';
         if (opts.verification) {
+          if (canCheck && Date.now() >= deadline && !opts.signal?.aborted) {
+            abortReason = `Timed out after ${timeoutMs}ms`;
+            handoff.verification.verdict = 'unverified';
+          }
           // Keep only the name, never the user-configured shell source, in public artifacts.
           const { command: _command, ...evidence } = handoff.verification;
           record.verification = { ...evidence, command: opts.verification };
@@ -1882,16 +2050,20 @@ export function createSubagentRuntime(options: {
       }
       if (opts.signal?.aborted && !abortReason) {
         interrupted = record.resume !== undefined && opts.signal.reason === HOST_EXIT;
-        abortReason = interrupted ? INTERRUPTED_ERROR : 'Aborted by caller';
+        abortReason = record.verificationPending
+          ? 'Verification interrupted. Check for running processes and recover the checkout manually.'
+          : interrupted
+            ? INTERRUPTED_ERROR
+            : 'Aborted by caller';
       }
       if (
         opts.signal?.aborted &&
         !interrupted &&
-        record.storage.patch !== 'unavailable' &&
-        verifyWorktree(wt) &&
-        unchangedHead(wt)
+        !record.verificationPending &&
+        authorized(opts) &&
+        (!artifactsDir || record.storage.patch !== 'unavailable') &&
+        removeCleanWorktree(wt)
       ) {
-        removeWorktree(wt.repoRoot ?? null, wt.path);
         record.worktree = undefined;
       }
     }
@@ -1904,7 +2076,20 @@ export function createSubagentRuntime(options: {
     // Only advertise a session file pi actually flushed (it waits for the first reply).
     const sessionFile = resumeFile ?? (opts.parentSession !== undefined ? sessionManager.getSessionFile() : undefined);
     record.sessionFile = sessionFile && fs.existsSync(sessionFile) ? sessionFile : undefined;
-    if (record.storage && opts.parentSession) record.storage.transcript = record.sessionFile ? 'saved' : 'unavailable';
+    if (record.storage && opts.parentSession) {
+      const saved =
+        record.sessionFile &&
+        (staged || !prompted
+          ? !!resumeFile
+          : transcriptSaved(record.sessionFile, sessionManager, previousEntries, ownMessages));
+      record.storage.transcript = saved ? 'saved' : 'unavailable';
+      if (!saved && interrupted && !firstRequest) {
+        // An incomplete transcript cannot tell us which tools already ran.
+        record.resume = undefined;
+        interrupted = false;
+        abortReason = 'Interrupted; transcript incomplete. Inspect the run before retrying.';
+      }
+    }
 
     const finish = (result: SpawnResult): SpawnResult => {
       if (result.ok) {
@@ -1915,8 +2100,8 @@ export function createSubagentRuntime(options: {
         }
         record.status = result.kind === 'aborted' ? 'aborted' : 'failed';
         record.error = result.error;
-        if (interrupted) record.interrupted = true;
       }
+      record.interrupted = interrupted || undefined;
       persist(record, result.text);
       for (const usage of modelUsage.values()) {
         try {
@@ -1965,6 +2150,9 @@ export function createSubagentRuntime(options: {
         durationMs,
       });
     }
+    if (structured && !structured.ok) {
+      return finish({ ok: false, runId, kind: 'schema_invalid', error: structured.error, text, usage, durationMs });
+    }
     if (check && record.verification?.verdict !== 'same-patch') {
       const v = record.verification;
       return finish({
@@ -1977,25 +2165,7 @@ export function createSubagentRuntime(options: {
         error: `Verification ${v?.outcome ?? 'not-run'}; export ${v?.verdict ?? 'unverified'}`,
       });
     }
-    if (opts.outputSchema) {
-      const parsed = extractJson(text);
-      if (!parsed.ok) {
-        return finish({
-          ok: false,
-          runId,
-          kind: 'schema_invalid',
-          error: 'Final message did not contain parseable JSON',
-          text,
-          usage,
-          durationMs,
-        });
-      }
-      const validated = validateOutput(opts.outputSchema, parsed.value);
-      if (!validated.ok) {
-        return finish({ ok: false, runId, kind: 'schema_invalid', error: validated.error, text, usage, durationMs });
-      }
-      return finish({ ok: true, runId, text, data: validated.data, usage, durationMs });
-    }
+    if (structured) return finish({ ok: true, runId, text, data: structured.data, usage, durationMs });
     return finish({ ok: true, runId, text, usage, durationMs });
   }
 
@@ -2005,6 +2175,6 @@ export function createSubagentRuntime(options: {
     spawnDetached,
     resumeDetached,
     listRuns: () => runs.map((r) => ({ ...r })),
-    activeCount: () => active,
+    activeCount: localSlots.active,
   };
 }
