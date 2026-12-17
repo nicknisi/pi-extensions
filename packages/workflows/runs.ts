@@ -7,7 +7,7 @@
  * relaunch replays it through engine.createReplay.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { HOST_EXIT, pidAlive } from '@nicknisi/pi-shared';
@@ -270,7 +270,10 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
   fs.mkdirSync(dir, { recursive: true });
   const prior = opts.relaunch ? readJournal(dir) : [];
   const journalFile = path.join(dir, 'journal.jsonl');
-  const requiredRows = new Map<number, string>();
+  // A script may declare requiresJournal only after its first await.
+  const journalHashes = new Map<number, string>();
+  const hashRow = (row: string) => createHash('sha256').update(row).digest('hex');
+  let journalFailed = false;
   fs.writeFileSync(path.join(dir, 'script.js'), opts.script);
   // Keep the prior entries: a relaunch that fails or stops early must not
   // lose the saved results it never reached. Later lines for a seq win.
@@ -383,9 +386,9 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
         try {
           const row = JSON.stringify(entry);
           fs.appendFileSync(journalFile, row + '\n');
-          if (run.meta?.requiresJournal === true) requiredRows.set(entry.seq, row);
+          journalHashes.set(entry.seq, hashRow(row));
         } catch {
-          // A compact review can depend on this row as its only copy of a draft.
+          journalFailed = true;
           if (run.meta?.requiresJournal === true) throw new Error('Could not save required workflow journal evidence.');
         }
         changed();
@@ -413,14 +416,31 @@ export function startRun(runs: WorkflowRuns, opts: StartRunOptions): WorkflowRun
   ])
     .then((result) => {
       run.meta = result.meta;
-      if (requiredRows.size) {
-        // appendFileSync can silently recreate a journal without its earlier evidence.
-        for (const row of readJournal(dir))
-          if (requiredRows.get(row.seq) === JSON.stringify(row)) requiredRows.delete(row.seq);
-        if (requiredRows.size) throw new Error('Missing required workflow journal evidence.');
+      let value = result.value;
+      if (run.meta?.requiresJournal === true) {
+        // An append can recreate a missing journal. Check only this attempt's
+        // settled rows, including replays, not untouched rows from an older run.
+        const journal = readJournal(dir).filter((row) => journalHashes.has(row.seq));
+        if (
+          journalFailed ||
+          journal.length !== journalHashes.size ||
+          journal.some((row) => journalHashes.get(row.seq) !== hashRow(JSON.stringify(row)))
+        ) {
+          throw new Error('Missing required workflow journal evidence.');
+        }
+        // Compact results opt into an attempt-specific copy. Relaunch rewrites
+        // both run.json and journal.jsonl, even for a previously completed ID.
+        if (value && typeof value === 'object' && 'evidenceFile' in value && value.evidenceFile === null) {
+          const evidenceFile = `evidence-${randomUUID()}.json`;
+          fs.writeFileSync(path.join(dir, evidenceFile), JSON.stringify({ args: opts.args, journal }), {
+            flag: 'wx',
+            mode: 0o600,
+          });
+          value = { ...value, evidenceFile };
+        }
       }
       run.status = 'completed';
-      run.summary = formatValue(result.value);
+      run.summary = formatValue(value);
     })
     .catch((err: unknown) => {
       run.status = controller.signal.aborted ? 'stopped' : 'failed';
@@ -456,6 +476,8 @@ export function formatRunResult(run: WorkflowRun): string {
   const logs = run.logs.filter((l) => !l.startsWith('── '));
   const logsBlock = logs.length > 0 ? `\n\nlogs (${logs.length}):\n${logs.map((l) => `  ${l}`).join('\n')}` : '';
   const relaunch =
-    run.status === 'completed' ? '' : `\n\nRelaunch with workflow run relaunch=${run.id} to replay completed agents.`;
+    run.status === 'completed' || !readStoredRun(path.dirname(run.dir), run.id)
+      ? ''
+      : `\n\nRelaunch with workflow run relaunch=${run.id} to replay completed agents.`;
   return `${formatRunLine(run)}${desc}${body}${logsBlock}${relaunch}`;
 }

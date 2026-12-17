@@ -122,10 +122,12 @@ function finish(outcome, reason) {
       reviewSeq: 2 * (round - 1),
       ...(round < rounds ? { editSeq: 2 * round - 1 } : {}),
     })),
+    evidenceFile: null,
     evidence:
-      'Original: run.json args.draft. In journal.jsonl use result.data from the last valid row for each seq matching reviewSeq or editSeq. Earlier attempts may be stale.',
+      'Open evidenceFile in the run directory. Original: args.draft. In journal use result.data from the last valid row for each seq matching reviewSeq or editSeq. Do not use the mutable relaunch files.',
   };
-  return JSON.stringify({ ...compact, draft }, null, 2).length <= 16384 ? { ...compact, draft } : compact;
+  // Leave room for the runner to replace null with the attempt filename.
+  return JSON.stringify({ ...compact, draft }, null, 2).length <= 16384 - 64 ? { ...compact, draft } : compact;
 }
 
 try {

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runScript, type EngineSpawnFn, type EngineSpawnOptions } from './engine.js';
-import { startRun } from './runs.js';
+import { formatRunResult, startRun } from './runs.js';
 
 const script = readFileSync(new URL('./examples/draft-review.js', import.meta.url), 'utf8');
 const args = { draft: 'Ships soon.', criteria: 'Include May 1 and noon.' };
@@ -143,6 +143,7 @@ describe('draft-review recipe', () => {
       await run.done;
       expect(run.status).toBe('failed');
       expect(run.summary).toMatch(/metadata/);
+      expect(formatRunResult(run)).not.toContain('Relaunch with');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -286,6 +287,41 @@ describe('draft-review recipe', () => {
     }
   });
 
+  it('keeps the original compact approval and its responses after a same-ID relaunch with new args', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'review-attempt-'));
+    try {
+      const draft = 'A'.repeat(18000);
+      const replacement = 'B'.repeat(18000);
+      const opts = { root, script, args: { ...args, draft }, cwd: '.', label: 'draft-review' };
+      const original = startRun(new Map(), { ...opts, spawn: () => scripted(clean).spawn });
+      await original.done;
+      const firstSummary = JSON.parse(original.summary!);
+      expect(firstSummary.outcome).toBe('approved');
+      const next = startRun(new Map(), {
+        ...opts,
+        relaunch: original.id,
+        args: { ...args, draft: replacement, maxRounds: 1 },
+        spawn: () => scripted({ ...first, newFindings: [{ issue: 'Missing date', quote: 'B' }] }).spawn,
+      });
+      await next.done;
+      const secondSummary = JSON.parse(next.summary!);
+      expect(secondSummary.outcome).toBe('exhausted');
+      expect(firstSummary.evidenceFile).toMatch(/^evidence-[a-f0-9-]+\.json$/);
+      expect(secondSummary.evidenceFile).not.toBe(firstSummary.evidenceFile);
+      const saved = (file: string) => JSON.parse(readFileSync(join(original.dir, file), 'utf8'));
+      expect(saved(firstSummary.evidenceFile)).toMatchObject({
+        args: { draft },
+        journal: [{ seq: 0, result: { data: clean } }],
+      });
+      expect(saved(secondSummary.evidenceFile)).toMatchObject({
+        args: { draft: replacement },
+        journal: [{ seq: 0, result: { data: { verdict: 'revise' } } }],
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('identifies the last journal row for each evidence sequence after a failed review is retried', async () => {
     const root = mkdtempSync(join(tmpdir(), 'draft-review-retry-'));
     try {
@@ -304,6 +340,12 @@ describe('draft-review recipe', () => {
       const summary = JSON.parse(resumed.summary!);
       expect(summary).toMatchObject({ outcome: 'approved', history: [{ reviewSeq: 0, editSeq: 1 }, { reviewSeq: 2 }] });
       expect(summary.evidence).toMatch(/last .*row.*seq/i);
+      const saved = JSON.parse(readFileSync(join(resumed.dir, summary.evidenceFile), 'utf8'));
+      expect(saved.journal).toMatchObject([
+        { seq: 0, result: { data: first } },
+        { seq: 1, result: { data: edit } },
+        { seq: 2, result: { data: approved } },
+      ]);
       const rows = readFileSync(join(resumed.dir, 'journal.jsonl'), 'utf8')
         .trim()
         .split('\n')

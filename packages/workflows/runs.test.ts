@@ -96,6 +96,51 @@ describe('startRun', () => {
     expect(readJournal(run.dir)).toHaveLength(4);
   });
 
+  it.each([true, false])(
+    'honors a runtime requiresJournal=%s after an await when an append fails',
+    async (required) => {
+      const run = startRun(new Map(), {
+        root: tmpRoot(),
+        label: 'dynamic',
+        cwd: '/tmp',
+        args: { required },
+        script: `await Promise.resolve();
+export const meta = { requiresJournal: args.required };
+return await agent('evidence');`,
+        spawn: () => async () => {
+          const file = path.join(run.dir, 'journal.jsonl');
+          fs.rmSync(file);
+          fs.mkdirSync(file);
+          return ok('done');
+        },
+      });
+      await run.done;
+      expect(run.status).toBe(required ? 'failed' : 'completed');
+      if (required) expect(run.summary).toMatch(/journal/);
+    },
+  );
+
+  it('still offers relaunch when the last metadata write failed but the saved record is readable', async () => {
+    const root = tmpRoot();
+    const run = startRun(new Map(), {
+      root,
+      label: 'evidence',
+      cwd: '/tmp',
+      args: {},
+      script: `export const meta = { requiresJournal: true };
+return await agent('draft');`,
+      spawn: () => async () => {
+        fs.mkdirSync(path.join(run.dir, `run.json.${process.pid}.tmp`));
+        return ok('done');
+      },
+    });
+    await run.done;
+    expect(run.status).toBe('failed');
+    expect(run.summary).toMatch(/metadata/);
+    expect(readStoredRun(root, run.id)).toBeDefined();
+    expect(formatRunResult(run)).toContain(`relaunch=${run.id}`);
+  });
+
   it('relaunch replays completed agents and re-runs only failed ones and those after them', async () => {
     const root = tmpRoot();
     const runs: WorkflowRuns = new Map();
