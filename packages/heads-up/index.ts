@@ -27,14 +27,8 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui';
-import {
-  type Classifier,
-  classifyBool,
-  findClassifier,
-  recordUsage,
-  selectSideModel,
-  withSessionFallback,
-} from '@nicknisi/pi-shared';
+import { type Classifier, classifyBool, findClassifier } from '@nicknisi/pi-shared/classifier';
+import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared/side-model';
 import {
   type Kind,
   loadConfig,

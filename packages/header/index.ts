@@ -24,7 +24,7 @@
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
-import { formatDirectory } from '@nicknisi/pi-shared';
+import { formatDirectory } from '@nicknisi/pi-shared/tui-utils';
 import { join } from 'node:path';
 import {
   VERSION,

@@ -15,6 +15,8 @@ Composer 1.0 replaces three packages: the 0.x composer (input box), `@nicknisi/p
 pi install npm:@nicknisi/pi-composer
 ```
 
+The npm package uses a bundled entry point. Local installs from this checkout still load `index.ts` directly, so edits take effect on `/reload` without rebuilding the bundle.
+
 ## Styles
 
 | Style           | Look                                                                                                                                                                                                  |

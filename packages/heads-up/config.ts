@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
-import { DEFAULT_CLASSIFIERS, loadClassifierConfig, resolveClassifierSpecs } from '@nicknisi/pi-shared';
+import { DEFAULT_CLASSIFIERS, loadClassifierConfig, resolveClassifierSpecs } from '@nicknisi/pi-shared/classifier';
 
 export interface HeadsUpConfig {
   /** A turn with at least this many tool calls counts as long. */

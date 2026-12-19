@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { declareUnlessSearchable } from '@nicknisi/pi-shared';
+import { declareUnlessSearchable } from '@nicknisi/pi-shared/tools';
 import { Type, type Static } from 'typebox';
 import { bounded, fetchAdvice, fetchFile, search } from './client.js';
 

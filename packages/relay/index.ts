@@ -62,6 +62,7 @@ import {
   readAlias,
   readRecord,
   sweep,
+  writePresence,
   writeRecord,
   type Presence,
   type SessionRecord,
@@ -213,14 +214,36 @@ export default function relay(pi: ExtensionAPI) {
   };
   let watchPoller: ReturnType<typeof setInterval> | undefined;
 
-  function writeSelf(patch: Partial<SessionRecord>): void {
+  // Name changes and heartbeat ticks can overlap the turn hooks. Serialize immutable snapshots.
+  let pendingPresence: Promise<void> | undefined;
+  let retryPresence = false;
+  function writeSelf(patch?: Partial<Pick<SessionRecord, 'name' | 'status' | 'offline'>>): Promise<void> | undefined {
     if (!self) return;
-    self = { ...self, ...patch, lastSeenAt: Date.now() };
-    try {
-      writeRecord(root, self);
-    } catch {
-      // heartbeat/registration failures never break the session
+    const record = { ...self, ...patch, lastSeenAt: Date.now() };
+    if (patch && !retryPresence && !patch.offline && record.name === self.name && record.status === self.status) {
+      return pendingPresence;
     }
+    self = record;
+    retryPresence = false;
+    // Turn hooks wait for atomic visibility. The next write and shutdown also wait for the directory flush.
+    return new Promise<void>((published) => {
+      const write = async () => {
+        try {
+          await writePresence(root, record, published);
+        } catch {
+          published();
+          // Shutdown has no later heartbeat to retry a failed flush.
+          if (record.offline) {
+            try {
+              writeRecord(root, record);
+            } catch {
+              // Presence failures must not prevent Pi from exiting.
+            }
+          } else if (self === record) retryPresence = true;
+        }
+      };
+      pendingPresence = pendingPresence ? pendingPresence.then(write) : write();
+    });
   }
 
   /** Hand a letter to pi (or to a waiting ask). Returns false if the session refused every delivery attempt. */
@@ -511,7 +534,10 @@ export default function relay(pi: ExtensionAPI) {
     });
   }
 
-  pi.on('session_start', (_event, ctx: ExtensionContext) => {
+  pi.on('session_start', async (_event, ctx: ExtensionContext) => {
+    if (pendingPresence) await pendingPresence;
+    pendingPresence = undefined;
+    retryPresence = false;
     sessionGeneration++;
     try {
       startupError = undefined;
@@ -555,7 +581,7 @@ export default function relay(pi: ExtensionAPI) {
       }
       unwatch?.();
       unwatch = watchInbox(root, self.addr, checkInbox);
-      heartbeat = setInterval(() => writeSelf({}), 15_000);
+      heartbeat = setInterval(() => writeSelf(), 15_000);
       heartbeat.unref();
       // Drain mail queued while offline — deferred: delivering during
       // session_start races the session's own first turn ("Agent is already
@@ -578,7 +604,7 @@ export default function relay(pi: ExtensionAPI) {
 
   pi.on('session_shutdown', () => {
     sessionGeneration++;
-    writeSelf({ status: 'idle', offline: true });
+    void writeSelf({ status: 'idle', offline: true });
     if (heartbeat) clearInterval(heartbeat);
     if (watchPoller) clearInterval(watchPoller);
     unwatch?.();
@@ -592,6 +618,7 @@ export default function relay(pi: ExtensionAPI) {
     initialDrain = undefined;
     unwatch = undefined;
     self = undefined;
+    return pendingPresence;
   });
 
   pi.registerTool({

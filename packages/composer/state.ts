@@ -90,25 +90,18 @@ function compactionReserve(rt: Runtime): number | undefined {
   return typeof reserve === 'number' && Number.isSafeInteger(reserve) && reserve >= 0 ? reserve : undefined;
 }
 
-/** Effective context ceiling: shrinks by compaction.reserveTokens when auto-compaction is on. */
-export function contextLimit(rt: Runtime, contextWindow: number): number {
-  const reserve = compactionReserve(rt);
-  if (!reserve) return contextWindow;
-  return Math.max(0, contextWindow - reserve);
-}
-
-/** Context left in percent (against the auto-compact ceiling when enabled), or undefined when unknown. */
-export function contextLeft(rt: Runtime): number | undefined {
-  if (rt.preview === 'nearFull') return 8;
-  const usage = rt.ctx?.getContextUsage();
-  if (!usage || usage.percent == null) return undefined;
-  const reserve = compactionReserve(rt);
-  if (reserve && usage.tokens != null && usage.contextWindow > 0) {
-    const limit = usage.contextWindow - reserve;
-    if (limit <= 0) return 0;
-    return Math.max(0, Math.min(100, Math.round(100 - (usage.tokens / limit) * 100)));
+/** Derive the meter from the current settings and this paint's session projection. */
+export function contextSnapshot(rt: Runtime, usage = rt.ctx?.getContextUsage() ?? null) {
+  const reserve = usage && compactionReserve(rt);
+  const limit = Math.max(0, (usage?.contextWindow ?? 0) - (reserve ?? 0));
+  let left: number | undefined;
+  if (rt.preview === 'nearFull') left = 8;
+  else if (usage?.percent != null) {
+    if (reserve && usage.tokens != null && usage.contextWindow > 0) {
+      left = limit === 0 ? 0 : Math.max(0, Math.min(100, Math.round(100 - (usage.tokens / limit) * 100)));
+    } else left = Math.max(0, Math.round(100 - usage.percent));
   }
-  return Math.max(0, Math.round(100 - usage.percent));
+  return { left, limit, tokens: usage?.tokens ?? 0 };
 }
 
 /** Colour of the context meter: checkpoint's policy colour when it publishes one. */
@@ -123,14 +116,14 @@ export function isScrolledBack(rt: Runtime): boolean {
 }
 
 /** Every visual state that currently applies, lowest precedence first. */
-export function activeStates(rt: Runtime): StateName[] {
+export function activeStates(rt: Runtime, context = contextSnapshot(rt)): StateName[] {
   if (rt.preview) return rt.preview === 'idle' ? ['idle'] : ['idle', rt.preview];
   const states: StateName[] = ['idle'];
   const text = rt.editor?.getText() ?? '';
   if (text.length > 0) states.push('typing');
   if (text.includes('\n') || (rt.editor?.pasteCount() ?? 0) > 0) states.push('paste');
   if (isScrolledBack(rt)) states.push('scrolled');
-  const left = contextLeft(rt);
+  const { left } = context;
   if (
     rt.contextColor === 'warning' ||
     rt.contextColor === 'error' ||
@@ -153,9 +146,8 @@ export function stateLook<T extends object>(
 }
 
 /** Resolve the magic colour "context" to the current context colour. */
-export function resolveColor(rt: Runtime, color: string): string {
+export function resolveColor(rt: Runtime, color: string, left: number | undefined): string {
   if (color !== 'context') return color;
-  const left = contextLeft(rt);
   return left === undefined ? 'warning' : contextColor(rt, left);
 }
 

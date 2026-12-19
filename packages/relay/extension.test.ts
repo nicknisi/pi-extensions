@@ -16,7 +16,8 @@ import {
   unreadCount,
   type Letter,
 } from './mailbox.js';
-import { deriveAddr, writeRecord, type SessionRecord } from './registry.js';
+import { deriveAddr, readRecord, writeRecord, type SessionRecord } from './registry.js';
+import { RelayDirectoryHandle } from './filesystem.js';
 
 vi.mock('@earendil-works/pi-coding-agent', () => ({
   getAgentDir: () => process.env.PI_RELAY_DIR!,
@@ -33,10 +34,11 @@ type Execute = (
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 type CommandHandler = (args: string, ctx: unknown) => Promise<void>;
 const fixtures: string[] = [];
-const shutdowns: Array<() => void> = [];
+const shutdowns: Array<() => unknown> = [];
 const originalRoot = process.env.PI_RELAY_DIR;
-afterEach(() => {
-  for (const shutdown of shutdowns.splice(0)) shutdown();
+afterEach(async () => {
+  for (const shutdown of shutdowns.splice(0)) await shutdown();
+  vi.restoreAllMocks();
   if (originalRoot === undefined) delete process.env.PI_RELAY_DIR;
   else process.env.PI_RELAY_DIR = originalRoot;
   for (const root of fixtures.splice(0)) fs.rmSync(root, { recursive: true, force: true });
@@ -99,10 +101,9 @@ function start() {
   relay(api);
   const emit = (name: string) => handlers.get(name)?.({}, ctx);
   emit('session_start');
-  shutdowns.push(() => {
-    emit('session_shutdown');
-  });
+  shutdowns.push(() => emit('session_shutdown'));
   return {
+    api,
     run: (args: Record<string, unknown>, signal?: AbortSignal) => execute('fixture-call', args, signal, undefined, ctx),
     setBranch: (entries: unknown[]) => {
       branch = entries;
@@ -117,6 +118,89 @@ function start() {
 function delivery(l: Letter) {
   return { type: 'custom_message', customType: 'relay:delivery', details: l };
 }
+
+it('serializes live presence, skips duplicate events and drains before going offline', async () => {
+  const root = fixture();
+  const host = start();
+  const addr = deriveAddr('/work', 'self');
+  const writes = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomicAsync');
+  vi.spyOn(host.api, 'getSessionName').mockReturnValue('Renamed');
+  const working = host.emit('agent_start');
+  host.emit('agent_start');
+  const renamed = host.emit('session_info_changed');
+  host.emit('session_info_changed');
+  await working;
+  await renamed;
+  expect(readRecord(root, addr)).toMatchObject({ status: 'working', name: 'Renamed' });
+  expect(writes).toHaveBeenCalledTimes(2);
+  expect(writes.mock.calls.map(([, data]) => JSON.parse(data).name)).toEqual(['Self', 'Renamed']);
+  host.emit('agent_settled');
+  host.emit('agent_start');
+  await host.emit('session_shutdown');
+  expect(writes.mock.calls.map(([, data]) => JSON.parse(data).status)).toEqual([
+    'working',
+    'working',
+    'idle',
+    'working',
+    'idle',
+  ]);
+  expect(readRecord(root, addr)).toMatchObject({ status: 'idle', offline: true, name: 'Renamed' });
+  await host.emit('session_start');
+  expect(readRecord(root, addr)?.offline).toBeUndefined();
+});
+
+it('lets the turn proceed after publication but waits for the flush before the next write', async () => {
+  fixture();
+  const host = start();
+  let finish!: () => void;
+  const flushing = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const writes = vi
+    .spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomicAsync')
+    .mockImplementationOnce(async (_file, _data, published) => {
+      published!();
+      await flushing;
+    });
+  try {
+    await host.emit('agent_start');
+    host.emit('agent_settled');
+    await Promise.resolve();
+    expect(writes).toHaveBeenCalledTimes(1);
+  } finally {
+    finish();
+  }
+  await host.emit('session_shutdown');
+  expect(writes).toHaveBeenCalledTimes(3);
+});
+
+it('retries a failed presence update and still refreshes unchanged heartbeats', async () => {
+  const root = fixture();
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const host = start();
+    const writes = vi
+      .spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomicAsync')
+      .mockRejectedValueOnce(new Error('I/O'));
+    await host.emit('agent_start');
+    await host.emit('agent_start');
+    expect(readRecord(root, deriveAddr('/work', 'self'))?.status).toBe('working');
+    vi.advanceTimersByTime(15_000);
+    await host.emit('agent_start');
+    expect(writes).toHaveBeenCalledTimes(3);
+    await host.emit('session_shutdown');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('retries a failed final flush before shutdown returns', async () => {
+  const root = fixture();
+  const host = start();
+  vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomicAsync').mockRejectedValueOnce(new Error('I/O'));
+  await host.emit('session_shutdown');
+  expect(readRecord(root, deriveAddr('/work', 'self'))?.offline).toBe(true);
+});
 
 it('keeps the tool schema free of keywords OpenAI strict mode rejects', () => {
   fixture();
@@ -154,8 +238,8 @@ it('replies to ordinary messages after reload, excludes sibling branches, and pr
   const ask: Letter = { ...l, id: 'unrelated-ask', kind: 'ask' };
   trackIncomingAsk(root, deriveAddr('/work', 'self'), ask);
   host.setBranch([delivery(l)]);
-  host.emit('session_shutdown');
-  host.emit('session_start');
+  await host.emit('session_shutdown');
+  await host.emit('session_start');
   writeRecord(root, p);
   const reply = await host.run({ action: 'reply', replyTo: l.id, message: 'answer' });
   expect(reply.details).toMatchObject({ replyTo: l.id, receipt: 'queued', target: p.addr });

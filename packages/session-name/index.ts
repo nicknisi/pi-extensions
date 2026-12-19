@@ -55,11 +55,9 @@ import {
   DEFAULT_CLASSIFIERS,
   findClassifier,
   loadClassifierConfig,
-  recordUsage,
   resolveClassifierSpecs,
-  selectSideModel,
-  withSessionFallback,
-} from '@nicknisi/pi-shared';
+} from '@nicknisi/pi-shared/classifier';
+import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared/side-model';
 import {
   getAgentDir,
   getPackageDir,

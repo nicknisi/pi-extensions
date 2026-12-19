@@ -14,8 +14,7 @@ import type { Piece } from './layout.js';
 import {
   activeStates,
   contextColor,
-  contextLeft,
-  contextLimit,
+  type contextSnapshot,
   elapsed,
   isScrolledBack,
   resolveColor,
@@ -62,10 +61,11 @@ export interface ItemEnv {
   cfg: ComposerConfig;
   theme: Theme;
   states: StateName[];
+  context: ReturnType<typeof contextSnapshot>;
 }
 
 const paint = (env: ItemEnv, color: string | undefined, s: string) =>
-  color ? applyColor(env.theme, resolveColor(env.rt, color), s) : s;
+  color ? applyColor(env.theme, resolveColor(env.rt, color, env.context.left), s) : s;
 const dim = (env: ItemEnv, s: string) => paint(env, 'dim', s);
 
 export function formatTokens(n: number): string {
@@ -234,17 +234,14 @@ function body(name: string, o: ItemOptions, env: ItemEnv): Body | null {
       };
     }
     case 'context': {
-      const left = contextLeft(rt) ?? 100;
+      const { left = 100, tokens, limit } = env.context;
       const color = contextColor(rt, left);
-      const usage = rt.ctx?.getContextUsage();
-      const tokens = usage?.tokens ?? 0;
       const label = o.label ?? 'ctx';
       const pct = `${left}%${label ? ` ${label}` : ''}`;
       const urgent = color === 'warning' || color === 'error';
       const pctPainted = urgent ? paint(env, color, pct) : paint(env, o.color, pct);
       const short = urgent ? paint(env, color, `${left}%`) : paint(env, o.color, `${left}%`);
       if (o.show === 'tokens') {
-        const limit = usage?.contextWindow ? contextLimit(rt, usage.contextWindow) : 0;
         const of = limit > 0 ? `/${formatTokens(limit)}` : '';
         return { forms: [paint(env, o.color, `${formatTokens(tokens)}${of}`), short] };
       }
