@@ -6,9 +6,9 @@
  */
 
 import type { Theme } from '@earendil-works/pi-coding-agent';
-import { visibleWidth } from '@earendil-works/pi-tui';
+import { visibleWidth, type TuiMouseEvent } from '@earendil-works/pi-tui';
 import { spinnerFrames, type ComposerConfig, type SlotEntry, type StateName } from './config.js';
-import { pieces, type ItemEnv } from './items.js';
+import { pieces, SESSION_NAME_MARKER, type ItemEnv } from './items.js';
 import { exact, fitRow, spread, type FitOptions, type Piece } from './layout.js';
 import { activeStates, resolveColor, stateLook, type Runtime } from './state.js';
 import { applyColor, mixRgb, plainText, resolveRgb, rgbColor, type Rgb } from './utils.js';
@@ -23,6 +23,45 @@ export interface Ctx {
   cfg: ComposerConfig;
   rt: Runtime;
   theme: Theme;
+  sessionNames?: NameSpan[];
+}
+
+interface NameSpan {
+  y: number;
+  start: number;
+  end: number;
+}
+
+/** Each component gets its own local coordinates, replaced on every render. */
+export function sessionNameClicks(ctxFor: () => Ctx, copy: () => void) {
+  const sessionNames: NameSpan[] = [];
+  return {
+    context(): Ctx {
+      sessionNames.length = 0;
+      return { ...ctxFor(), sessionNames };
+    },
+    handleMouse(event: TuiMouseEvent) {
+      if (event.type !== 'click' || event.button !== 'left') return;
+      if (!sessionNames.some(({ y, start, end }) => event.y === y && event.x >= start && event.x < end)) return;
+      copy();
+      return { handled: true };
+    },
+  };
+}
+
+/** Measure the name after fitting, alignment and truncation, not by searching for its text. */
+function finish(c: Ctx, lines: string[]): string[] {
+  return lines.map((line, y) => {
+    if (!line.includes(SESSION_NAME_MARKER)) return line;
+    const parts = line.split(SESSION_NAME_MARKER);
+    let x = 0;
+    for (let i = 1; i + 1 < parts.length; i += 2) {
+      const start = x + visibleWidth(parts[i - 1]!);
+      x = start + visibleWidth(parts[i]!);
+      c.sessionNames?.push({ y, start, end: x });
+    }
+    return parts.join('');
+  });
 }
 
 function env(c: Ctx, states = activeStates(c.rt)): ItemEnv {
@@ -269,7 +308,7 @@ export function renderEditor(c: Ctx, width: number, stock: string[]): string[] |
   const gap = Array<string>(box.menuGap).fill('');
   const indent = ' '.repeat(box.menuIndent);
   const menu = split.menu.map((m) => exact(indent + m, width));
-  return [...lines.map((l) => exact(l, width)), ...gap, ...menu];
+  return finish(c, [...lines.map((l) => exact(l, width)), ...gap, ...menu]);
 }
 
 /** Drop trailing spaces, including ones sitting before trailing SGR codes. */
@@ -334,12 +373,12 @@ export function renderFooter(c: Ctx, width: number): string[] {
   if (!left.length && !right.length) return [];
   const f = fitRow(left, right, width - 2, fitOpts(c));
   if (f.width === 0) return [];
-  return [exact(` ${spread(f, width - 2)} `, width)];
+  return finish(c, [exact(` ${spread(f, width - 2)} `, width)]);
 }
 
 export function renderAbove(c: Ctx, width: number): string[] {
   const list = slot(c, env(c), c.cfg.slots.above);
   if (!list.length) return [];
   const f = fitRow(list, [], width - 1, fitOpts(c));
-  return f.width ? [exact(` ${f.left}`, width)] : [];
+  return f.width ? finish(c, [exact(` ${f.left}`, width)]) : [];
 }
