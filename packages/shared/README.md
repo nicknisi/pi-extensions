@@ -6,12 +6,14 @@ It exists to centralize things that several extensions were duplicating: a set o
 
 ## Exports
 
+For individual helpers, import from `@nicknisi/pi-shared/tools`, `/tui-utils`, `/classifier`, `/side-model` or `/subagent-helpers` (the last exports `childExtensions`, `pidAlive` and `subagentsDir`). These paths avoid loading the subagent and workflow runtimes. The root exports remain available.
+
 `index.ts` re-exports everything from `tui-utils.ts`, `subagents.ts`, `subagents-dir.ts` (`PI_SUBAGENTS_DIR` paths), `workflow.ts` (`runWorkflow`), `patches.ts` (`parseUnifiedDiff` for worktree patch handoffs), and `tools.ts` (`declareUnlessSearchable`).
 
 ### Optional side models (`side-model.ts`)
 
 ```ts
-import { selectSideModel } from '@nicknisi/pi-shared';
+import { selectSideModel } from '@nicknisi/pi-shared/side-model';
 const model = await selectSideModel(ctx, ['anthropic/claude-haiku-4-5'], signal);
 ```
 
@@ -31,7 +33,7 @@ import {
   gradientText,
   sanitizeTerminalLabel,
   // ...
-} from '@nicknisi/pi-shared';
+} from '@nicknisi/pi-shared/tui-utils';
 ```
 
 Self-contained patterns, adapted from a pi dashboard extension:
@@ -177,7 +179,7 @@ and import individual functions as shown above. Known consumers: `answer`, `btw`
 ### Tool exposure (`tools.ts`)
 
 ```ts
-import { declareUnlessSearchable } from '@nicknisi/pi-shared';
+import { declareUnlessSearchable } from '@nicknisi/pi-shared/tools';
 
 pi.on('session_start', () => declareUnlessSearchable(pi, ['my_tool']));
 ```
@@ -194,7 +196,7 @@ import {
   findClassifier,
   loadClassifierConfig,
   resolveClassifierSpecs,
-} from '@nicknisi/pi-shared';
+} from '@nicknisi/pi-shared/classifier';
 
 const { models, warnings } = loadClassifierConfig();
 const model = await findClassifier(ctx.modelRegistry, models);

@@ -2,7 +2,7 @@
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { type ExtensionAPI, truncateHead, truncateLine, withFileMutationQueue } from '@earendil-works/pi-coding-agent';
-import { declareUnlessSearchable } from '@nicknisi/pi-shared';
+import { declareUnlessSearchable } from '@nicknisi/pi-shared/tools';
 import { Type, type Static } from 'typebox';
 
 const common = {

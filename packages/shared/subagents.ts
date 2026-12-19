@@ -30,13 +30,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { subagentsDir } from './subagents-dir.js';
+import { childExtensions, pidAlive } from './subagent-helpers.js';
 import { addWorktree, captureHandoff, findRepoRoot, removeWorktree } from './worktree.js';
 import type * as PiSdkModule from '@earendil-works/pi-coding-agent';
 import type {
   AgentSession,
   AgentSessionEvent,
   ExtensionContext,
-  ExtensionFactory,
   ModelRegistry,
   ModelRuntime,
   SessionEntry,
@@ -45,6 +45,8 @@ import type {
 } from '@earendil-works/pi-coding-agent';
 import { Type, type TSchema } from 'typebox';
 import { Value } from 'typebox/value';
+
+export { childExtensions, pidAlive };
 
 // ── Public types ───────────────────────────────────────────────────────────
 
@@ -382,21 +384,6 @@ export function createSharedSlots(): { acquire(limit: number): Promise<void>; re
 
 const globalSlots = createSharedSlots();
 
-// ── Child extensions ──────────────────────────────────────────────────────
-// Children are hermetic, but some host behavior must reach them (Fast mode's
-// request hook). Extensions register an inline factory here and every child
-// loads it. Process-global via Symbol.for: each extension loads its own copy
-// of this module, so a module-level map would not be shared.
-
-const CHILD_EXTENSIONS = Symbol.for('@nicknisi/pi-shared/child-extensions');
-
-/** Inline extensions loaded into every subagent child, keyed by name (re-register to replace). */
-export function childExtensions(): Map<string, ExtensionFactory> {
-  const g = globalThis as { [CHILD_EXTENSIONS]?: Map<string, ExtensionFactory> };
-  g[CHILD_EXTENSIONS] ??= new Map();
-  return g[CHILD_EXTENSIONS];
-}
-
 function fail(runId: string, kind: SpawnFailureKind, error: string, startedAt: number): SpawnFailure {
   return {
     ok: false,
@@ -687,16 +674,6 @@ export function sweepRunArtifacts(
     }
   }
   return { deleted, reaped };
-}
-
-/** Whether a process exists. shortcut: a pid reused after a reboot reads as alive, so that ghost waits for age GC; a boot id would fix it. */
-export function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
 }
 
 let sweptThisProcess = false;

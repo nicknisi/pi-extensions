@@ -1,9 +1,9 @@
 import { visibleWidth } from '@earendil-works/pi-tui';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadFrom, STATES } from './config.js';
 import { ansiTheme, plainTheme, renderAll, runtimeFor, SCENARIOS, stockLines } from './fixtures.js';
-import { geometry, renderEditor, renderFooter } from './render.js';
-import { activeStates, contextLeft } from './state.js';
+import { geometry, renderAbove, renderEditor, renderFooter } from './render.js';
+import { activeStates, contextSnapshot } from './state.js';
 import { clipStats } from './layout.js';
 import { STYLES, type StyleName } from './styles.js';
 
@@ -202,6 +202,61 @@ describe('context auto-compact scaling', () => {
     return rt;
   }
 
+  it('reads usage once across the rows in a frame, including when usage is unknown', async () => {
+    const rt = withCompaction(20_000, 100_000, { enabled: false });
+    const usage = vi.spyOn(rt.ctx!, 'getContextUsage');
+    const cfg = loadFrom({
+      box: { color: 'context' },
+      prompt: { color: 'context' },
+      slots: { topRight: ['context'], footerLeft: ['context'], footerRight: [], above: ['context'] },
+      items: { context: { color: 'context' } },
+    }).config;
+    const c = { cfg, rt, theme: plainTheme };
+    const paint = () => [
+      ...renderAbove(c, 120),
+      ...renderEditor(c, 120, stockLines('', geometry(cfg, 120).contentWidth))!,
+      ...renderFooter(c, 120),
+    ];
+    expect(paint().filter((line) => line.includes('80% ctx (20K)'))).toHaveLength(3);
+    expect(usage).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    usage.mockReturnValue(undefined);
+    expect(paint().filter((line) => line.includes('100% ctx'))).toHaveLength(3);
+    expect(usage).toHaveBeenCalledTimes(2);
+    await Promise.resolve();
+    usage.mockReturnValue({ tokens: 90_000, percent: 90, contextWindow: 100_000 });
+    expect(paint().filter((line) => line.includes('10% ctx (90K)'))).toHaveLength(3);
+    expect(usage).toHaveBeenCalledTimes(3);
+  });
+
+  it('refreshes on the next synchronous paint or a session switch', () => {
+    const rt = withCompaction(20_000, 100_000, { enabled: false });
+    const c = { cfg, rt, theme: plainTheme };
+    expect(renderFooter(c, 120)[0]).toContain('80% ctx (20K)');
+    vi.spyOn(rt.ctx!, 'getContextUsage').mockReturnValue({ tokens: 50_000, percent: 50, contextWindow: 100_000 });
+    expect(renderFooter(c, 120)[0]).toContain('50% ctx (50K)');
+    rt.ctx = withCompaction(95_000, 100_000, { enabled: false }).ctx;
+    const above = loadFrom({ slots: { above: ['context'] } }).config;
+    expect(renderAbove({ ...c, cfg: above }, 120)[0]).toContain('5% ctx (95K)');
+  });
+
+  it('notices a branch change and new compaction settings between synchronous partial paints', () => {
+    const compaction = { enabled: true, reserveTokens: 0 };
+    const rt = withCompaction(20_000, 100_000, compaction);
+    let leaf = 'first';
+    rt.ctx!.sessionManager.getLeafId = () => leaf;
+    const usage = vi.spyOn(rt.ctx!, 'getContextUsage');
+    const cfg = loadFrom({ slots: { above: ['context'], topRight: ['context'], footerRight: ['context'] } }).config;
+    const c = { cfg, rt, theme: plainTheme };
+    expect(renderAbove(c, 120)[0]).toContain('80% ctx');
+    compaction.reserveTokens = 50_000;
+    expect(renderFooter(c, 120)[0]).toContain('60% ctx');
+    leaf = 'second';
+    usage.mockReturnValue({ tokens: 40_000, percent: 40, contextWindow: 100_000 });
+    expect(renderEditor(c, 120, stockLines('', geometry(cfg, 120).contentWidth))![0]).toContain('20% ctx');
+    expect(usage).toHaveBeenCalledTimes(2);
+  });
+
   it('scales percent, nearFull state, and tokens ceiling against compaction.modelOverrides', () => {
     const compaction = {
       enabled: true,
@@ -209,11 +264,11 @@ describe('context auto-compact scaling', () => {
       modelOverrides: { 'anthropic/claude-opus-5-5': { reserveTokens: 600_000 } },
     };
     const mid = withCompaction(200_000, 1_000_000, compaction);
-    expect(contextLeft(mid)).toBe(50);
+    expect(contextSnapshot(mid).left).toBe(50);
     expect(renderFooter({ cfg, rt: mid, theme: plainTheme }, 80)[0]).toContain('50% ctx (200K)');
 
     const low = withCompaction(360_000, 1_000_000, compaction);
-    expect(contextLeft(low)).toBe(10);
+    expect(contextSnapshot(low).left).toBe(10);
     expect(activeStates(low)).toContain('nearFull');
 
     const tokensCfg = loadFrom({
@@ -228,14 +283,14 @@ describe('context auto-compact scaling', () => {
       enabled: false,
       modelOverrides: { 'anthropic/claude-opus-5-5': { reserveTokens: 600_000 } },
     });
-    expect(contextLeft(disabled)).toBe(80);
+    expect(contextSnapshot(disabled).left).toBe(80);
 
     const zero = withCompaction(200_000, 1_000_000, {
       enabled: true,
       reserveTokens: 16_384,
       modelOverrides: { 'anthropic/claude-opus-5-5': { reserveTokens: 0 } },
     });
-    expect(contextLeft(zero)).toBe(80);
+    expect(contextSnapshot(zero).left).toBe(80);
   });
 
   it('clamps to 0% when usage or reserve meets or exceeds the ceiling', () => {
@@ -243,9 +298,9 @@ describe('context auto-compact scaling', () => {
       enabled: true,
       modelOverrides: { 'anthropic/claude-opus-5-5': { reserveTokens: 600_000 } },
     });
-    expect(contextLeft(past)).toBe(0);
+    expect(contextSnapshot(past).left).toBe(0);
 
     const hugeReserve = withCompaction(10_000, 200_000, { enabled: true, reserveTokens: 250_000 });
-    expect(contextLeft(hugeReserve)).toBe(0);
+    expect(contextSnapshot(hugeReserve).left).toBe(0);
   });
 });

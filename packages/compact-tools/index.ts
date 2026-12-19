@@ -5,7 +5,7 @@ import {
   type ToolRenderers,
 } from '@earendil-works/pi-coding-agent';
 import { Box, stripTerminalSequences, Text, truncateToWidth, type Component } from '@earendil-works/pi-tui';
-import { sanitizeTerminalLabel } from '@nicknisi/pi-shared';
+import { sanitizeTerminalLabel } from '@nicknisi/pi-shared/tui-utils';
 
 type ToolRenderContext = Parameters<NonNullable<ToolRenderers['renderCall']>>[2];
 

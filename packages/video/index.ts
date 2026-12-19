@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { declareUnlessSearchable } from '@nicknisi/pi-shared';
+import { declareUnlessSearchable } from '@nicknisi/pi-shared/tools';
 import { Type } from 'typebox';
 import { registerDoctor } from './doctor.js';
 import { executeSfx, executeSpeech } from './elevenlabs.js';

@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { childExtensions } from '@nicknisi/pi-shared';
+import { childExtensions } from '@nicknisi/pi-shared/subagent-helpers';
 import { loadFastConfig, type FastConfig } from './config.js';
 import {
   ANTHROPIC_FAST_SPEED,

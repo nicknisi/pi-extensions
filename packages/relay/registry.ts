@@ -244,6 +244,16 @@ export function writeRecord(root: string, record: SessionRecord): void {
   }
 }
 
+/** Live Pi presence only. Core registration and mailbox writes remain synchronous. */
+export async function writePresence(root: string, record: SessionRecord, onPublished: () => void): Promise<void> {
+  const relay = openRelayRoot(root, true)!;
+  try {
+    await relay.writeFileAtomicAsync(`${record.addr}.json`, JSON.stringify(record, null, 2), onPublished);
+  } finally {
+    relay.close();
+  }
+}
+
 /** Delete `<addr>.json`. A missing record or relay root is fine. */
 export function removeRecord(root: string, addr: string): void {
   assertPathSegment(addr, 'relay address');

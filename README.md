@@ -102,6 +102,8 @@ Each package publishes its TypeScript sources _and_ compiled JS, and they are us
 | `pi.extensions` | `./index.ts`                            | pi, which transpiles extensions through jiti       |
 | `exports`       | `./dist/index.js` + `./dist/index.d.ts` | everyone else — bundlers, and anything `tsc`-built |
 
+Composer is the first package with a bundled Pi entry. `pnpm build` also emits `packages/composer/dist/extension.js` with Pi host imports left external. The `beforePacking` hook in `.pnpmfile.mjs` selects it only for `pnpm pack` and `pnpm publish`. A path install still uses `index.ts`, and the JS export does not change.
+
 The split exists because Node refuses to strip types inside `node_modules` (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), so a `tsc`-built consumer importing raw `.ts` from a package crashes at runtime. Keeping `pi.extensions` on the sources means local path installs (`pi install ../pi-extensions/packages/composer`) still need no build step, which is the point of the rapid-testing loop.
 
 Consequences worth knowing:
