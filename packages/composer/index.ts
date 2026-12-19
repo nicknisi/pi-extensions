@@ -18,7 +18,7 @@
  *   self-compact:context-color       consumed: checkpoint's colour for the context meter
  */
 
-import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
+import { copyToClipboard, type ExtensionAPI, type ExtensionContext, type Theme } from '@earendil-works/pi-coding-agent';
 import type { AutocompleteItem } from '@earendil-works/pi-tui';
 import {
   load,
@@ -32,7 +32,7 @@ import {
 import { setDataListener, usageHealth } from './data.js';
 import { Composer } from './editor.js';
 import { disableFocusTracking, enableFocusTracking, paneFocused } from './focus.js';
-import { promptWidth, renderAbove, renderFooter, type Ctx } from './render.js';
+import { promptWidth, renderAbove, renderFooter, sessionNameClicks, type Ctx } from './render.js';
 import { createRuntime, noteTokens, resetRun, type ContextColor, type Runtime } from './state.js';
 import { STYLES, type StyleName } from './styles.js';
 import { applyColor, parseLabelData } from './utils.js';
@@ -197,14 +197,24 @@ export default function composer(pi: ExtensionAPI) {
     for (const warning of result.warnings) ctx.ui.notify(`composer.json: ${warning}`, 'warning');
   }
 
+  async function copySessionId(ctx: ExtensionContext): Promise<void> {
+    try {
+      await copyToClipboard(ctx.sessionManager.getSessionId());
+      ctx.ui.notify('Session ID copied', 'info');
+    } catch (error) {
+      ctx.ui.notify(`Could not copy session ID: ${error instanceof Error ? error.message : String(error)}`, 'error');
+    }
+  }
+
   function mount(ctx: ExtensionContext): void {
+    const clicks = () => sessionNameClicks(ctxFor, () => void copySessionId(ctx));
     ctx.ui.setEditorComponent((tui, editorTheme, kb) => {
       rt.tui = tui;
       rt.keybindings = kb as Runtime['keybindings'];
       setDataListener(repaint);
       if (cfg().box.focusColor) enableFocusTracking(tui);
       else disableFocusTracking();
-      const editor = new Composer(tui, editorTheme, kb, ctxFor, (indicator) => {
+      const editor = new Composer(tui, editorTheme, kb, clicks(), (indicator) => {
         rt.indicator = indicator;
         repaint();
       });
@@ -218,18 +228,21 @@ export default function composer(pi: ExtensionAPI) {
     ctx.ui.setFooter((tui, _theme, footerData) => {
       rt.footerData = footerData;
       const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
+      const { context, handleMouse } = clicks();
       return {
-        render: (width: number) => renderFooter(ctxFor(), width),
+        render: (width: number) => renderFooter(context(), width),
+        handleMouse,
         invalidate() {},
         dispose: unsubscribe,
       };
     });
     ctx.ui.setWidget(
       ABOVE_WIDGET,
-      () => ({ render: (width: number) => renderAbove(ctxFor(), width), invalidate() {} }),
-      {
-        placement: 'aboveEditor',
+      () => {
+        const { context, handleMouse } = clicks();
+        return { render: (width: number) => renderAbove(context(), width), handleMouse, invalidate() {} };
       },
+      { placement: 'aboveEditor' },
     );
     applyIndicator(ctx);
     announceContextBar();
@@ -436,9 +449,9 @@ export default function composer(pi: ExtensionAPI) {
   const styleNames = Object.keys(STYLES) as StyleName[];
 
   pi.registerCommand('composer', {
-    description: 'Reload composer.json, try a style (/composer style slab), or preview every state',
+    description: 'Reload composer.json, try a style, preview every state, or copy the session ID',
     getArgumentCompletions: (prefix: string): AutocompleteItem[] => {
-      const options = ['style', 'preview', ...styleNames.map((s) => `style ${s}`)];
+      const options = ['style', 'preview', 'copy-id', ...styleNames.map((s) => `style ${s}`)];
       return options.filter((o) => o.startsWith(prefix)).map((o) => ({ value: o, label: o }));
     },
     handler: async (args, ctx) => {
@@ -447,6 +460,7 @@ export default function composer(pi: ExtensionAPI) {
         return;
       }
       const [sub, name] = args.trim().split(/\s+/);
+      if (sub === 'copy-id') return copySessionId(ctx);
       if (sub === 'preview') {
         preview(ctx);
         return;
@@ -476,7 +490,7 @@ export default function composer(pi: ExtensionAPI) {
         return;
       }
       if (sub) {
-        ctx.ui.notify('composer: usage /composer [style <name> | preview]', 'error');
+        ctx.ui.notify('composer: usage /composer [style <name> | preview | copy-id]', 'error');
         return;
       }
       const result = reload(ctx);

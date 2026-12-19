@@ -54,6 +54,9 @@ const NERD: Partial<Record<ItemName, [string, string]>> = {
 };
 const UNICODE: Partial<Record<ItemName, string>> = { model: '◆', branch: '⎇' };
 
+// Like pi-tui's CURSOR_MARKER, these take no cells. Strip them before returning the rendered rows.
+export const SESSION_NAME_MARKER = '\x1b_pi-composer:session-name\x07';
+
 export interface ItemEnv {
   rt: Runtime;
   cfg: ComposerConfig;
@@ -187,7 +190,11 @@ function body(name: string, o: ItemOptions, env: ItemEnv): Body | null {
     case 'label': {
       const text = sanitize(rt.labelOverride ?? rt.sessionName ?? '');
       if (!text) return null;
-      return { forms: [paint(env, o.color, text)], shrink: (w) => paint(env, o.color, truncateCells(text, w)) };
+      const label = (s: string) => {
+        const styled = paint(env, o.color, s);
+        return rt.labelOverride ? styled : SESSION_NAME_MARKER + styled + SESSION_NAME_MARKER;
+      };
+      return { forms: [label(text)], shrink: (w) => label(truncateCells(text, w)) };
     }
     case 'model': {
       const model = rt.ctx?.model;

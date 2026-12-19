@@ -37,9 +37,12 @@ An unknown style name (including the pre-1.0 names `classic`, `keycaps`, `toad`,
 
 ## Commands
 
+In fullscreen mode, click the session name to copy the full session ID, even if the name is truncated. Text supplied by `composer:set-label` is not a session name. In regular mode, or if the name is hidden, use `/composer copy-id`.
+
 | Command                  | What it does                                                                                                                                                                                 |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/composer`              | Reloads `composer.json`, reports any problems, and says whether usage data is reachable. Run it after editing the file.                                                                      |
+| `/composer copy-id`      | Copies the current session ID to the clipboard.                                                                                                                                              |
 | `/composer style <name>` | Tries a style for this session only. It shows the style as shipped, with your overrides paused. Nothing is written to `composer.json`.                                                       |
 | `/composer style`        | Goes back to the style and overrides in your file.                                                                                                                                           |
 | `/composer preview`      | Steps through every state (typing, paste, working, tool, prompt, near-full, scrolled) with sample data, so you can judge a look without running an agent. Not available while pi is working. |
