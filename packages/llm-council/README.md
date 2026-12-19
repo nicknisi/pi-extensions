@@ -12,11 +12,12 @@ pi install npm:@nicknisi/pi-llm-council
 
 - **Tool:** `llm_council` (label "LLM Council"), with optional per-call `models` and `chairman` overrides.
 - **Command:** `/council <question>` runs immediately with the current conversation as context. Bare `/council` asks for a question and runs on Enter. `/council settings` edits the lineup without running. `/council reset` returns this session to configured defaults.
+- **Code review:** `/council review [1-10] [--fix] [--pr]`, the bundled `council` skill and a separate `council_review` tool for independent scored reviews. No synthesizer or writes by reviewers.
 - **Command results:** `llm-council-result` messages display the synthesis in chat and keep it available to subsequent turns. Expand the result for individual responses and errors.
 - **Session state:** `llm-council-selection` custom entries remember the lineup and thinking levels across reloads, resumes, forks, and branch navigation. These entries are not sent to the LLM. A footer status shows the session's selected lineup.
 - Custom `renderCall` / `renderResult` for the tool: live member/chairman tree with spinner, status icons, elapsed times, and an expanded view rendering full member + chairman markdown. Expand/collapse uses the standard `app.tools.expand` keybinding (default `ctrl+o`).
 
-### Tool parameters
+### `llm_council` parameters
 
 | Parameter  | Type                 | Description                                                                      |
 | ---------- | -------------------- | -------------------------------------------------------------------------------- |
@@ -24,7 +25,7 @@ pi install npm:@nicknisi/pi-llm-council
 | `models`   | `string[]`, optional | Replace the members for this call only. At least one distinct model is required. |
 | `chairman` | `string`, optional   | Replace the chairman for this call only.                                         |
 
-Use exact `provider/model` IDs or unambiguous names. Explicit per-call overrides stay pinned when exact, and fall back to the same-version normalized match, latest version in the family, or another authenticated provider when missing. Ambiguous unqualified references open a provider/model selection dialog in interactive or RPC mode (collapsing multiple versions on the same provider to the latest); headless calls return an error listing the matches. Unknown models, duplicate members, and cancelled selections fail before any member starts. Per-call overrides never change session or global defaults.
+Use `astra`, `fable` or `neon` for automatic version and provider selection, or exact `provider/model` IDs and unambiguous names. Explicit per-call overrides stay pinned when exact, and fall back to the same-version normalized match, latest version in the family, or another authenticated provider when missing. Ambiguous unqualified references open a provider/model selection dialog in interactive or RPC mode (collapsing multiple versions on the same provider to the latest); headless calls return an error listing the matches. Unknown models, duplicate members, and cancelled selections fail before any member starts. Per-call overrides never change session or global defaults.
 
 Prompt guidance registered with the tool tells the agent to use it for complex questions that benefit from multiple perspectives, and not for simple factual questions.
 
@@ -57,14 +58,18 @@ System prompts are appended to pi's default system prompt through the child's re
 
 ## Default council
 
-The built-in lineup assumes models enabled in `~/.pi/agent/settings.json` `enabledModels`:
+No provider-specific config is required. On each machine Council uses the models available through Pi's authenticated providers. Existing global, project and session selections still take precedence.
 
-| Role     | Model                                         | Label    |
-| -------- | --------------------------------------------- | -------- |
-| Member   | `fireworks/accounts/fireworks/models/glm-5p2` | Member A |
-| Member   | `fireworks/accounts/fireworks/models/kimi-k3` | Member B |
-| Member   | `anthropic/claude-fable-5`                    | Member C |
-| Chairman | `anthropic/claude-opus-5`                     | Chairman |
+| Role     | Reference                 | Selection                                                 |
+| -------- | ------------------------- | --------------------------------------------------------- |
+| Member A | `astra`                   | Latest GPT Astra, with GLM as a built-in fallback         |
+| Member B | `fable`                   | Latest Claude Fable                                       |
+| Member C | `neon`                    | Latest Gemini Neon, with Kimi as a built-in fallback      |
+| Chairman | `anthropic/claude-opus-5` | Latest Claude Opus on Anthropic, then the usual fallbacks |
+
+The three short names are case-insensitive and work in member, chairman and review settings and tool calls. Council compares versions **across providers** before breaking ties using your session and scoped providers. It ignores dated snapshots, tagged routes such as `:batch`, and different families such as Astra Healthcare or Astra Pro. Other ambiguous names still use the model picker. The built-in lineup can cost more than the previous GLM/Kimi defaults.
+
+For example, `{"models":["astra","fable","neon"]}` can resolve to a gateway on one machine and direct or OpenRouter routes on another. Pi's `--list-models` shows the local catalog. No discovery request is sent to a model. If you already have a custom question lineup, you can use `{"model":"astra"}` and the other short names in `member.council` to follow the newest version regardless of provider.
 
 Members run with read-only built-in tools (`read`, `grep`, `find`, `ls`), no extensions, no skills, `thinking: medium`, and no project context files. The chairman has no tools — it only synthesizes.
 
@@ -103,6 +108,53 @@ Or target models for one question: "Ask Fable 5.1 and Astra to compare these two
 Model availability depends on your Pi catalog and provider credentials. Catalog presence does not verify that a token is still valid. Use `/login` to reconnect a provider if a call fails authentication.
 
 Or steer it directly: "use llm_council to compare these two designs". The tool result shows the chairman's synthesis; press the tools-expand key (`ctrl+o`) on the tool block to see every member's full response.
+
+## Code review
+
+```text
+/council review                 One read-only round, judge by satisfaction
+/council review 9               One round, require at least 9/10 from each reviewer
+/council review 9 --fix         Verify, fix real issues and review again within the limit
+/council review 9 --fix --pr    Also update the open PR description with the scorecard
+```
+
+`/council 9` is shorthand for `/council review 9`. In chat, try “Council 9 on this branch, fix verified issues” or “Have the council review this change with Opus and Astra. No edits.” A score target alone never requests fixes. The command starts a normal agent turn, unlike a one-off question. The [bundled skill](skills/council/SKILL.md) guides the parent agent through collecting evidence, checking feedback, verifying findings and reporting. If you load only `index.ts` rather than the package, the slash command still references the skill file, but use the package to enable automatic skill discovery.
+
+The parent supplies the same brief to every reviewer, including the task, current diff (or readable patch path) and proof. Reviewers start fresh with only `read`, `grep`, `find` and `ls`, regardless of member settings. They receive no session history, prior scores, target, custom personas, extensions, skills or automatically loaded project files. **The parent has its normal permissions.** Fix and reporting policy is guidance to the parent, not a sandbox. Keep secrets out of the brief and select only providers you trust with the code.
+
+Each round returns every reviewer's findings, evidence, satisfaction and score directly to the parent. Expand a round for the scorecard, change notes, individual reviews and errors. Follow-ups pin the resolved model IDs, target, effort and cap on the active session branch. A missing reviewer is not replaced mid-review. Missing scores display as `no score` and cannot meet a numeric target. Without a target every reviewer must explicitly be satisfied. A failure or blocking finding prevents a pass. The parent still needs to verify findings, even when the numeric target is met.
+
+With `--fix`, the parent checks existing issues first, waits for all reviewers before editing, reruns relevant checks and uses fresh rounds after fixes. Stop on incomplete coverage, no actionable issues or the round cap. Ask before materially expanding scope. The goal is to fix verified issues, not to increase a score by adding unnecessary tests or helpers.
+
+With `--pr`, the parent uses [update-pr.mjs](skills/council/update-pr.mjs) from the target repository with the open PR number and exact scorecard on stdin. Requires authenticated GitHub CLI (`gh`) and permission to edit the PR. This replaces a prior generated `## Council review` table or inserts it before a final `Generated with` or `Co-authored-by` attribution. Ambiguous sections are rejected. No PR comments are posted. No PR update is requested by default.
+
+### `council_review` parameters
+
+One call runs **one** parallel round. This tool does not edit code, execute checks, fetch the diff, or contact GitHub itself.
+
+| Parameter  | Description                                                                                              |
+| ---------- | -------------------------------------------------------------------------------------------------------- |
+| `brief`    | Required. Current task, scope, patch or path and check evidence. No targets or previous reviews.         |
+| `models`   | Optional first-round list of distinct reviewers. Same name resolution as question overrides.             |
+| `target`   | Optional first-round integer from 1 to 10, applied to each reviewer individually.                        |
+| `reviewId` | For follow-ups, copy the review ID from the previous result on this branch. Omit to start a new review.  |
+| `changes`  | Follow-up notes on fixes, dismissals and reasons, included in the report but not the reviewers' prompts. |
+
+### Review settings
+
+In `/council settings`, **Reviewers** is independent of **Members**. Select models with Space and keep with Enter, or clear the checklist for automatic selection. Save the lineup to apply it. `/council reset` clears session selections. For example, in either configuration file:
+
+```json
+{
+  "review": {
+    "models": [],
+    "thinking": "high",
+    "maxRounds": 3
+  }
+}
+```
+
+These are the defaults. With an empty `models` array, each new review looks for Astra, Fable and Neon in that order. At the newest version it prefers separate providers when possible. When a family is missing, Council tries other GPT models, Claude Opus or Gemini Pro, then configured and scoped alternatives. To require specific families instead of allowing substitutes, set `"models": ["astra", "fable", "neon"]`. Explicit model IDs and unambiguous names also work. The report warns when fewer than three distinct families or providers are represented. `thinking` takes the same named levels as member thinking. `maxRounds` is a positive integer including the first round. Each round can incur separate model charges. The cap applies to a single review ID, not all reviews in a session.
 
 ## Configuration
 
@@ -182,7 +234,7 @@ Any color field accepts a pi theme token (`"text"`, `"accent"`, `"success"`, `"e
 
 ## Tool exposure
 
-`llm_council` registers with `exposure: "deferred"` (pi ≥0.99), so it stays out of the system prompt when pi's built-in `tool_search` is active (`"defaultTools": ["+tool_search"]`): the model finds it on demand. Without `tool_search` the extension declares it directly at session start, as before. Older pi ignores the field. It also carries `annotations` (read-only/destructive/open-world hints) for permission extensions.
+`llm_council` and `council_review` register with `exposure: "deferred"` (pi ≥0.99), so they stay out of the system prompt when pi's built-in `tool_search` is active (`"defaultTools": ["+tool_search"]`). Without `tool_search` the extension declares them directly at session start. Both carry `annotations` for permission extensions.
 
 ## Caveats
 

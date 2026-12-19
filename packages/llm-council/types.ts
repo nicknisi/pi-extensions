@@ -100,6 +100,7 @@ export interface ChairmanUserConfig {
 // ── Top-level ──────────────────────────────────────────────────────────────
 
 export interface LlmCouncilUserConfig {
+  review?: { models?: string[]; thinking?: string; maxRounds?: number };
   shared?: SharedUserConfig;
   member?: MemberUserConfig;
   chairman?: ChairmanUserConfig;

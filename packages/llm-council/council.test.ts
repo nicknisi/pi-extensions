@@ -2,6 +2,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, lstatSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Value } from 'typebox/value';
 import {
   BorderedLoader,
   initTheme,
@@ -59,6 +60,7 @@ function writeConfig(value: unknown, path = councilConfigPath()): void {
 function harness(mode: ExtensionContext['mode'] = 'tui') {
   const registerTool = vi.fn();
   const sendMessage = vi.fn();
+  const sendUserMessage = vi.fn();
   const registerMessageRenderer = vi.fn();
   const messages: SessionContext['messages'] = [];
   const commands = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
@@ -100,6 +102,7 @@ function harness(mode: ExtensionContext['mode'] = 'tui') {
   const pi = {
     registerTool,
     sendMessage,
+    sendUserMessage,
     registerMessageRenderer,
     registerCommand: (name: string, definition: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) =>
       commands.set(name, definition.handler),
@@ -111,6 +114,25 @@ function harness(mode: ExtensionContext['mode'] = 'tui') {
   } as unknown as ExtensionAPI;
   councilExtension(pi);
   const tool = registerTool.mock.calls[0]![0];
+  const reviewTool = registerTool.mock.calls.find(([t]) => t.name === 'council_review')![0];
+  const review = async (args = {}, signal?: AbortSignal, onUpdate = vi.fn()) => {
+    const result = await reviewTool.execute(
+      'round',
+      { brief: 'Review the attached patch', ...args },
+      signal,
+      onUpdate,
+      ctx,
+    );
+    messages.push({
+      role: 'toolResult',
+      toolCallId: 'round',
+      toolName: 'council_review',
+      timestamp: 1,
+      isError: false,
+      ...result,
+    });
+    return result;
+  };
   const run = (args: { models?: string[]; chairman?: string } = {}) =>
     tool.execute('test', { question: 'Compare designs.', ...args }, undefined, vi.fn(), ctx);
   return {
@@ -126,6 +148,9 @@ function harness(mode: ExtensionContext['mode'] = 'tui') {
     editor,
     messages,
     sendMessage,
+    sendUserMessage,
+    review,
+    reviewTool,
     registerMessageRenderer,
     commands,
     events,
@@ -427,13 +452,13 @@ describe('council selection and execution', () => {
   it('resolves unique names, asks for ambiguous providers, and preserves the selected provider', async () => {
     const h = harness();
     h.select.mockResolvedValue(astra);
-    expect(await resolveOverrides({ models: ['Fable 5.1', 'Astra'] }, h.ctx)).toEqual({ models: [fable, astra] });
+    expect(await resolveOverrides({ models: ['Fable 5.1', 'gpt-6-astra'] }, h.ctx)).toEqual({ models: [fable, astra] });
     expect(h.select).toHaveBeenCalledWith(expect.any(String), [astra, apiAstra], undefined);
   });
 
   it('fails before spawning on headless ambiguity, unknown names, or duplicate members', async () => {
     const h = harness('print');
-    await expect(h.run({ models: ['Astra'] })).rejects.toThrow('Ambiguous');
+    await expect(h.run({ models: ['gpt-6-astra'] })).rejects.toThrow('Ambiguous');
     await expect(h.run({ models: ['missing'] })).rejects.toThrow('/login');
     await expect(h.run({ models: [fable, 'Fable 5.1'] })).rejects.toThrow('distinct');
     expect(spawn).not.toHaveBeenCalled();
@@ -443,7 +468,7 @@ describe('council selection and execution', () => {
   it('does not start a partial council when model selection is cancelled', async () => {
     const h = harness();
     h.select.mockResolvedValue(undefined);
-    await expect(h.run({ models: [fable, 'Astra'] })).rejects.toThrow('cancelled');
+    await expect(h.run({ models: [fable, 'gpt-6-astra'] })).rejects.toThrow('cancelled');
     expect(spawn).not.toHaveBeenCalled();
   });
 
@@ -454,9 +479,9 @@ describe('council selection and execution', () => {
       resolveChoice = resolve;
     });
     h.select.mockReturnValueOnce(firstChoice).mockResolvedValueOnce(astra);
-    const first = h.run({ models: ['Astra'] });
+    const first = h.run({ models: ['gpt-6-astra'] });
     const rejected = expect(first).rejects.toThrow('cancelled');
-    const second = h.run({ models: ['Astra'] });
+    const second = h.run({ models: ['gpt-6-astra'] });
     await vi.waitFor(() => expect(h.select).toHaveBeenCalledTimes(1));
     resolveChoice(undefined);
     await rejected;
@@ -494,6 +519,171 @@ describe('council selection and execution', () => {
     const rpc = harness('rpc');
     await rpc.commands.get('council')!('', rpc.ctx);
     expect(rpc.custom).not.toHaveBeenCalled();
+  });
+});
+
+describe('Council review', () => {
+  const clean = { score: 10, satisfied: true, summary: 'Looks good', findings: [] };
+  const issue = { severity: 'blocking', location: 'parser.ts:7', finding: 'Drops zero', evidence: 'if (!n) return' };
+  const answer = (data: unknown) => ({ ok: true, data, text: JSON.stringify(data) });
+
+  it('routes review requests through the skill without granting implicit writes or breaking ordinary questions', async () => {
+    const h = harness();
+    const command = h.commands.get('council')!;
+    await command('review 9', h.ctx);
+    expect(h.sendUserMessage).toHaveBeenCalledWith(
+      expect.stringMatching(/9\/10.*skills\/council\/SKILL.md.*No code changes.*Do not edit the PR/),
+    );
+    await command('review 9 --fix --pr', h.ctx);
+    expect(h.sendUserMessage).toHaveBeenCalledWith(
+      expect.stringMatching(/Fix verified.*Update the open PR description/),
+    );
+    await command('review 11', h.ctx);
+    await command('review --force', h.ctx);
+    expect(h.sendUserMessage).toHaveBeenCalledTimes(2);
+    expect(h.notify).toHaveBeenCalledTimes(2);
+    expect(spawn).not.toHaveBeenCalled();
+    runProgressDialog(h);
+    await command('review this design?', h.ctx);
+    expect(spawn.mock.calls.at(-1)![0].agent).toBe('chairman');
+  });
+
+  it('runs isolated parallel reviewers, returning even a lone blocker without synthesis', async () => {
+    const h = harness();
+    writeConfig({
+      member: { tools: ['bash', 'write'], extensions: ['danger'], skills: ['other'], contextFiles: true },
+      review: { models: [fable, astra] },
+    });
+    let finish!: (result: unknown) => void;
+    spawn
+      .mockImplementationOnce(() => new Promise((done) => (finish = done)))
+      .mockResolvedValueOnce(answer({ ...clean, findings: [issue] }));
+    const update = vi.fn();
+    const pending = h.review({ target: 9 }, undefined, update);
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+    expect(update.mock.calls.at(-1)![0].details.members[1].status).toBe('done');
+    finish(answer(clean));
+    const result = await pending;
+    expect(spawn).toHaveBeenCalledTimes(2);
+    for (const [opts] of spawn.mock.calls) {
+      expect(opts).toMatchObject({
+        tools: ['read', 'grep', 'find', 'ls'],
+        extensionPaths: [],
+        skillPaths: [],
+        includeContextFiles: false,
+        thinkingLevel: 'high',
+        prompt: 'Review the attached patch',
+      });
+      expect(opts.systemPrompt).not.toContain('9/10');
+      expect(Value.Check(opts.outputSchema, { ...clean, score: 11 })).toBe(false);
+      expect(Value.Check(opts.outputSchema, { ...clean, score: null })).toBe(true);
+      expect(Value.Check(opts.outputSchema, { ...clean, findings: [issue] })).toBe(true);
+    }
+    expect(result.details.passed).toBe(false);
+    expect(result.content[0].text).toContain('Looks good');
+    expect(result.content[0].text).toContain('parser.ts:7: Drops zero Evidence: if (!n) return');
+  });
+
+  it('pins the actual lineup on this branch, keeps history out of fresh prompts and enforces the cap', async () => {
+    const h = harness();
+    writeConfig({ review: { maxRounds: 2, thinking: 'medium' } });
+    spawn.mockResolvedValueOnce(answer({ ...clean, score: 8 })).mockResolvedValue(answer(clean));
+    const first = await h.review({ models: [fable, astra], target: 9 });
+    expect(first.details.passed).toBe(false);
+    const reviewId = first.details.history.id;
+    writeConfig({ review: { models: [apiAstra] } });
+    await expect(h.review({ reviewId, target: 7 })).rejects.toThrow(/fixed/);
+    const second = await h.review({ reviewId, changes: 'Fixed zero handling', brief: 'Updated patch' });
+    expect(second.details.passed).toBe(true);
+    expect(second.content[0].text).toContain(`| ${fable} | 8/10 | 10/10 |`);
+    expect(second.content[0].text).toContain('Fixed zero handling');
+    expect(first.details.history.rounds).toHaveLength(1);
+    for (const [opts] of spawn.mock.calls.slice(2)) {
+      expect(opts).toMatchObject({ prompt: 'Updated patch', thinkingLevel: 'medium' });
+      expect(opts.systemPrompt).not.toContain('Fixed zero handling');
+    }
+    const compact = h.reviewTool.renderResult(second, { expanded: false }, theme, {
+      state: {},
+      keyText: () => 'ctrl+o',
+    });
+    expect(compact.render(90).join('\n')).toContain('8/10 → 10/10');
+    const expanded = h.reviewTool.renderResult(second, { expanded: true }, theme, {});
+    expect(expanded.render(90).join('\n')).toContain('Fixed zero handling');
+    await expect(h.review({ reviewId })).rejects.toThrow(/limit/);
+    h.messages.length = 0;
+    await expect(h.review({ reviewId })).rejects.toThrow(/not found/);
+    expect(spawn).toHaveBeenCalledTimes(4);
+  });
+
+  it('never fabricates scores or drops failed reviewers and stops on cancellation', async () => {
+    const h = harness();
+    const noScore = { satisfied: true, findings: [], summary: 'OK' };
+    spawn.mockResolvedValue(answer(noScore));
+    const missing = await h.review({ models: [fable], target: 9 });
+    expect(missing.content[0].text).toContain(`| ${fable} | no score |`);
+    expect(missing.details.passed).toBe(false);
+    expect((await h.review({ models: [fable] })).details.passed).toBe(true);
+    spawn.mockResolvedValueOnce({ ok: false, kind: 'schema_invalid', error: 'Invalid answer' });
+    const partial = await h.review({ models: [fable, astra] });
+    expect(partial.details.passed).toBe(false);
+    expect(partial.content[0].text).toContain('Invalid answer');
+    expect(partial.content[0].text).toContain('satisfied: OK');
+    spawn.mockRejectedValueOnce(new Error('Offline'));
+    expect((await h.review({ models: [fable] })).isError).toBe(true);
+    await expect(h.review({ models: [fable] }, AbortSignal.abort())).rejects.toThrow();
+    expect(spawn).toHaveBeenCalledTimes(5);
+  });
+
+  it('prefers three flagship providers, warns on reduced diversity and keeps review settings independent', async () => {
+    const h = harness();
+    spawn.mockResolvedValue(answer(clean));
+    expect((await h.review()).content[0].text).toContain('Reduced diversity');
+    const catalog = h.ctx.modelRegistry.getAvailable();
+    catalog.push(
+      { ...catalog[0]!, provider: 'anthropic', id: 'claude-opus-5' },
+      { ...catalog[0]!, provider: 'google', id: 'gemini-3-pro' },
+    );
+    const auto = await h.review();
+    expect(auto.details.history.models).toEqual(
+      expect.arrayContaining([fable, 'google/gemini-3-pro', expect.stringContaining('gpt-6-astra')]),
+    );
+    expect(auto.details.history.warnings).toEqual([]);
+    writeConfig({ review: { models: [astra], maxRounds: 2 } });
+    writeConfig(
+      { review: { models: [apiAstra], maxRounds: 0, thinking: 'low' } },
+      join(dir, '.pi/configs/llm-council.json'),
+    );
+    expect(loadCouncil(dir, false).review.models).toEqual([astra]);
+    expect(loadCouncil(dir, true).review).toEqual({ models: [apiAstra], maxRounds: 2, thinking: 'low' });
+    await saveCouncilDefaults({ ...selection, reviewModels: [fable] });
+    expect(loadCouncil(dir, false).review).toEqual({ models: [fable], maxRounds: 2, thinking: 'high' });
+  });
+
+  it('saves a reviewer-only change even when the question lineup cannot run', async () => {
+    const h = harness();
+    writeConfig({ member: { council: [{ model: 'missing/ordinary' }] }, chairman: { model: 'missing/chair' } });
+    h.custom.mockResolvedValue({
+      selection: { ...selection, models: ['missing/ordinary'], chairman: 'missing/chair', reviewModels: [astra] },
+      saveDefault: false,
+    });
+    await h.commands.get('council')!('settings', h.ctx);
+    expect(restoreSelection(h.ctx)?.reviewModels).toEqual([astra]);
+    expect(h.setStatus).toHaveBeenCalledWith('llm-council', expect.stringContaining('review: GPT-6 Astra'));
+    spawn.mockResolvedValue(answer(clean));
+    expect((await h.review()).details.history.models).toEqual([astra]);
+  });
+
+  it('selects reviewers independently in the native picker', () => {
+    const h = harness();
+    const done = vi.fn();
+    const picker = new CouncilPicker(h.ctx, theme, selection, done);
+    down(picker, 6);
+    picker.handleInput('\r');
+    expect(picker.render(120).join('\n')).toContain('Reviewers');
+    picker.handleInput(' ');
+    picker.handleInput('\r');
+    picker.handleInput('\r');
+    expect(done).toHaveBeenCalledWith({ selection: { ...selection, reviewModels: [fable] }, saveDefault: false });
   });
 });
 
@@ -806,6 +996,90 @@ describe('native council picker keyboard behavior', () => {
     down(picker, 5);
     picker.handleInput('\r');
     expect(done).toHaveBeenCalledWith({ selection: defaults, saveDefault: true });
+  });
+});
+
+describe('portable model families', () => {
+  const families = ['astra', 'fable', 'neon'];
+  const native = ['openai-codex/gpt-6.3-astra', 'anthropic/claude-fable-5-2', 'google/gemini-4-neon'];
+  const gateway = [
+    'cloudflare-ai-gateway/gpt-6.3-astra',
+    'cloudflare-ai-gateway/claude-fable-5-2',
+    'cloudflare-google/gemini-4-neon',
+  ];
+  const catalog = (ids: string[]) =>
+    ids.map((key) => {
+      const i = key.indexOf('/');
+      return { provider: key.slice(0, i), id: key.slice(i + 1), name: key.slice(i + 1) };
+    });
+
+  it.each([{ routes: native }, { routes: gateway }])(
+    'runs fresh installs without a provider config: $routes',
+    async ({ routes }) => {
+      const h = harness('print');
+      rmSync(councilConfigPath());
+      vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog(routes) as never);
+      const result = await h.run();
+      expect(result.details.members.map((m: { model: string }) => m.model)).toEqual(routes);
+      expect((await h.review()).details.history.models).toEqual(routes);
+      expect(h.select).not.toHaveBeenCalled();
+    },
+  );
+
+  it('finds the newest exact family across providers without letting a related variant or a preferred older provider win', async () => {
+    const h = harness('print');
+    const models = catalog([
+      'cloudflare-ai-gateway/gpt-6-astra',
+      'cloudflare-ai-gateway/claude-fable-5-1',
+      'cloudflare-google/gemini-3-neon',
+      'openai/gpt-7-astra-healthcare',
+      'openrouter/openai/gpt-7-astra-pro',
+      'openrouter/google/gemini-5-neon:batch',
+      'anthropic/claude-fable-6-20261201',
+      'openrouter/anthropic/claude-fable-5.3',
+      'google/gemini-6-pro',
+      'openai/gpt-7-sol',
+      ...native,
+    ]);
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(models as never);
+    Object.assign(h.ctx, { model: models[0] });
+    const expected = [native[0], 'openrouter/anthropic/claude-fable-5.3', native[2]];
+    expect(await resolveOverrides({ models: ['Astra', 'FABLE', 'neon'], chairman: 'astra' }, h.ctx)).toEqual({
+      models: expected,
+      chairman: native[0],
+    });
+    expect((await h.review()).details.history.models).toEqual(expected);
+    expect((await h.review({ models: families })).details.history.models).toEqual(expected);
+    expect(h.select).not.toHaveBeenCalled();
+  });
+
+  it('spreads equal versions across providers, falling back only when the preferred family is absent', async () => {
+    const h = harness('print');
+    const models = catalog([...gateway, ...native]);
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(models as never);
+    Object.assign(h.ctx, { model: models[0] });
+    expect((await h.review()).details.history.models).toEqual([gateway[0], native[1], gateway[2]]);
+    const substitutes = ['openai/gpt-6-sol', 'anthropic/claude-opus-5', 'google/gemini-4-pro'];
+    models.splice(0, models.length, ...catalog([...substitutes, 'openai/gpt-7-astra-healthcare']));
+    expect((await h.review()).details.history.models).toEqual(substitutes);
+    await expect(h.review({ models: ['astra'] })).rejects.toThrow('No available council model');
+  });
+
+  it('keeps family selections portable when saving and resolves against the next machine at run time', async () => {
+    const h = harness();
+    const registry = vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(catalog(gateway) as never);
+    h.custom.mockResolvedValue({
+      selection: { ...selection, models: families, reviewModels: families, chairman: 'astra' },
+      saveDefault: true,
+    });
+    await h.commands.get('council')!('settings', h.ctx);
+    expect(restoreSelection(h.ctx)).toMatchObject({ models: families, reviewModels: families, chairman: 'astra' });
+    expect(loadCouncil(dir, true).member.council.map((m) => m.model)).toEqual(families);
+    expect(loadCouncil(dir, true).review.models).toEqual(families);
+    registry.mockReturnValue(catalog(native) as never);
+    await h.run();
+    expect(spawn.mock.calls.map(([o]) => o.model)).toEqual([...native, native[0]]);
+    expect((await h.review()).details.history.models).toEqual(native);
   });
 });
 
@@ -1189,7 +1463,7 @@ describe('latest version resolution and fallbacks', () => {
       models: ['anthropic/claude-fable-5-2'],
     });
     h.select.mockResolvedValue('openai-codex/gpt-6.2-astra');
-    expect(await resolveOverrides({ models: ['Astra'] }, h.ctx)).toEqual({
+    expect(await resolveOverrides({ models: ['GPT'] }, h.ctx)).toEqual({
       models: ['openai-codex/gpt-6.2-astra'],
     });
     expect(h.select).toHaveBeenCalledWith(

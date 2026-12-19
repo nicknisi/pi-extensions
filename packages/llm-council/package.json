@@ -22,6 +22,9 @@
     "types.ts",
     "selection.ts",
     "picker.ts",
+    "review.ts",
+    "skills/council/SKILL.md",
+    "skills/council/update-pr.mjs",
     "README.md",
     "llm-council.example.json",
     "llm-council.project.example.json",
@@ -45,6 +48,9 @@
   "pi": {
     "extensions": [
       "./index.ts"
+    ],
+    "skills": [
+      "./skills"
     ]
   }
 }
