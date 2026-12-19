@@ -56,6 +56,12 @@ test('appends to an open PR and skips an identical edit', () => {
   assert.equal(run().edited, card);
 });
 
+test('accepts namespaced models and leaves closed examples and comments intact', () => {
+  const input = card.replace('model/name', 'workers-ai/@cf/zai-org/glm-5.3');
+  const body = ['<!-- note -->', '````md', '```', '<!--', '````', 'Summary'].join('\n');
+  assert.equal(run({ body, input }).edited, body + '\n\n' + input);
+});
+
 test('inserts before final attribution, preserving CRLF and trailing whitespace', () => {
   for (const footer of ['🤖 Generated with [Tool](url)', 'Co-authored-by: A <a@example.org>']) {
     const body = `Summary\r\n\r\n${footer}  \r\n\r\n`;
@@ -85,6 +91,19 @@ test('rejects bad arguments or non-scorecard content before calling gh', () => {
     assert.equal(result.status, 1);
     assert.equal(result.calls, '');
   }
+});
+
+test.each([
+  '<!--\n' + card + '\n-->',
+  '````md\n```\n' + card + '\n````',
+  '~~~\n```\n' + card + '\n~~~',
+  'Summary\n\n```md\nexample',
+  'Summary\n<!-- unfinished',
+  '~~~md\nGenerated with [Tool](url)',
+])('refuses to insert or replace a hidden scorecard (case %#)', (body) => {
+  const result = run({ body });
+  assert.equal(result.status, 1);
+  assert.equal(result.calls, view);
 });
 
 test('never edits closed, malformed or ambiguous PRs', () => {

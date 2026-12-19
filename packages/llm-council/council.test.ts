@@ -24,6 +24,7 @@ import {
   resolveCouncilLineup,
   resolveOverrides,
   restoreSelection,
+  selectionFromCouncil,
   SELECTION_ENTRY,
   type CouncilSelection,
 } from './selection.js';
@@ -659,6 +660,20 @@ describe('Council review', () => {
     expect(loadCouncil(dir, false).review).toEqual({ models: [fable], maxRounds: 2, thinking: 'high' });
   });
 
+  it('saves automatic reviewers from a trusted project over an explicit global lineup', async () => {
+    writeConfig({ review: { models: [astra], maxRounds: 2 } });
+    writeConfig({ review: { models: [] } }, join(dir, '.pi/configs/llm-council.json'));
+    await saveCouncilDefaults(selectionFromCouncil(loadCouncil(dir, true)));
+    expect(loadCouncil(dir, false).review).toMatchObject({ models: [], maxRounds: 2 });
+  });
+
+  it('keeps small fractional scores in decimal notation for the PR table', async () => {
+    const h = harness();
+    spawn.mockResolvedValue(answer({ ...clean, score: 1e-7 }));
+    const result = await h.review({ models: [astra] });
+    expect(result.content[0].text).toContain(`| ${astra} | 0.0000001/10 |`);
+  });
+
   it('saves a reviewer-only change even when the question lineup cannot run', async () => {
     const h = harness();
     writeConfig({ member: { council: [{ model: 'missing/ordinary' }] }, chairman: { model: 'missing/chair' } });
@@ -1051,6 +1066,20 @@ describe('portable model families', () => {
     expect((await h.review()).details.history.models).toEqual(expected);
     expect((await h.review({ models: families })).details.history.models).toEqual(expected);
     expect(h.select).not.toHaveBeenCalled();
+  });
+
+  it('reconsiders the first provider when a greedy assignment would repeat it', async () => {
+    const h = harness('print');
+    const models = catalog([
+      'a/gpt-6-astra',
+      'b/gpt-6-astra',
+      'a/claude-fable-5',
+      'c/claude-fable-5',
+      'a/gemini-4-neon',
+      'c/gemini-4-neon',
+    ]);
+    vi.spyOn(h.ctx.modelRegistry, 'getAvailable').mockReturnValue(models as never);
+    expect((await h.review()).details.history.models).toEqual(['b/gpt-6-astra', 'a/claude-fable-5', 'c/gemini-4-neon']);
   });
 
   it('spreads equal versions across providers, falling back only when the preferred family is absent', async () => {

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 const heading = '## Council review';
-const model = /^\w[\w.:-]*(?:\/\w[\w.:-]*)+$/;
+const model = /^\w[\w.:-]*(?:\/[@~]?\w[\w.@:-]*)+$/;
 const score = /^(?:no score|(?:\d(?:\.\d+)?|10(?:\.0+)?)\/10)$/;
 
 function validCard(lines) {
@@ -19,6 +19,22 @@ function validCard(lines) {
   });
 }
 
+function checkVisible(lines) {
+  let fence = '';
+  let comment = false;
+  for (const line of lines) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+    } else if (!comment && marker) {
+      fence = marker[1];
+    } else {
+      for (const [token] of line.matchAll(/<!--|-->/g)) comment = token === '<!--';
+    }
+  }
+  if (fence || comment) throw new Error('Refusing to write a Council review inside a code fence or HTML comment');
+}
+
 function updateBody(body, card) {
   const newline = body.includes('\r\n') ? '\r\n' : '\n';
   const lines = body.split(/(?<=\n)/);
@@ -29,8 +45,8 @@ function updateBody(body, card) {
   if (start !== -1) {
     let end = start + 6;
     while (text[end]?.startsWith('|')) end++;
-    const fences = text.slice(0, start).filter((line) => /^\s*(?:```|~~~)/.test(line));
-    if (fences.length % 2 || start !== text.findLastIndex(isHeading) || !validCard(text.slice(start, end))) {
+    checkVisible(text.slice(0, start));
+    if (start !== text.findLastIndex(isHeading) || !validCard(text.slice(start, end))) {
       throw new Error('Ambiguous existing Council review; refusing to overwrite it');
     }
     const ending = lines[end - 1].slice(text[end - 1].length);
@@ -41,6 +57,7 @@ function updateBody(body, card) {
   const last = text.findLastIndex((line) => line.trim());
   const attribution = /^\s*(?:🤖\s*)?(?:Generated with\s+|Co-authored-by:?\s+)/i;
   const at = attribution.test(text[last]) ? last : lines.length;
+  checkVisible(text.slice(0, at));
   const before = lines.slice(0, at).join('');
   const after = lines.slice(at).join('');
   const gap = !before || /\n\r?\n$/.test(before) ? '' : before.endsWith('\n') ? newline : newline + newline;

@@ -79,7 +79,10 @@ export interface ReviewDetails {
 }
 
 export function scoreText(score: number | null | undefined): string {
-  return score == null ? 'no score' : `${score}/10`;
+  // The PR table accepts decimal scores, not JavaScript's exponential notation.
+  return score == null
+    ? 'no score'
+    : `${score.toLocaleString('en-US', { maximumSignificantDigits: 17, signDisplay: 'never' })}/10`;
 }
 
 function scorecard({ models, rounds }: ReviewHistory): string {

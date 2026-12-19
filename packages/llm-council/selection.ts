@@ -266,29 +266,37 @@ export function defaultReviewModels(ctx: ExtensionContext, council: ResolvedCoun
       rank(a.model.provider) - rank(b.model.provider) ||
       a.model.provider.localeCompare(b.model.provider),
   );
-  const groups = Object.values(reviewFamilies).map((families, index) => {
-    const best = families.map((family) => choices.find((c) => c.parsed.family === family)).find(Boolean);
-    const models = best
-      ? choices
-          .filter(
-            ({ parsed }) =>
-              parsed.family === best.parsed.family && compareVersions(parsed.version, best.parsed.version) === 0,
-          )
-          .map((c) => c.model)
-      : [];
-    return { index, models };
-  });
+  const groups = Object.values(reviewFamilies)
+    .map((families) => {
+      const best = families.map((family) => choices.find((c) => c.parsed.family === family)).find(Boolean);
+      const models = best
+        ? choices
+            .filter(
+              ({ parsed }) =>
+                parsed.family === best.parsed.family && compareVersions(parsed.version, best.parsed.version) === 0,
+            )
+            .map((c) => c.model)
+        : [];
+      return models;
+    })
+    .filter((models) => models.length);
 
-  // Give families with only one route first choice; preserve the requested order in the result.
-  const providers = new Set<string>();
-  const picked: AvailableModel[] = [];
-  for (const { index, models } of groups.sort((a, b) => a.models.length - b.models.length)) {
-    const model = models.find((m) => !providers.has(m.provider)) ?? models[0];
-    if (!model) continue;
-    picked[index] = model;
-    providers.add(model.provider);
+  // Try ranked routes for the three families together: a greedy choice can force a duplicate.
+  let picked: AvailableModel[] = [];
+  let bestCount = 0;
+  function choose(route: AvailableModel[]): boolean {
+    const group = groups[route.length];
+    if (group) return group.some((model) => choose([...route, model]));
+    const count = new Set(route.map((model) => model.provider)).size;
+    if (count > bestCount) {
+      bestCount = count;
+      picked = route;
+    }
+    return count === groups.length;
   }
-  const selected = picked.filter(Boolean).map(modelKey);
+  choose([]);
+  const providers = new Set(picked.map((model) => model.provider));
+  const selected = picked.map(modelKey);
   if (selected.length < 3) {
     const configured = council.member.council.flatMap((m) => [m.model, ...m.fallbacks]);
     const extras = [
@@ -721,7 +729,7 @@ export function resolveCouncilLineup(
 export function selectionFromCouncil(council: ResolvedCouncil): CouncilSelection {
   return {
     models: council.member.council.map((member) => member.model),
-    ...(council.review.models.length ? { reviewModels: council.review.models } : {}),
+    reviewModels: council.review.models,
     chairman: council.chairman.model,
     memberThinking: council.member.thinking,
     chairmanThinking: council.chairman.thinking,
