@@ -1,5 +1,11 @@
 # @nicknisi/pi-composer
 
+## 1.1.1
+
+### Patch Changes
+
+- f977787: Bundle the published Composer extension and reuse one context usage snapshot across each paint. Local path installs still load TypeScript directly.
+
 ## 1.1.0
 
 ### Minor Changes

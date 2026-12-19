@@ -1,5 +1,13 @@
 # @nicknisi/pi-btw
 
+## 0.3.12
+
+### Patch Changes
+
+- f977787: Expose lightweight shared helpers through subpath exports so extensions that only use those helpers no longer load the subagent and workflow runtimes.
+- Updated dependencies [f977787]
+  - @nicknisi/pi-shared@0.17.0
+
 ## 0.3.11
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @nicknisi/pi-relay
 
+## 0.7.2
+
+### Patch Changes
+
+- f977787: Flush live session presence asynchronously and skip duplicate status and name updates. Keep atomic publication, ordered writes, and durable shutdown.
+
 ## 0.7.1
 
 ### Patch Changes
