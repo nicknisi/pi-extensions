@@ -7,16 +7,19 @@ import relay from './index.js';
 import {
   ackClaimedLetter,
   appendAudit,
+  awaitReceipt,
   claimInbox,
   deposit,
+  outgoingAskIds,
   pendingAsks,
   readClaimedLetter,
+  readOutgoingAsk,
   recoverInboxClaims,
   trackIncomingAsk,
   unreadCount,
   type Letter,
 } from './mailbox.js';
-import { deriveAddr, writeRecord, type SessionRecord } from './registry.js';
+import { deriveAddr, removeRecord, writeRecord, type SessionRecord } from './registry.js';
 
 vi.mock('@earendil-works/pi-coding-agent', () => ({
   getAgentDir: () => process.env.PI_RELAY_DIR!,
@@ -307,6 +310,96 @@ it('discards a letter with an invalid replyTo without writing delivery proof', a
   expect(host.sends.map((s) => (s.message.details as { id?: string } | undefined)?.id)).not.toContain(bad.id);
 });
 
+function oppositeAsks() {
+  const root = fixture(),
+    self = deriveAddr('/work', 'self'),
+    p = peer(),
+    host = start();
+  writeRecord(root, p);
+  const waiting = host.run({ action: 'ask', to: p.addr, message: 'outgoing', timeoutMs: 10000 });
+  const id = outgoingAskIds(root, self)[0]!;
+  const incoming: Letter = { id, kind: 'ask', body: 'incoming', ts: 1, from: p };
+  trackIncomingAsk(root, self, incoming);
+  return { root, self, p, host, waiting, id, incoming };
+}
+
+it('replying locally clears only the incoming side, and cancelling clears only the outgoing side', async () => {
+  const { root, self, host, waiting, id, incoming } = oppositeAsks();
+  await host.run({ action: 'reply', replyTo: id, message: 'yes' });
+  expect(pendingAsks(root, self)).toEqual([]);
+  expect(outgoingAskIds(root, self)).toEqual([id]);
+  trackIncomingAsk(root, self, incoming);
+  await host.run({ action: 'cancel', messageId: id });
+  expect((await waiting).content[0]!.text).toContain('cancelled locally');
+  expect(pendingAsks(root, self)).toEqual([incoming]);
+  expect(outgoingAskIds(root, self)).toEqual([]);
+});
+
+it('keeps incoming out-prefixed IDs separate from live outgoing asks', async () => {
+  const { root, self, p, waiting, id, incoming } = oppositeAsks();
+  const collision = { ...incoming, id: 'out-' + id, ts: 2 };
+  deposit(root, self, collision);
+  expect(await awaitReceipt(root, self, collision, 4000)).toBe('delivered');
+  expect(readOutgoingAsk(root, self, id)).toMatchObject({ askId: id, toAddr: p.addr });
+  deposit(root, self, { id: 'right', kind: 'reply', replyTo: id, from: p, body: 'yes', ts: 3 });
+  expect((await waiting).content[0]!.text).toContain('replied:\n\nyes');
+  expect(pendingAsks(root, self)).toEqual([incoming, collision]);
+}, 15000);
+
+it('uses the original waiter peer when an older receiver overwrote its tracking file', async () => {
+  const { root, self, p, host, waiting, id, incoming } = oppositeAsks();
+  const slot = path.join(root, self + '.asks', 'out-' + id + '.json');
+  const old = { ...incoming, id: 'out-' + id };
+  fs.writeFileSync(slot, JSON.stringify(old));
+  const wrong: Letter = { id: 'wrong', kind: 'reply', replyTo: id, from: peer('other'), body: 'wrong', ts: 2 };
+  deposit(root, self, wrong);
+  expect(await awaitReceipt(root, self, wrong, 4000)).toBe('delivered');
+  const right = { ...wrong, id: 'right', from: p, body: 'correct', ts: 3 };
+  deposit(root, self, right);
+  expect(await awaitReceipt(root, self, right, 4000)).toBe('delivered');
+  expect(host.sends).toHaveLength(1);
+  expect((await waiting).content[0]!.text).toContain('replied:\n\ncorrect');
+  expect(JSON.parse(fs.readFileSync(slot, 'utf8'))).toEqual(old);
+}, 15000);
+
+it('settles local cancellation after the target unregisters without clearing the incoming ask', async () => {
+  const { root, self, p, host, waiting, id, incoming } = oppositeAsks();
+  removeRecord(root, p.addr);
+  await host.run({ action: 'cancel', messageId: id });
+  expect((await waiting).content[0]!.text).toContain('cancelled locally');
+  expect(pendingAsks(root, self)).toEqual([incoming]);
+  expect(outgoingAskIds(root, self)).toEqual([]);
+});
+
+it('only the addressed peer can answer, and its reply leaves a same-ID incoming ask alone', async () => {
+  const { root, self, host, p, waiting, id, incoming } = oppositeAsks();
+  const wrong: Letter = { id: 'wrong', kind: 'reply', from: peer('other'), body: 'not yours', ts: 2, replyTo: id };
+  deposit(root, self, wrong);
+  expect(await awaitReceipt(root, self, wrong, 4000)).toBe('delivered');
+  expect(outgoingAskIds(root, self)).toEqual([id]);
+  expect(host.sends[0]?.message.content).toContain('not yours');
+  deposit(root, self, { ...wrong, id: 'right', from: p, body: 'correct', ts: 3 });
+  expect((await waiting).content[0]!.text).toContain('replied:\n\ncorrect');
+  expect(pendingAsks(root, self)).toEqual([incoming]);
+  expect(outgoingAskIds(root, self)).toEqual([]);
+}, 15000);
+
+it('only the original asker can withdraw, without cancelling our same-ID question', async () => {
+  const { root, self, p, host, waiting, id, incoming } = oppositeAsks();
+  const cancel: Letter = { id: 'withdraw', kind: 'cancel', replyTo: id, from: p, body: 'withdraw', ts: 2 };
+  const wrong = { ...cancel, id: 'wrong', from: peer('other') };
+  deposit(root, self, wrong);
+  expect(await awaitReceipt(root, self, wrong, 4000)).toBe('delivered');
+  expect(host.sends).toMatchObject([{ message: { details: wrong } }]);
+  expect(pendingAsks(root, self)).toEqual([incoming]);
+  deposit(root, self, cancel);
+  expect(await awaitReceipt(root, self, cancel, 4000)).toBe('delivered');
+  expect(pendingAsks(root, self)).toEqual([]);
+  expect(outgoingAskIds(root, self)).toEqual([id]);
+  deposit(root, self, { ...cancel, id: 'answer', kind: 'reply', body: 'yes', ts: 3 });
+  expect((await waiting).content[0]!.text).toContain('replied:\n\nyes');
+}, 15000);
+
 it('routes a reply that arrives before the ask receipt settles to the waiting ask', async () => {
   const root = fixture();
   const p = peer();
@@ -314,32 +407,27 @@ it('routes a reply that arrives before the ask receipt settles to the waiting as
   const host = start();
   writeRecord(root, p);
   const self = deriveAddr('/work', 'self');
-  let answered = false;
-  // A scripted peer that replies first and only acks the ask afterwards.
-  const consumer = setInterval(() => {
-    if (answered) return;
-    const claim = claimInbox(root, p.addr);
-    if (!claim) return;
-    const ask = readClaimedLetter(root, p.addr, claim.claimToken, claim.fileTokens[0]!)!;
-    answered = true;
-    deposit(root, self, {
-      id: 'early-reply',
-      kind: 'reply',
-      replyTo: ask.id,
-      body: 'pong',
-      ts: Date.now(),
-      from: { addr: p.addr, name: p.name, cwd: p.cwd },
-    });
-    setTimeout(() => ackClaimedLetter(root, p.addr, claim.claimToken, claim.fileTokens[0]!), 800);
-  }, 50);
+  const started = Date.now();
+  const waiting = host.run({ action: 'ask', to: p.sessionId, message: 'ping', timeoutMs: 10_000 });
+  const claim = claimInbox(root, p.addr)!;
+  const token = claim.fileTokens[0]!;
+  const ask = readClaimedLetter(root, p.addr, claim.claimToken, token)!;
+  expect(readOutgoingAsk(root, self, ask.id)?.toAddr).toBe(p.addr);
+
+  // The peer answers while still holding the original ask unacknowledged.
+  const reply: Letter = { id: 'early-reply', kind: 'reply', replyTo: ask.id, body: 'pong', ts: Date.now(), from: p };
+  deposit(root, self, reply);
   try {
-    const started = Date.now();
-    const result = await host.run({ action: 'ask', to: p.sessionId, message: 'ping', timeoutMs: 10_000 });
-    expect(result.content[0]!.text).toContain('replied:\n\npong');
-    expect(Date.now() - started).toBeLessThan(5000);
+    expect(await awaitReceipt(root, self, reply, 2000)).toBe('delivered');
+    expect.soft(readOutgoingAsk(root, self, ask.id)).toBeNull();
+    const cancel = host.run({ action: 'cancel', messageId: ask.id });
+    expect(unreadCount(root, p.addr)).toBe(0);
+    expect((await cancel).content[0]!.text).toContain('No outstanding ask');
   } finally {
-    clearInterval(consumer);
+    ackClaimedLetter(root, p.addr, claim.claimToken, token);
   }
+  expect((await waiting).content[0]!.text).toContain('replied:\n\npong');
+  expect(Date.now() - started).toBeLessThan(5000);
 }, 15_000);
 
 it('watch notifies idle↔working changes and survives an unreadable root', () => {
