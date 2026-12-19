@@ -17,7 +17,7 @@ import {
   type Focusable,
   type SettingItem,
 } from '@earendil-works/pi-tui';
-import { THINKING_LEVELS, type CouncilSelection } from './selection.js';
+import { portableFamily, THINKING_LEVELS, type CouncilSelection } from './selection.js';
 
 export interface PickerResult {
   selection: CouncilSelection;
@@ -33,6 +33,7 @@ function modelPicker(
   done: (value?: string[]) => void,
   getFocused: () => boolean,
   keybindings: ReturnType<typeof getKeybindings>,
+  title = 'Members',
 ): Component {
   const available = ctx.modelRegistry.getAvailable();
   const key = (model: (typeof available)[number]) => `${model.provider}/${model.id}`;
@@ -48,8 +49,10 @@ function modelPicker(
   }));
   // Keep unresolved configured members removable instead of silently dropping them.
   for (const reference of selected) {
-    if (!choices.some((choice) => choice.value === reference))
-      choices.push({ value: reference, name: `${reference} · unavailable or ambiguous` });
+    if (!choices.some((choice) => choice.value === reference)) {
+      const hint = portableFamily(reference) ? 'latest · automatic provider' : 'unavailable or ambiguous';
+      choices.push({ value: reference, name: `${reference} · ${hint}` });
+    }
   }
   const priority = (value: string) => (selected.includes(value) ? 0 : scoped.has(value) ? 1 : 2);
   choices.sort((a, b) => priority(a.value) - priority(b.value) || a.name.localeCompare(b.name));
@@ -88,7 +91,7 @@ function modelPicker(
       heading.setText(
         theme.fg(
           'accent',
-          multiple ? `Members · ${selected.length} selected` : 'Synthesizer · Combines the member answers',
+          multiple ? `${title} · ${selected.length} selected` : 'Synthesizer · Combines the member answers',
         ),
       );
       detail.setText(
@@ -223,6 +226,28 @@ export class CouncilPicker implements Component, Focusable {
         currentValue: '',
         values: ['', 'save'],
         description: 'Also use this lineup in other sessions. Asks for confirmation before updating the global config.',
+      },
+      {
+        id: 'reviewers',
+        label: 'Reviewers',
+        currentValue: this.selection.reviewModels?.length
+          ? this.selection.reviewModels.map(name).join(' + ')
+          : 'automatic',
+        description: 'Clear all for automatic selection: latest available Astra, Fable and Neon.',
+        submenu: (_current, close) =>
+          modelPicker(
+            this.ctx,
+            this.theme,
+            this.selection.reviewModels ?? [],
+            true,
+            (models) => {
+              if (models) this.selection.reviewModels = models;
+              close(models ? 'selected' : undefined);
+            },
+            () => this.focused,
+            this.keybindings,
+            'Reviewers (0 = automatic)',
+          ),
       },
     ];
     this.settings = new SettingsList(

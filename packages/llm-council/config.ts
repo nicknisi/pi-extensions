@@ -2,13 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getAgentDir, withFileMutationQueue } from '@earendil-works/pi-coding-agent';
-import { sameModelReference, type CouncilSelection } from './selection.js';
+import { sameModelReference, THINKING_LEVELS, type CouncilSelection } from './selection.js';
 import type { CouncilMemberUserConfig, LlmCouncilUserConfig } from './types.js';
 
 // ── Defaults ───────────────────────────────────────────────────────────────
-// Council lineup defaults to models available in this user's setup (see
-// ~/.pi/agent/settings.json enabledModels). Override per-project via
-// <cwd>/.pi/configs/llm-council.json — see loadCouncil() below.
+// Resolve the built-in lineup from this machine's Pi catalog on each call.
 
 export const DEFAULT_CONFIG = {
   SHARED: {
@@ -39,19 +37,10 @@ export const DEFAULT_CONFIG = {
   },
 
   MEMBER: {
-    // Diverse, cost-aware: two cheap open models via fireworks + one Claude.
     COUNCIL: [
-      {
-        model: 'fireworks/accounts/fireworks/models/glm-5p2',
-        displayName: 'GLM 5.2',
-        label: 'Member A',
-      },
-      {
-        model: 'fireworks/accounts/fireworks/models/kimi-k3',
-        displayName: 'Kimi K3',
-        label: 'Member B',
-      },
-      { model: 'anthropic/claude-fable-5', displayName: 'Claude Fable 5', label: 'Member C' },
+      { model: 'astra', fallbacks: ['fireworks/accounts/fireworks/models/glm-5p2'], label: 'Member A' },
+      { model: 'fable', label: 'Member B' },
+      { model: 'neon', fallbacks: ['fireworks/accounts/fireworks/models/kimi-k3'], label: 'Member C' },
     ],
     DEFAULT_SYSTEM_PROMPT:
       "You are a member of an LLM Council. Answer the user's question thoroughly and concisely. Provide your best reasoning. Do not spawn subprocesses or delegate tasks to other agents.",
@@ -217,6 +206,7 @@ export const CONFIG = {
 // ── Per-project council resolution ─────────────────────────────────────────
 
 export interface ResolvedCouncil {
+  review: { models: string[]; thinking: string; maxRounds: number };
   member: {
     council: {
       model: string;
@@ -276,7 +266,12 @@ export function loadCouncil(cwd: string, projectTrusted: boolean): ResolvedCounc
   const chairmanFallbacks =
     pc?.fallbacks !== undefined ? validFallbacks(pc.fallbacks) : pc?.model ? [] : validFallbacks(gc?.fallbacks);
 
+  const reviews = [proj.review, global.review];
+  const maxRounds = reviews.map((r) => r?.maxRounds).find((n) => n !== undefined && Number.isSafeInteger(n) && n > 0);
+  const thinking = reviews.map((r) => r?.thinking).find((t) => t && THINKING_LEVELS.includes(t));
+  const models = reviews.map((r) => r?.models).find(Array.isArray);
   return {
+    review: { models: validFallbacks(models), thinking: thinking ?? 'high', maxRounds: maxRounds ?? 3 },
     member: {
       council,
       defaultSystemPrompt,
@@ -325,6 +320,11 @@ export async function saveCouncilDefaults(selection: CouncilSelection): Promise<
       if (!object || typeof object !== 'object' || Array.isArray(object)) {
         throw new Error(`Invalid council config at ${path}. Expected objects. File left unchanged.`);
       }
+    }
+    if (selection.reviewModels) {
+      if (value.review !== undefined && !isPlainObject(value.review))
+        throw new Error('Invalid council review config. File left unchanged.');
+      value.review = { ...value.review, models: selection.reviewModels };
     }
     const previous = validCouncil(value.member?.council, path);
     value.member = {
