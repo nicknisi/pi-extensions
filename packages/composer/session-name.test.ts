@@ -37,6 +37,7 @@ async function mount() {
       setFooter: vi.fn(),
       setWidget: vi.fn(),
       setWorkingIndicator: vi.fn(),
+      setWorkingMessage: vi.fn(),
     },
   } as unknown as ExtensionCommandContext;
   composer({
@@ -103,6 +104,27 @@ it('only activates actual session names, independently in each component', () =>
   renderAbove(above.context(), 24);
   expect(above.handleMouse(click(3))).toBeUndefined();
   expect(copy).toHaveBeenCalledTimes(3);
+});
+
+it('does not notify a closed session when a click finishes copying', async () => {
+  const { editor, handlers, ctx, notify } = await mount();
+  editor.render(16);
+  editor.handleMouse!({ type: 'click', button: 'left', width: 16, x: 5, y: 0 } as TuiMouseEvent);
+  expect(copyToClipboard).toHaveBeenCalledOnce();
+  await handlers.get('session_shutdown')!({}, ctx);
+  expect(notify).not.toHaveBeenCalled();
+});
+
+it('does not reject if Pi invalidates the UI while the clipboard is unavailable', async () => {
+  const { command, ctx } = await mount();
+  vi.mocked(copyToClipboard).mockRejectedValueOnce(new Error('unavailable'));
+  const pending = command.handler('copy-id', ctx);
+  Object.defineProperty(ctx, 'ui', {
+    get() {
+      throw new Error('stale context');
+    },
+  });
+  await expect(pending).resolves.toBeUndefined();
 });
 
 it('reports clipboard failures from the keyboard path', async () => {

@@ -197,17 +197,25 @@ export default function composer(pi: ExtensionAPI) {
     for (const warning of result.warnings) ctx.ui.notify(`composer.json: ${warning}`, 'warning');
   }
 
-  async function copySessionId(ctx: ExtensionContext): Promise<void> {
+  async function copySessionId(): Promise<void> {
+    const ctx = rt.ctx;
+    if (!ctx) return;
+    let failure: string | undefined;
     try {
       await copyToClipboard(ctx.sessionManager.getSessionId());
-      ctx.ui.notify('Session ID copied', 'info');
     } catch (error) {
-      ctx.ui.notify(`Could not copy session ID: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      failure = `Could not copy session ID: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    if (ctx !== rt.ctx) return;
+    try {
+      ctx.ui.notify(failure ?? 'Session ID copied', failure ? 'error' : 'info');
+    } catch {
+      // Pi can invalidate the UI getter during reload, even before shutdown finishes.
     }
   }
 
   function mount(ctx: ExtensionContext): void {
-    const clicks = () => sessionNameClicks(ctxFor, () => void copySessionId(ctx));
+    const clicks = () => sessionNameClicks(ctxFor, () => void copySessionId());
     ctx.ui.setEditorComponent((tui, editorTheme, kb) => {
       rt.tui = tui;
       rt.keybindings = kb as Runtime['keybindings'];
@@ -389,6 +397,7 @@ export default function composer(pi: ExtensionAPI) {
     agentRunning = false;
     rt.busy = false;
     rt.indicator = undefined;
+    rt.ctx = undefined;
     rt.tui = undefined;
     rt.editor = undefined;
     rt.footerData = undefined;
@@ -460,7 +469,7 @@ export default function composer(pi: ExtensionAPI) {
         return;
       }
       const [sub, name] = args.trim().split(/\s+/);
-      if (sub === 'copy-id') return copySessionId(ctx);
+      if (sub === 'copy-id') return copySessionId();
       if (sub === 'preview') {
         preview(ctx);
         return;
