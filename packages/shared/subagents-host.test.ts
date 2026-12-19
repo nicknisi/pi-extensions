@@ -425,6 +425,89 @@ describe('durable runs', () => {
     expect(JSON.stringify(entries.at(-1).message.content)).toContain('stub reply');
   });
 
+  async function interruptedHandoff(committed = true) {
+    const { registry, model } = await parentRegistry();
+    const artifactsDir = path.join(agentDir, 'runs');
+    const options = { namespace: 'revert', artifactsDir, parent: () => ({ modelRegistry: registry, model }) };
+    const runtime = createSubagentRuntime(options);
+    const stop = new AbortController();
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@test', ...args], { cwd });
+    await runtime.spawn({
+      prompt: 'build',
+      cwd: repo,
+      worktree: true,
+      tools: [],
+      parentSession: path.join(repo, 'parent.jsonl'),
+      signal: stop.signal,
+      onUsage: () => {
+        const cwd = runtime.listRuns()[0]!.worktree!.path;
+        fs.writeFileSync(path.join(cwd, 'draft'), 'first attempt');
+        git(cwd, 'add', 'draft');
+        if (committed) git(cwd, 'commit', '-qm', 'draft');
+        stop.abort(HOST_EXIT);
+      },
+    });
+    const saved = readRunArtifacts(artifactsDir)[0]!;
+    const { path: cwd, patchPath } = saved.worktree!;
+    worktrees.push(cwd);
+    expect(saved.interrupted).toBe(true);
+    expect(fs.readFileSync(patchPath!, 'utf8')).toContain('+first attempt');
+    return { next: createSubagentRuntime(options), saved, cwd, patchPath: patchPath!, git, artifactsDir };
+  }
+
+  it.each([false, true])(
+    'marks a failed resume export even if the recovery rename fails (legacy=%s)',
+    async (legacy) => {
+      const { next, saved, cwd, patchPath, git, artifactsDir } = await interruptedHandoff();
+      if (legacy) {
+        delete saved.worktree!.baseCommit;
+        fs.mkdirSync(patchPath + '.previous');
+      }
+      const lock = path.join(git(cwd, 'rev-parse', '--absolute-git-dir').toString().trim(), 'index.lock');
+      const result = await next.resumeDetached(saved, {
+        onUsage: () => {
+          fs.writeFileSync(path.join(cwd, 'draft'), 'newer work');
+          fs.writeFileSync(lock, '');
+        },
+      }).done;
+      expect(result.ok).toBe(true);
+      expect(fs.readFileSync(path.join(cwd, 'draft'), 'utf8')).toBe('newer work');
+      const wt = readRunArtifacts(artifactsDir)[0]!.worktree!;
+      expect(wt.patchPath).toBeUndefined();
+      expect(wt.changedFiles).toBeUndefined();
+      expect(fs.existsSync(patchPath)).toBe(legacy);
+      expect(fs.readFileSync(legacy ? patchPath : patchPath + '.previous', 'utf8')).toContain('+first attempt');
+      expect(wt.exportFailed).toBe(true);
+    },
+    30000,
+  );
+
+  it('preserves a legacy patch when the resumed child commits the exported edits', async () => {
+    const { next, saved, cwd, patchPath, git, artifactsDir } = await interruptedHandoff(false);
+    delete saved.worktree!.baseCommit;
+    const before = fs.readFileSync(patchPath);
+    const result = await next.resumeDetached(saved, { onUsage: () => git(cwd, 'commit', '-qm', 'finish') }).done;
+    expect(result.ok).toBe(true);
+    expect(git(cwd, 'show', 'HEAD:draft').toString()).toBe('first attempt');
+    expect(readRunArtifacts(artifactsDir)[0]?.worktree).toMatchObject({ patchPath, changedFiles: 1 });
+    expect(fs.readFileSync(patchPath)).toEqual(before);
+  }, 30000);
+
+  it('clears the interrupted patch when a resumed child reverts its commit', { timeout: 30000 }, async () => {
+    const { next, saved, cwd, patchPath, git, artifactsDir } = await interruptedHandoff();
+    saved.worktree!.exportFailed = true;
+    const result = await next.resumeDetached(saved, { onUsage: () => git(cwd, 'revert', '--no-edit', 'HEAD') }).done;
+    expect(result.ok).toBe(true);
+    expect(git(cwd, 'rev-parse', 'HEAD^{tree}')).toEqual(git(repo, 'rev-parse', 'HEAD^{tree}'));
+    expect(fs.existsSync(patchPath!)).toBe(false);
+    expect(next.listRuns()[0]!.worktree?.patchPath).toBeUndefined();
+    const final = readRunArtifacts(artifactsDir)[0]!;
+    expect(final.worktree?.changedFiles).toBe(0);
+    expect(final.worktree?.patchPath).toBeUndefined();
+    expect(final.worktree?.exportFailed).toBeUndefined();
+  });
+
   it('a plain cancel is not resumable and removes the worktree', { timeout: 30_000 }, async () => {
     const { registry, model } = await parentRegistry();
     const runtime = createSubagentRuntime({

@@ -317,6 +317,66 @@ describe('subagent runtime robustness', () => {
         await aborted;
       });
 
+    it.each([false, true])('exports child commits with later uncommitted edits: %s', async (mixed) => {
+      const runtime = createSubagentRuntime({ namespace: 'handoff', artifactsDir: path.join(root, 'runs') });
+      harness.turns.push(async (_emit, reply) => {
+        const cwd = harness.loaderOptions[0].cwd;
+        fs.writeFileSync(path.join(cwd, 'committed'), 'child commit');
+        execFileSync('git', ['add', 'committed'], { cwd });
+        execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@test', 'commit', '-qm', 'child'], { cwd });
+        if (mixed) fs.writeFileSync(path.join(cwd, 'later'), 'uncommitted');
+        reply('done');
+      });
+      expect(await runtime.spawn({ prompt: 'build', cwd: repo, worktree: true })).toMatchObject({ ok: true });
+      const wt = runtime.listRuns()[0]!.worktree!;
+      expect(wt.changedFiles).toBe(mixed ? 2 : 1);
+      execFileSync('git', ['apply', wt.patchPath!], { cwd: repo });
+      expect(fs.readFileSync(path.join(repo, 'committed'), 'utf8')).toBe('child commit');
+      if (mixed) expect(fs.readFileSync(path.join(repo, 'later'), 'utf8')).toBe('uncommitted');
+    });
+
+    it('exports a cancelled run when committed filenames exceed the stdout limit', { timeout: 30000 }, async () => {
+      const artifactsDir = path.join(root, 'runs');
+      const runtime = createSubagentRuntime({ namespace: 'many', artifactsDir });
+      const controller = new AbortController();
+      const prefix = 'x'.repeat(215);
+      const count = 5000;
+      harness.turns.push(async (_emit, _reply, aborted) => {
+        const cwd = harness.loaderOptions[0].cwd;
+        for (let i = 0; i < count; i++) fs.writeFileSync(path.join(cwd, prefix + i), 'committed');
+        execFileSync('git', ['add', '-A'], { cwd });
+        execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@test', 'commit', '-qm', 'many'], { cwd });
+        fs.writeFileSync(path.join(cwd, 'later'), 'uncommitted');
+        controller.abort();
+        await aborted;
+      });
+      const result = await runtime.spawn({ prompt: 'build', cwd: repo, worktree: true, signal: controller.signal });
+      expect(result).toMatchObject({ ok: false, kind: 'aborted' });
+      const patch = path.join(artifactsDir, 'many', result.runId + '.patch');
+      expect(fs.existsSync(patch)).toBe(true);
+      const diff = fs.readFileSync(patch, 'utf8');
+      expect(diff.match(/^diff --git /gm)).toHaveLength(count + 1);
+      expect(diff).toContain('+uncommitted');
+      expect(leftoverWorktrees()).toEqual([]);
+    });
+
+    it('keeps a cancelled checkout if staging fails instead of treating it as empty', async () => {
+      const controller = new AbortController();
+      harness.turns.push(async (_emit, _reply, aborted) => {
+        const cwd = harness.loaderOptions[0].cwd;
+        const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd, encoding: 'utf8' }).trim();
+        fs.writeFileSync(path.join(cwd, 'only-copy'), 'progress');
+        fs.writeFileSync(path.join(gitDir, 'index.lock'), '');
+        controller.abort();
+        await aborted;
+      });
+      const runtime = createSubagentRuntime({ namespace: 'locked', artifactsDir: path.join(root, 'runs') });
+      const result = await runtime.spawn({ prompt: 'build', cwd: repo, worktree: true, signal: controller.signal });
+      expect(result).toMatchObject({ ok: false, kind: 'aborted' });
+      expect(fs.readFileSync(path.join(worktreeDir(), result.runId, 'only-copy'), 'utf8')).toBe('progress');
+      expect(runtime.listRuns()[0]?.worktree?.changedFiles).toBeUndefined();
+    });
+
     it('keeps the patch and worktree of a run that hits its timeout', async () => {
       editThenHang();
       const runtime = createSubagentRuntime({ namespace: 'wt-timeout', artifactsDir: path.join(root, 'runs') });
