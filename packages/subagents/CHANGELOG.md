@@ -1,5 +1,12 @@
 # @nicknisi/pi-subagents
 
+## 0.10.2
+
+### Patch Changes
+
+- Updated dependencies [f977787]
+  - @nicknisi/pi-shared@0.17.0
+
 ## 0.10.1
 
 ### Patch Changes

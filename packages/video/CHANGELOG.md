@@ -1,5 +1,13 @@
 # @nicknisi/pi-video
 
+## 0.2.3
+
+### Patch Changes
+
+- f977787: Expose lightweight shared helpers through subpath exports so extensions that only use those helpers no longer load the subagent and workflow runtimes.
+- Updated dependencies [f977787]
+  - @nicknisi/pi-shared@0.17.0
+
 ## 0.2.2
 
 ### Patch Changes

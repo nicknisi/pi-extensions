@@ -1,5 +1,12 @@
 # @nicknisi/pi-be-delusional
 
+## 0.1.4
+
+### Patch Changes
+
+- Updated dependencies [f977787]
+  - @nicknisi/pi-shared@0.17.0
+
 ## 0.1.3
 
 ### Patch Changes

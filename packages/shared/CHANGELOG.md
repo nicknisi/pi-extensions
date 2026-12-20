@@ -1,5 +1,11 @@
 # @nicknisi/pi-shared
 
+## 0.17.0
+
+### Minor Changes
+
+- f977787: Expose lightweight shared helpers through subpath exports so extensions that only use those helpers no longer load the subagent and workflow runtimes.
+
 ## 0.16.0
 
 ### Minor Changes
