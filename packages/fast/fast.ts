@@ -1,4 +1,7 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { GoogleTier } from './config.js';
+
+export type { GoogleTier };
 
 export const ANTHROPIC_FAST_BETA = 'fast-mode-2026-02-01';
 export const ANTHROPIC_FAST_SPEED = 'fast';
@@ -8,34 +11,41 @@ export const OPENAI_FAST_SERVICE_TIER = 'priority';
 
 const ANTHROPIC_PROVIDER_ID = 'anthropic';
 const ANTHROPIC_API_ID = 'anthropic-messages';
-// Fast mode is generally available on Fable 5.2, Mythos 5.2 and Opus 5.5; the
-// older Opus models are a research preview that still needs the beta flag.
-const ANTHROPIC_SUPPORTED_MODELS = new Set([
-  'claude-fable-5-2',
-  'claude-mythos-5-2',
-  'claude-opus-5-5',
-  'claude-opus-5',
-  'claude-opus-4-8',
-]);
+// Fast mode is generally available on Claude 5+ Opus/Sonnet/Fable/Mythos models;
+// only these two older preview IDs still require the research-preview beta flag.
 const ANTHROPIC_BETA_MODELS = new Set(['claude-opus-5', 'claude-opus-4-8']);
 /** Standard-speed cooldown after a Fast-mode 429/529. */
 export const DEFAULT_COOLDOWN_MS = 60_000;
 
 const OPENAI_PROVIDER_ID = 'openai-codex';
 const OPENAI_API_ID = 'openai-codex-responses';
-const OPENAI_SUPPORTED_MODELS = new Set([
-  'gpt-5.4',
-  'gpt-5.6-luna',
-  'gpt-5.6-sol',
-  'gpt-5.6-terra',
-  'gpt-6-astra',
-  'gpt-6-luna',
-  'gpt-6-sol',
-  'gpt-6.1-sol',
-  'gpt-6.1-terra',
-  'gpt-6.2-astra',
-  'gpt-6.2-sol',
-]);
+const CLOUDFLARE_GATEWAY_PROVIDER_ID = 'cloudflare-ai-gateway';
+const OPENAI_RESPONSES_API_ID = 'openai-responses';
+const OPENAI_GATEWAY_O_MODELS = new Set(['o3', 'o3-2025-04-16', 'o4-mini', 'o4-mini-2025-04-16']);
+const GOOGLE_TIER_PROVIDERS = new Set(['google', 'cloudflare-google']);
+const GOOGLE_TIER_APIS = new Set(['google-generative-ai', 'google-interactions']);
+
+function parseMajorMinor(id: string, pattern: RegExp): [number, number] | undefined {
+  const match = pattern.exec(id);
+  if (!match) return undefined;
+  const major = Number(match[1]);
+  const minor = match[2] !== undefined ? Number(match[2]) : 0;
+  return Number.isFinite(major) && Number.isFinite(minor) ? [major, minor] : undefined;
+}
+
+function isAnthropicFastModel(id: string): boolean {
+  if (id === 'claude-opus-4-8') return true;
+  const version = parseMajorMinor(id, /^claude-(?:opus|sonnet|fable|mythos)-(\d+)(?:[.-](\d+))?(?:$|-)/);
+  return version !== undefined && version[0] >= 5;
+}
+
+function isCodexFastModel(id: string): boolean {
+  // GPT-5.5 was retired for ChatGPT sign-in; mini models do not expose Codex Fast.
+  if (id === 'gpt-5.5' || /-mini(?:$|-)/i.test(id)) return false;
+  const version = parseMajorMinor(id, /^gpt-(\d+)(?:\.(\d+))?(?:$|-)/);
+  if (!version) return false;
+  return version[0] >= 6 || (version[0] === 5 && version[1] >= 4);
+}
 
 type SelectedModel = NonNullable<ExtensionContext['model']>;
 type PayloadRecord = Record<string, unknown>;
@@ -52,6 +62,8 @@ export interface FastState {
   cooldownUntil?: number;
   /** provider/model keys whose account or workspace refused Fast mode this session. */
   unavailable?: Set<string>;
+  /** Session Google request tier override or configured default. */
+  googleTier?: GoogleTier;
 }
 
 export interface FastEligibility {
@@ -90,12 +102,11 @@ export function getFastEligibility(model: ExtensionContext['model'], openAiUsing
       };
     }
 
-    if (!ANTHROPIC_SUPPORTED_MODELS.has(model.id)) {
+    if (!isAnthropicFastModel(model.id)) {
       return {
         eligible: false,
         modelKey: key,
-        reason:
-          'Anthropic Fast mode currently supports Claude Fable 5.2, Claude Mythos 5.2, Claude Opus 5.5, Claude Opus 5, and Claude Opus 4.8',
+        reason: 'Anthropic Fast mode requires Claude 5+ (Opus, Sonnet, Fable, or Mythos) or Claude Opus 4.8',
       };
     }
 
@@ -111,11 +122,11 @@ export function getFastEligibility(model: ExtensionContext['model'], openAiUsing
       };
     }
 
-    if (!OPENAI_SUPPORTED_MODELS.has(model.id)) {
+    if (!isCodexFastModel(model.id)) {
       return {
         eligible: false,
         modelKey: key,
-        reason: 'Codex Fast mode currently supports GPT-5.4, GPT-5.6, and GPT-6 through GPT-6.2',
+        reason: 'Codex Fast mode requires non-mini GPT-5.4+ or GPT-6+ (excluding retired GPT-5.5)',
       };
     }
 
@@ -130,11 +141,58 @@ export function getFastEligibility(model: ExtensionContext['model'], openAiUsing
     return { eligible: true, modelKey: key, provider: 'openai' };
   }
 
+  if (model.provider === CLOUDFLARE_GATEWAY_PROVIDER_ID) {
+    if (model.api !== OPENAI_RESPONSES_API_ID) {
+      return {
+        eligible: false,
+        modelKey: key,
+        reason: `gateway Fast mode requires ${OPENAI_RESPONSES_API_ID}, not ${model.api}`,
+      };
+    }
+
+    if (!model.id.startsWith('gpt-') && !OPENAI_GATEWAY_O_MODELS.has(model.id)) {
+      return {
+        eligible: false,
+        modelKey: key,
+        reason: 'Cloudflare AI Gateway Fast mode currently supports OpenAI gpt-* and o3/o4-mini models',
+      };
+    }
+
+    return { eligible: true, modelKey: key, provider: 'openai' };
+  }
+
   return {
     eligible: false,
     modelKey: key,
     reason: `current provider ${model.provider} is not supported`,
   };
+}
+
+export function isGoogleTier(value: string): value is GoogleTier {
+  return value === 'standard' || value === 'flex' || value === 'priority';
+}
+
+export function isGoogleTierEligible(model: ExtensionContext['model']): boolean {
+  return !!model && GOOGLE_TIER_PROVIDERS.has(model.provider) && GOOGLE_TIER_APIS.has(model.api);
+}
+
+export function injectGoogleTierPayload(
+  payload: unknown,
+  model: SelectedModel,
+  tier: GoogleTier | undefined,
+): PayloadRecord | undefined {
+  if (!tier || !isGoogleTierEligible(model) || !isPayloadRecord(payload)) return undefined;
+  if (typeof payload.model === 'string' && payload.model.split('/').at(-1) !== model.id) return undefined;
+
+  if (model.api === 'google-interactions') {
+    if ('service_tier' in payload) return undefined;
+    return { ...payload, service_tier: tier };
+  }
+
+  const config = payload.config;
+  if (config !== undefined && !isPayloadRecord(config)) return undefined;
+  if (isPayloadRecord(config) && 'serviceTier' in config) return undefined;
+  return { ...payload, config: { ...(isPayloadRecord(config) ? config : {}), serviceTier: tier } };
 }
 
 export function isCoolingDown(state: FastState, now = Date.now()): boolean {
@@ -147,7 +205,12 @@ export function isCoolingDown(state: FastState, now = Date.now()): boolean {
  * Returns true when the error was that refusal.
  */
 export function noteFastUnavailable(state: FastState, errorMessage: string, modelKey: string): boolean {
-  if (!/mode isn't available for the selected model/i.test(errorMessage)) return false;
+  if (
+    !/mode isn't available for the selected model|service_tier_not_allowed|fast mode.*not (?:available|supported)/i.test(
+      errorMessage,
+    )
+  )
+    return false;
   (state.unavailable ??= new Set()).add(modelKey);
   return true;
 }

@@ -6,9 +6,12 @@ import {
   describeFastMode,
   getFastEligibility,
   injectFastPayload,
+  injectGoogleTierPayload,
   isCoolingDown,
   isFastEnabled,
   isFastUnavailable,
+  isGoogleTier,
+  isGoogleTierEligible,
   noteFastError,
   noteFastUnavailable,
   OPENAI_FAST_SERVICE_TIER,
@@ -16,6 +19,7 @@ import {
   withFastCost,
   type FastProvider,
   type FastState,
+  type GoogleTier,
 } from './fast.js';
 
 const EXTENSION_ID = 'fast';
@@ -35,6 +39,7 @@ function createState(ctx: ExtensionContext): SessionState {
     config: loaded.config,
     enabledByDefault: loaded.config.enabled,
     override: 'auto',
+    ...(loaded.config.googleTier ? { googleTier: loaded.config.googleTier } : {}),
   };
 }
 
@@ -50,9 +55,29 @@ function updateStatus(ctx: ExtensionContext, state: SessionState): void {
   }
 
   const eligibility = getFastEligibility(ctx.model, usingOAuth(ctx));
-  if (!isFastEnabled(state) || !eligibility.eligible || isFastUnavailable(state, eligibility.modelKey))
-    ctx.ui.setStatus(EXTENSION_ID, undefined);
-  else ctx.ui.setStatus(EXTENSION_ID, isCoolingDown(state) ? 'fast (cooldown)' : 'fast');
+  if (isFastEnabled(state) && eligibility.eligible && !isFastUnavailable(state, eligibility.modelKey)) {
+    ctx.ui.setStatus(EXTENSION_ID, isCoolingDown(state) ? 'fast (cooldown)' : 'fast');
+    return;
+  }
+
+  if (isGoogleTierEligible(ctx.model) && state.googleTier && state.googleTier !== 'standard') {
+    ctx.ui.setStatus(EXTENSION_ID, `google:${state.googleTier}`);
+    return;
+  }
+
+  ctx.ui.setStatus(EXTENSION_ID, undefined);
+}
+
+function getGoogleTierStatus(ctx: ExtensionContext, tier: GoogleTier | undefined): string {
+  const effective = tier ?? 'standard';
+  const inactive = isGoogleTierEligible(ctx.model) ? '' : ' (inactive on this model)';
+  const note =
+    effective === 'flex'
+      ? ' Half price, slower best-effort; consider httpIdleTimeoutMs: 600000.'
+      : effective === 'priority'
+        ? ' Premium pricing; Google may fall back to standard under load.'
+        : '';
+  return `Google request tier: ${effective}${inactive}.${note}`;
 }
 
 function getStatusMessage(ctx: ExtensionContext, state: SessionState): string {
@@ -117,9 +142,15 @@ function attachRequestHooks(
     if (!state || !ctx.model) return;
     const eligibility = getFastEligibility(ctx.model, usingOAuth(ctx));
     const nextPayload = standard ? undefined : injectFastPayload(event.payload, ctx.model, eligibility, state);
-    lastFast = nextPayload !== undefined ? eligibility.provider : undefined;
+    if (nextPayload !== undefined) {
+      lastFast = eligibility.provider;
+      hooks.afterRequest?.(ctx);
+      return nextPayload;
+    }
+    lastFast = undefined;
+    const googlePayload = injectGoogleTierPayload(event.payload, ctx.model, state.googleTier);
     hooks.afterRequest?.(ctx);
-    return nextPayload;
+    return googlePayload;
   });
   target.on('after_provider_response', (event) => {
     // Every response replaces it: a 429 followed by a successful retry leaves nothing behind.
@@ -223,9 +254,10 @@ export default function fastExtension(pi: ExtensionAPI) {
     },
   });
 
-  // Subagent and workflow children follow this session's /fast state live
-  // (and share its rate-limit cooldown).
-  const childFactory = (child: ExtensionAPI) => attachRequestHooks(child, () => state);
+  // Subagent and workflow children stay at standard speed by default so background
+  // work does not burn 2x+ tier multipliers; opt in via `subagents: true` in fast.json.
+  const childFactory = (child: ExtensionAPI) =>
+    attachRequestHooks(child, () => (state?.config.subagents ? state : undefined));
   pi.on('session_start', () => {
     childExtensions().set(EXTENSION_ID, childFactory);
   });
@@ -235,7 +267,7 @@ export default function fastExtension(pi: ExtensionAPI) {
   });
 
   pi.registerCommand('fast', {
-    description: 'Toggle Fast mode for supported Anthropic Claude and OpenAI Codex models',
+    description: 'Toggle Fast mode for supported Anthropic Claude, OpenAI Codex, and Cloudflare AI Gateway GPT models',
     handler: async (args, ctx) => {
       const currentState = getState(ctx);
       if (args.trim()) {
@@ -246,6 +278,26 @@ export default function fastExtension(pi: ExtensionAPI) {
       currentState.override = isFastEnabled(currentState) ? 'off' : 'on';
       updateStatus(ctx, currentState);
       ctx.ui.notify(getStatusMessage(ctx, currentState), 'info');
+    },
+  });
+
+  pi.registerCommand('google-tier', {
+    description:
+      'Select Google request tier for google and cloudflare-google models: standard, flex, priority, or status',
+    handler: async (args, ctx) => {
+      const currentState = getState(ctx);
+      const arg = args.trim().toLowerCase();
+      if (arg === '' || arg === 'status') {
+        ctx.ui.notify(getGoogleTierStatus(ctx, currentState.googleTier), 'info');
+        return;
+      }
+      if (!isGoogleTier(arg)) {
+        ctx.ui.notify('Usage: /google-tier [standard|flex|priority|status]', 'warning');
+        return;
+      }
+      currentState.googleTier = arg;
+      updateStatus(ctx, currentState);
+      ctx.ui.notify(getGoogleTierStatus(ctx, currentState.googleTier), 'info');
     },
   });
 }

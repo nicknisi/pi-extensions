@@ -5,8 +5,10 @@ import {
   DEFAULT_COOLDOWN_MS,
   getFastEligibility,
   injectFastPayload,
+  injectGoogleTierPayload,
   isCoolingDown,
   isFastEnabled,
+  isGoogleTierEligible,
   noteFastError,
   noteFastUnavailable,
   retryAfterMs,
@@ -25,19 +27,28 @@ function state(overrides: Partial<FastState> = {}): FastState {
 }
 
 describe('getFastEligibility', () => {
-  it.each(['claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-mythos-5-2'])(
-    'supports current Anthropic Fast model %s',
+  it.each([
+    'claude-opus-4-8',
+    'claude-opus-5',
+    'claude-opus-5-5',
+    'claude-opus-5-6',
+    'claude-sonnet-5-6',
+    'claude-fable-5-2',
+    'claude-mythos-5-2',
+    'claude-opus-6',
+  ])('supports current and future Anthropic Fast model %s', (id) => {
+    expect(getFastEligibility(model('anthropic', id, 'anthropic-messages'), false)).toMatchObject({
+      eligible: true,
+      provider: 'anthropic',
+    });
+  });
+
+  it.each(['claude-opus-4-6', 'claude-opus-4-7', 'claude-haiku-5-5'])(
+    'rejects unsupported Anthropic Fast model %s',
     (id) => {
-      expect(getFastEligibility(model('anthropic', id, 'anthropic-messages'), false)).toMatchObject({
-        eligible: true,
-        provider: 'anthropic',
-      });
+      expect(getFastEligibility(model('anthropic', id, 'anthropic-messages'), false).eligible).toBe(false);
     },
   );
-
-  it.each(['claude-opus-4-6', 'claude-opus-4-7'])('rejects retired Anthropic Fast model %s', (id) => {
-    expect(getFastEligibility(model('anthropic', id, 'anthropic-messages'), false).eligible).toBe(false);
-  });
 
   it('requires ChatGPT OAuth for OpenAI Codex', () => {
     const selected = model('openai-codex', 'gpt-5.6-sol', 'openai-codex-responses');
@@ -45,12 +56,39 @@ describe('getFastEligibility', () => {
     expect(getFastEligibility(selected, true)).toMatchObject({ eligible: true, provider: 'openai' });
   });
 
-  it.each(['gpt-6-astra', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-astra', 'gpt-6.2-sol'])(
-    'supports Codex Fast model %s',
+  it.each([
+    'gpt-6-astra',
+    'gpt-6-luna',
+    'gpt-6-sol',
+    'gpt-6.1-sol',
+    'gpt-6.1-terra',
+    'gpt-6.2-astra',
+    'gpt-6.2-sol',
+    'gpt-6.3-astra',
+    'gpt-6.4-astra',
+    'gpt-7-sol',
+  ])('supports Codex Fast model %s', (id) => {
+    expect(getFastEligibility(model('openai-codex', id, 'openai-codex-responses'), true).eligible).toBe(true);
+  });
+
+  it.each(['gpt-6.3-astra', 'gpt-6.2-sol', 'o3', 'o4-mini'])(
+    'supports Cloudflare AI Gateway priority model %s without OAuth',
     (id) => {
-      expect(getFastEligibility(model('openai-codex', id, 'openai-codex-responses'), true).eligible).toBe(true);
+      expect(getFastEligibility(model('cloudflare-ai-gateway', id, 'openai-responses'), false)).toMatchObject({
+        eligible: true,
+        provider: 'openai',
+      });
     },
   );
+
+  it('rejects non-OpenAI or non-Responses Cloudflare AI Gateway models', () => {
+    expect(
+      getFastEligibility(model('cloudflare-ai-gateway', 'claude-opus-5-5', 'anthropic-messages'), false).eligible,
+    ).toBe(false);
+    expect(getFastEligibility(model('cloudflare-ai-gateway', 'grok-4.5', 'openai-responses'), false).eligible).toBe(
+      false,
+    );
+  });
 
   it('rejects GPT-5.5, which Codex retired for ChatGPT sign-in', () => {
     expect(getFastEligibility(model('openai-codex', 'gpt-5.5', 'openai-codex-responses'), true).eligible).toBe(false);
@@ -185,6 +223,13 @@ describe('rate-limit cooldown', () => {
 
     expect(noteFastUnavailable(current, '429 rate_limit_error', 'openai-codex/gpt-6.2-sol')).toBe(false);
     expect(noteFastUnavailable(current, refusal, 'openai-codex/gpt-6.2-sol')).toBe(true);
+    expect(
+      noteFastUnavailable(
+        current,
+        '400 {"error":{"code":"service_tier_not_allowed"}}',
+        'cloudflare-ai-gateway/gpt-6.3-astra',
+      ),
+    ).toBe(true);
     expect(injectFastPayload({ model: sol.id }, sol, getFastEligibility(sol, true), current)).toBeUndefined();
     expect(injectFastPayload({ model: astra.id }, astra, getFastEligibility(astra, true), current)).toEqual({
       model: astra.id,
@@ -220,5 +265,36 @@ describe('rate-limit cooldown', () => {
     const current = state();
     expect(noteFastError(current, '400 {"type":"error","error":{"type":"invalid_request_error"}}')).toBeUndefined();
     expect(current.cooldownUntil).toBeUndefined();
+  });
+});
+
+describe('Google request tiers', () => {
+  it('supports google and cloudflare-google on GenerateContent and Interactions APIs', () => {
+    const neonCf = model('cloudflare-google', 'gemini-4-neon', 'google-generative-ai');
+    const neonDirect = model('google', 'gemini-4-neon', 'google-interactions');
+    const claude = model('anthropic', 'claude-opus-5-5', 'anthropic-messages');
+
+    expect(isGoogleTierEligible(neonCf)).toBe(true);
+    expect(isGoogleTierEligible(neonDirect)).toBe(true);
+    expect(isGoogleTierEligible(claude)).toBe(false);
+
+    expect(injectGoogleTierPayload({ model: neonCf.id, config: { temperature: 1 } }, neonCf, 'flex')).toEqual({
+      model: neonCf.id,
+      config: { temperature: 1, serviceTier: 'flex' },
+    });
+    expect(injectGoogleTierPayload({ model: neonDirect.id, input: [] }, neonDirect, 'priority')).toEqual({
+      model: neonDirect.id,
+      input: [],
+      service_tier: 'priority',
+    });
+    expect(
+      injectGoogleTierPayload({ model: neonCf.id, config: { serviceTier: 'standard' } }, neonCf, 'flex'),
+    ).toBeUndefined();
+    expect(injectGoogleTierPayload({ model: 'other-model' }, neonCf, 'flex')).toBeUndefined();
+    expect(injectGoogleTierPayload({ model: `models/${neonCf.id}` }, neonCf, 'flex')).toEqual({
+      model: `models/${neonCf.id}`,
+      config: { serviceTier: 'flex' },
+    });
+    expect(injectGoogleTierPayload({ model: neonCf.id }, neonCf, undefined)).toBeUndefined();
   });
 });

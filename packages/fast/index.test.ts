@@ -41,7 +41,20 @@ afterAll(() => {
   if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
 });
-afterEach(() => childExtensions().delete('fast'));
+function writeFastConfig(config: Record<string, unknown>): void {
+  const dir = path.join(agentDir, 'configs');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'fast.json'), JSON.stringify(config));
+}
+
+function clearFastConfig(): void {
+  fs.rmSync(path.join(agentDir, 'configs', 'fast.json'), { force: true });
+}
+
+afterEach(() => {
+  childExtensions().delete('fast');
+  clearFastConfig();
+});
 
 describe('Anthropic Fast cost', () => {
   const reply = () => ({
@@ -119,7 +132,38 @@ describe('Fast mode refused by the plan', () => {
 });
 
 describe('fast mode in subagent children', () => {
-  it('children follow the parent session /fast toggle and share its cooldown', async () => {
+  it('suppresses fast mode and Google tier in subagent children by default', async () => {
+    const parent = fakePi();
+    fastExtension(parent.api);
+    parent.emit('session_start', {}, ctx);
+
+    const childFactory = childExtensions().get('fast');
+    expect(childFactory).toBeDefined();
+    const child = fakePi();
+    await childFactory!(child.api);
+
+    await parent.commands.get('fast')!.handler('', ctx);
+    expect(parent.emit('before_provider_request', { payload: { model: model.id } }, ctx)).toEqual({
+      model: model.id,
+      speed: 'fast',
+    });
+    expect(child.emit('before_provider_request', { payload: { model: model.id } }, ctx)).toBeUndefined();
+
+    const neon = { provider: 'cloudflare-google', id: 'gemini-4-neon', api: 'google-generative-ai' };
+    const neonCtx = { ...ctx, model: neon };
+    await parent.commands.get('google-tier')!.handler('priority', neonCtx);
+    expect(parent.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+      model: neon.id,
+      config: { serviceTier: 'priority' },
+    });
+    expect(child.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toBeUndefined();
+
+    parent.emit('session_shutdown', {}, ctx);
+    expect(childExtensions().has('fast')).toBe(false);
+  });
+
+  it('children follow the parent session /fast toggle and share its cooldown when subagents: true', async () => {
+    writeFastConfig({ subagents: true });
     const parent = fakePi();
     fastExtension(parent.api);
     parent.emit('session_start', {}, ctx);
@@ -145,6 +189,43 @@ describe('fast mode in subagent children', () => {
 
     parent.emit('session_shutdown', {}, ctx);
     expect(childExtensions().has('fast')).toBe(false);
+  });
+});
+
+describe('/google-tier command', () => {
+  it('injects serviceTier for cloudflare-google and updates footer status', async () => {
+    const neon = { provider: 'cloudflare-google', id: 'gemini-4-neon', api: 'google-generative-ai' };
+    const statuses: (string | undefined)[] = [];
+    const notes: string[] = [];
+    const neonCtx = {
+      ...ctx,
+      model: neon,
+      hasUI: true,
+      ui: {
+        notify: (text: string) => notes.push(text),
+        setStatus: (_id: string, text?: string) => statuses.push(text),
+      },
+    };
+    const pi = fakePi();
+    fastExtension(pi.api);
+    pi.emit('session_start', {}, neonCtx);
+
+    expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toBeUndefined();
+
+    await pi.commands.get('google-tier')!.handler('flex', neonCtx);
+    expect(statuses.at(-1)).toBe('google:flex');
+    expect(notes.at(-1)).toContain('flex');
+    expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+      model: neon.id,
+      config: { serviceTier: 'flex' },
+    });
+
+    await pi.commands.get('google-tier')!.handler('standard', neonCtx);
+    expect(statuses.at(-1)).toBeUndefined();
+    expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+      model: neon.id,
+      config: { serviceTier: 'standard' },
+    });
   });
 });
 
@@ -178,6 +259,7 @@ describe('cooldown footer', () => {
 
   it('keeps "fast (cooldown)" when a child extends the cooldown', async () => {
     vi.useFakeTimers();
+    writeFastConfig({ subagents: true });
     const statuses: (string | undefined)[] = [];
     const uiCtx = {
       ...ctx,
@@ -210,6 +292,7 @@ describe('cooldown footer', () => {
 
   it('clears "fast (cooldown)" when only a child was rate limited', async () => {
     vi.useFakeTimers();
+    writeFastConfig({ subagents: true });
     const statuses: (string | undefined)[] = [];
     const uiCtx = {
       ...ctx,
@@ -304,6 +387,7 @@ describe('retry-after cooldown', () => {
 
   it('keeps the standard-speed retry when a subagent child sends a request first', async () => {
     vi.useFakeTimers();
+    writeFastConfig({ subagents: true });
     const { pi, request } = await fastSession();
     const child = fakePi();
     await childExtensions().get('fast')!(child.api);

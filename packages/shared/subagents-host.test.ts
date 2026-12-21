@@ -1362,4 +1362,35 @@ describe('conversation forking (fork: true)', () => {
       .map((line) => JSON.parse(line));
     expect(entries.filter((e) => e.type === 'session')).toHaveLength(1);
   });
+
+  it(
+    'defaults child sessions to short cacheRetention even when PI_CACHE_RETENTION=long',
+    { timeout: 20_000 },
+    async () => {
+      const savedRetention = process.env.PI_CACHE_RETENTION;
+      process.env.PI_CACHE_RETENTION = 'long';
+      const seen: Array<string | undefined> = [];
+      const orig = ModelRuntime.prototype.streamSimple;
+      const spy = vi.spyOn(ModelRuntime.prototype, 'streamSimple').mockImplementation(function (
+        this: ModelRuntime,
+        m,
+        context,
+        options,
+      ) {
+        seen.push(options?.cacheRetention);
+        return orig.call(this, m, context, options);
+      });
+      try {
+        const { registry, model } = await parentRegistry();
+        const result = await spawnChild(registry, model);
+        expect(result, result.ok ? '' : result.error).toMatchObject({ ok: true, text: 'stub reply' });
+        expect(seen.length).toBeGreaterThan(0);
+        expect(seen.every((r) => r === 'short')).toBe(true);
+      } finally {
+        spy.mockRestore();
+        if (savedRetention === undefined) delete process.env.PI_CACHE_RETENTION;
+        else process.env.PI_CACHE_RETENTION = savedRetention;
+      }
+    },
+  );
 });

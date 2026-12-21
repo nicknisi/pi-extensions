@@ -2,11 +2,17 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CONFIG_DIR_NAME, getAgentDir } from '@earendil-works/pi-coding-agent';
 
+export type GoogleTier = 'standard' | 'flex' | 'priority';
+
 export interface FastConfig {
   /** Default Fast mode state when there is no session override. */
   enabled: boolean;
   /** Show a compact `fast` footer status while Fast mode is active. */
   showStatus: boolean;
+  /** Propagate Fast mode and Google tier to headless subagent/workflow children. Default: false. */
+  subagents: boolean;
+  /** Optional default Google request tier (`standard`, `flex`, or `priority`). */
+  googleTier?: GoogleTier;
 }
 
 export interface LoadedFastConfig {
@@ -17,6 +23,7 @@ export interface LoadedFastConfig {
 export const DEFAULT_FAST_CONFIG: FastConfig = {
   enabled: false,
   showStatus: true,
+  subagents: false,
 };
 
 export function globalFastConfigPath(agentDir = getAgentDir()): string {
@@ -57,15 +64,23 @@ function readConfigFile(path: string): { config: Partial<FastConfig>; warning?: 
   const config: Partial<FastConfig> = {};
   const invalid: string[] = [];
 
-  for (const key of ['enabled', 'showStatus'] as const) {
+  for (const key of ['enabled', 'showStatus', 'subagents'] as const) {
     if (!(key in value)) continue;
     if (typeof value[key] === 'boolean') config[key] = value[key];
-    else invalid.push(key);
+    else invalid.push(`${key} must be boolean`);
+  }
+
+  if ('googleTier' in value) {
+    if (value.googleTier === 'standard' || value.googleTier === 'flex' || value.googleTier === 'priority') {
+      config.googleTier = value.googleTier;
+    } else {
+      invalid.push('googleTier must be standard, flex, or priority');
+    }
   }
 
   return {
     config,
-    ...(invalid.length > 0 ? { warning: `Invalid fast config at ${path}: ${invalid.join(', ')} must be boolean` } : {}),
+    ...(invalid.length > 0 ? { warning: `Invalid fast config at ${path}: ${invalid.join('; ')}` } : {}),
   };
 }
 
@@ -73,6 +88,12 @@ function mergeConfig(base: FastConfig, overrides: Partial<FastConfig>): FastConf
   return {
     enabled: overrides.enabled ?? base.enabled,
     showStatus: overrides.showStatus ?? base.showStatus,
+    subagents: overrides.subagents ?? base.subagents,
+    ...(overrides.googleTier !== undefined
+      ? { googleTier: overrides.googleTier }
+      : base.googleTier !== undefined
+        ? { googleTier: base.googleTier }
+        : {}),
   };
 }
 

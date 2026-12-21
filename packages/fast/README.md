@@ -6,15 +6,18 @@ Fast mode trades higher usage cost for faster output. It does not change the sel
 
 ## What it adds
 
-- **Command:** `/fast` — toggle Fast mode for the current Pi session.
-- **Footer status:** `fast` while Fast mode is enabled and the selected model is eligible, `fast (cooldown)` while a rate limit has dropped it to standard speed. Disable it with `showStatus`.
+- **Commands:**
+  - `/fast` — toggle Fast mode for the current Pi session.
+  - `/google-tier [standard|flex|priority|status]` — select the Google request tier (`standard`, half-price `flex`, or paid `priority`) for `google` and `cloudflare-google` models.
+- **Footer status:** `fast` while Fast mode is enabled and the selected model is eligible, `fast (cooldown)` while a rate limit has dropped it to standard speed, or `google:flex` / `google:priority` when a non-standard Google tier is active. Disable it with `showStatus`.
 - **Provider request hooks:**
-  - Anthropic: adds `speed: "fast"` to Messages API payloads. For the research-preview models (Opus 5 and Opus 4.8) it also appends the `fast-mode-2026-02-01` beta to the payload's `betas`, keeping every beta pi computed.
-  - OpenAI Codex: adds `service_tier: "priority"` to OAuth-backed Codex Responses payloads.
+  - Anthropic: adds `speed: "fast"` to Messages API payloads. For the two older research-preview models (Opus 5 and Opus 4.8) it also appends the `fast-mode-2026-02-01` beta to the payload's `betas`, keeping every beta pi computed.
+  - OpenAI Codex and Cloudflare AI Gateway: adds `service_tier: "priority"` to OAuth-backed Codex Responses and Cloudflare AI Gateway OpenAI Responses payloads.
+  - Google (`google` and `cloudflare-google`): adds `config.serviceTier` on `google-generative-ai` or top-level `service_tier` on `google-interactions`.
 - **Fast-mode pricing:** Anthropic replies sent at Fast speed are recorded at 2x the standard cost, since pi prices every reply at the standard rate.
 - **Rate-limit fallback:** a Fast-mode `429`/`529` switches the session to standard speed for 60 seconds, so pi's automatic retry resends at standard speed.
-- **Plan fallback:** if the provider says Fast mode isn't available for a model on your plan or workspace (Codex gates GPT-6.2 Sol this way), that model uses standard speed for the rest of the session and Pi tells you to send the message again.
-- **Subagents and workflows:** children spawned by `dispatch`, `workflow`, and other `@nicknisi/pi-shared` runtime users follow this session's Fast mode live and share its rate-limit cooldown.
+- **Plan fallback:** if the provider refuses Fast mode for a model on your plan or workspace (including `service_tier_not_allowed`), that model uses standard speed for the rest of the session and Pi tells you to send the message again.
+- **Subagents and workflows:** children spawned by `dispatch`, `workflow`, and other `@nicknisi/pi-shared` runtime users stay at standard speed by default so background work does not burn 2x+ multipliers. Set `"subagents": true` in `fast.json` to propagate Fast mode and Google tiers to children.
 - **Config:** a global default plus an optional trusted project override.
 
 No tools, keybindings, widgets, overlays, or custom message/entry types.
@@ -52,14 +55,16 @@ Arguments are intentionally not accepted. Use `/fast`, not `/fast on` or `/fast 
 
 ## Supported providers and models
 
-Support is intentionally explicit so the extension does not send premium-tier fields to models whose APIs reject or ignore them.
+Eligibility uses provider, API, and family/version rules so new point releases work without updating a static ID list, while plan/model refusals auto-pause Fast mode per model for the session.
 
-| Provider       | Required Pi API          | Supported model IDs                                                                                                                                                 | Injected request setting   |
-| -------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
-| `anthropic`    | `anthropic-messages`     | `claude-fable-5-2`, `claude-mythos-5-2`, `claude-opus-5-5`, `claude-opus-5`, `claude-opus-4-8`                                                                      | `speed: "fast"`            |
-| `openai-codex` | `openai-codex-responses` | `gpt-5.4`, `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-astra`, `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-astra`, `gpt-6.2-sol` | `service_tier: "priority"` |
+| Provider                       | Required Pi API                                | Supported models                                                                       | Injected request setting                           |
+| ------------------------------ | ---------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `anthropic`                    | `anthropic-messages`                           | Claude 5+ (`opus`, `sonnet`, `fable`, `mythos`) and `claude-opus-4-8`                  | `speed: "fast"` (+ beta on Opus 5 / Opus 4.8 only) |
+| `openai-codex`                 | `openai-codex-responses`                       | Non-mini `gpt-5.4+` and `gpt-6+` (excluding retired `gpt-5.5`; requires ChatGPT OAuth) | `service_tier: "priority"`                         |
+| `cloudflare-ai-gateway`        | `openai-responses`                             | `gpt-*`, `o3`, `o3-2025-04-16`, `o4-mini`, `o4-mini-2025-04-16`                        | `service_tier: "priority"`                         |
+| `google` / `cloudflare-google` | `google-generative-ai` / `google-interactions` | All models on those APIs via `/google-tier [standard\|flex\|priority]`                 | `config.serviceTier` or top-level `service_tier`   |
 
-OpenAI Codex eligibility also requires ChatGPT OAuth (`/login` in Pi). API-key-backed `openai` models use a different provider and are not modified by this extension.
+OpenAI Codex eligibility also requires ChatGPT OAuth (`/login` in Pi). Cloudflare AI Gateway routes use gateway auth and do not require OAuth.
 
 The Codex backend rejects `service_tier: "fast"` with `400 Unsupported service_tier: fast`. `priority` is what Codex CLI sends, and OpenAI's API documents the two values as equivalent. GPT-5.5 is excluded because Codex retired it for ChatGPT sign-in on 14 October 2026.
 
@@ -81,14 +86,17 @@ Default config:
 ```json
 {
   "enabled": false,
-  "showStatus": true
+  "showStatus": true,
+  "subagents": false
 }
 ```
 
-| Field        | Type      | Default | Description                                                                               |
-| ------------ | --------- | ------- | ----------------------------------------------------------------------------------------- |
-| `enabled`    | `boolean` | `false` | Fast-mode state at session start, before a `/fast` session override.                      |
-| `showStatus` | `boolean` | `true`  | Show `fast` in Pi's footer while Fast mode is enabled and the selected model is eligible. |
+| Field        | Type                                 | Default   | Description                                                                                   |
+| ------------ | ------------------------------------ | --------- | --------------------------------------------------------------------------------------------- |
+| `enabled`    | `boolean`                            | `false`   | Fast-mode state at session start, before a `/fast` session override.                          |
+| `showStatus` | `boolean`                            | `true`    | Show `fast` or `google:<tier>` in Pi's footer while active on an eligible model.              |
+| `subagents`  | `boolean`                            | `false`   | Propagate Fast mode and Google tiers to `@nicknisi/pi-shared` subagent and workflow children. |
+| `googleTier` | `"standard" \| "flex" \| "priority"` | _(unset)_ | Optional default Google request tier before a `/google-tier` session override.                |
 
 Config precedence, from lowest to highest:
 
@@ -126,7 +134,7 @@ For Anthropic, pi puts its betas in the payload's `betas` array, and the SDK tur
 - **Anthropic Fast costs 2x.** Every supported model is billed at twice its standard rate, with prompt-caching multipliers on top. The extension doubles the recorded cost of Fast replies so footers and cost totals match.
 - **Codex credit multipliers vary by model.** See OpenAI's Codex Fast pricing for the current rate per model. Codex replies keep pi's standard cost estimate: the backend reports `service_tier: "default"` even for priority requests, so Fast use there is not reflected in recorded cost.
 - **Faster output is not lower time-to-first-token.** Anthropic describes the gain as output tokens per second; OpenAI's Codex documentation describes a supported-model speed increase.
-- **Model support changes.** The allowlists match the provider documentation and Pi catalog at release time. A newly released model remains ineligible until this package is updated deliberately.
+- **Model support changes.** Family/version rules let newly released models work immediately; if a provider rejects Fast mode for a new model or workspace, refusal handling pauses Fast mode for that model for the session.
 
 Provider documentation:
 

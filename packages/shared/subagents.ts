@@ -732,6 +732,34 @@ export async function parentModelRuntime(registry: ModelRegistry): Promise<Model
   return child;
 }
 
+/**
+ * Default ephemeral subagent calls to `cacheRetention: 'short'` so a host-level
+ * `PI_CACHE_RETENTION=long` never charges extended-cache writes for short-lived
+ * child sessions, while preserving explicit overrides such as compaction's `'none'`.
+ */
+function withShortCacheRetention(runtime: ModelRuntime): ModelRuntime {
+  return new Proxy(runtime, {
+    get(target, prop) {
+      if (prop === 'streamSimple') {
+        return (
+          model: Parameters<ModelRuntime['streamSimple']>[0],
+          context: Parameters<ModelRuntime['streamSimple']>[1],
+          options?: Parameters<ModelRuntime['streamSimple']>[2],
+        ) => target.streamSimple(model, context, { ...options, cacheRetention: options?.cacheRetention ?? 'short' });
+      }
+      if (prop === 'complete') {
+        return (
+          model: Parameters<ModelRuntime['complete']>[0],
+          context: Parameters<ModelRuntime['complete']>[1],
+          options?: Parameters<ModelRuntime['complete']>[2],
+        ) => target.complete(model, context, { ...options, cacheRetention: options?.cacheRetention ?? 'short' });
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 function mergeExtensionPaths(hostPaths: readonly string[], spawnPaths?: readonly string[]): string[] {
   if (!spawnPaths?.length) return [...hostPaths];
   if (hostPaths.length === 0) return [...spawnPaths];
@@ -1255,7 +1283,8 @@ export function createSubagentRuntime(options: {
       }
 
       const agentDir = sdk.getAgentDir();
-      const settingsManager = sdk.SettingsManager.inMemory();
+      // Ephemeral children do not need background cache-warming timers.
+      const settingsManager = sdk.SettingsManager.inMemory({ cacheWarming: 'off' });
       inExtensionSetup = true;
       const hostResolved = await resolveExtensionSpecs(sdk, hostExtensionPaths, hostCwd, agentDir, settingsManager);
       if (hostResolved.error) {
@@ -1377,7 +1406,7 @@ export function createSubagentRuntime(options: {
       ({ session } = await sdk.createAgentSession({
         cwd,
         agentDir,
-        modelRuntime: runtime,
+        modelRuntime: withShortCacheRetention(runtime),
         ...(model !== undefined ? { model } : {}),
         ...(thinkingLevel !== undefined ? { thinkingLevel: thinkingLevel as never } : {}),
         ...(tools !== undefined ? { tools } : {}),

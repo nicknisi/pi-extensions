@@ -36,12 +36,12 @@ describe('loadFastConfig', () => {
     const project = join(root, 'project');
     const nested = join(project, 'packages', 'app');
 
-    writeJson(join(agentDir, 'configs', 'fast.json'), { enabled: true, showStatus: false });
-    writeJson(join(project, '.pi', 'configs', 'fast.json'), { showStatus: true });
+    writeJson(join(agentDir, 'configs', 'fast.json'), { enabled: true, showStatus: false, subagents: true });
+    writeJson(join(project, '.pi', 'configs', 'fast.json'), { showStatus: true, googleTier: 'flex' });
     mkdirSync(nested, { recursive: true });
 
     expect(loadFastConfig(nested, true, agentDir)).toEqual({
-      config: { enabled: true, showStatus: true },
+      config: { enabled: true, showStatus: true, subagents: true, googleTier: 'flex' },
       warnings: [],
     });
   });
@@ -74,10 +74,11 @@ describe('loadFastConfig', () => {
     const root = tempDir();
     const agentDir = join(root, 'agent');
     const path = join(agentDir, 'configs', 'fast.json');
-    writeJson(path, { enabled: true, showStatus: 'yes' });
+    writeJson(path, { enabled: true, showStatus: 'yes', googleTier: 'turbo' });
 
     const result = loadFastConfig(root, false, agentDir);
-    expect(result.config).toEqual({ enabled: true, showStatus: true });
+    expect(result.config).toEqual({ enabled: true, showStatus: true, subagents: false });
     expect(result.warnings[0]).toContain('showStatus must be boolean');
+    expect(result.warnings[0]).toContain('googleTier must be standard, flex, or priority');
   });
 });
