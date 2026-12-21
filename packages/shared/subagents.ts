@@ -732,6 +732,8 @@ export async function parentModelRuntime(registry: ModelRegistry): Promise<Model
   return child;
 }
 
+const SHORT_CACHE_METHODS = new Set<PropertyKey>(['stream', 'complete', 'streamSimple', 'completeSimple']);
+
 /**
  * Default ephemeral subagent calls to `cacheRetention: 'short'` so a host-level
  * `PI_CACHE_RETENTION=long` never charges extended-cache writes for short-lived
@@ -740,19 +742,14 @@ export async function parentModelRuntime(registry: ModelRegistry): Promise<Model
 function withShortCacheRetention(runtime: ModelRuntime): ModelRuntime {
   return new Proxy(runtime, {
     get(target, prop) {
-      if (prop === 'streamSimple') {
-        return (
-          model: Parameters<ModelRuntime['streamSimple']>[0],
-          context: Parameters<ModelRuntime['streamSimple']>[1],
-          options?: Parameters<ModelRuntime['streamSimple']>[2],
-        ) => target.streamSimple(model, context, { ...options, cacheRetention: options?.cacheRetention ?? 'short' });
-      }
-      if (prop === 'complete') {
-        return (
-          model: Parameters<ModelRuntime['complete']>[0],
-          context: Parameters<ModelRuntime['complete']>[1],
-          options?: Parameters<ModelRuntime['complete']>[2],
-        ) => target.complete(model, context, { ...options, cacheRetention: options?.cacheRetention ?? 'short' });
+      if (SHORT_CACHE_METHODS.has(prop)) {
+        const fn = Reflect.get(target, prop, target) as (
+          model: unknown,
+          context: unknown,
+          options?: { cacheRetention?: string },
+        ) => unknown;
+        return (model: unknown, context: unknown, options?: { cacheRetention?: string }) =>
+          fn.call(target, model, context, { ...options, cacheRetention: options?.cacheRetention ?? 'short' });
       }
       const value = Reflect.get(target, prop, target);
       return typeof value === 'function' ? value.bind(target) : value;
