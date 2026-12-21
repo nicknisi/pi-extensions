@@ -195,10 +195,14 @@ export function injectGoogleTierPayload(
   state?: FastState,
   now = Date.now(),
 ): PayloadRecord | undefined {
-  if (!tier || !isGoogleTierEligible(model) || !isPayloadRecord(payload)) return undefined;
-  if (typeof payload.model === 'string' && payload.model.split('/').at(-1) !== model.id) return undefined;
+  // Standard is Google's native default; omit the field so `/google-tier standard`
+  // always restores a clean field-free request and overrides any configured flex/priority default.
+  if (!tier || tier === 'standard' || !isGoogleTierEligible(model) || !isPayloadRecord(payload)) return undefined;
+  if (typeof payload.model !== 'string' || (payload.model !== model.id && payload.model !== `models/${model.id}`)) {
+    return undefined;
+  }
   const modelKey = `${model.provider}/${model.id}`;
-  if (state && tier !== 'standard') {
+  if (state) {
     if (isGoogleTierUnavailable(state, modelKey, tier)) return undefined;
     // Never silently upgrade half-price Flex to Standard on capacity limits; only cool down Priority.
     if (tier === 'priority' && isGoogleCoolingDown(state, now)) return undefined;
@@ -276,7 +280,7 @@ export function retryAfterMs(headers: Record<string, string>, now = Date.now()):
   return Number.isFinite(delay) && delay > 0 ? delay : undefined;
 }
 
-function isRateLimitOrOverloadError(errorMessage: string, status?: number): boolean {
+export function isRateLimitOrOverloadError(errorMessage: string, status?: number): boolean {
   if (status === 429 || status === 529) return true;
   return /^(429|529)\b|\((429|529)\)|rate_limit_error|rate_limit_exceeded|overloaded_error|RESOURCE_EXHAUSTED/i.test(
     errorMessage.trim(),

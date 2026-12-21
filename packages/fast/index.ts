@@ -14,6 +14,7 @@ import {
   isGoogleTier,
   isGoogleTierEligible,
   isGoogleTierUnavailable,
+  isRateLimitOrOverloadError,
   noteFastError,
   noteFastUnavailable,
   noteGoogleTierError,
@@ -153,28 +154,35 @@ function attachRequestHooks(
   let lastFast: FastProvider | undefined;
   // Non-standard Google tier injected on the last request; cleared once its reply is handled.
   let lastGoogle: GoogleTier | undefined;
+  // `provider/model` key of the request that received Fast or Google tier injection.
+  let lastModelKey: string | undefined;
   // Failed HTTP status (429/529) and retry-after of that request; pi 1.6.1+ reports them here.
   let failedStatus: number | undefined;
   let retryAfter: number | undefined;
-  // This session's next request is pi's automatic retry of a rate-limited one: send it at
-  // standard speed even if a short retry-after has passed. Per hook, so a child can't use it up.
-  let retryStandard = false;
+  // This session's next request for the same model is pi's automatic retry of a rate-limited
+  // one: send it at standard speed even if a short retry-after has passed. Scoped by session
+  // state and model key so a model switch or new session never loses Fast on an unrelated model.
+  let retryStandardFor: { state: FastState; modelKey: string } | undefined;
   target.on('before_provider_request', (event, ctx) => {
     failedStatus = undefined;
     retryAfter = undefined;
-    const standard = retryStandard;
-    retryStandard = false;
+    const pendingRetry = retryStandardFor;
+    retryStandardFor = undefined;
     const state = stateFor(ctx);
     if (!state || !ctx.model) {
       lastFast = undefined;
       lastGoogle = undefined;
+      lastModelKey = undefined;
       return;
     }
+    const modelKey = `${ctx.model.provider}/${ctx.model.id}`;
+    const standard = pendingRetry !== undefined && pendingRetry.state === state && pendingRetry.modelKey === modelKey;
     const eligibility = getFastEligibility(ctx.model, usingOAuth(ctx));
     const nextPayload = standard ? undefined : injectFastPayload(event.payload, ctx.model, eligibility, state);
     if (nextPayload !== undefined) {
       lastFast = eligibility.provider;
       lastGoogle = undefined;
+      lastModelKey = modelKey;
       hooks.afterRequest?.(ctx);
       return nextPayload;
     }
@@ -185,15 +193,16 @@ function attachRequestHooks(
         : injectGoogleTierPayload(event.payload, ctx.model, state.googleTier, state);
     lastGoogle =
       googlePayload !== undefined && state.googleTier && state.googleTier !== 'standard' ? state.googleTier : undefined;
+    lastModelKey = lastGoogle ? modelKey : undefined;
     hooks.afterRequest?.(ctx);
     return googlePayload;
   });
   target.on('after_provider_response', (event) => {
     // Every response replaces it: a 429 followed by a successful retry leaves nothing behind.
     const rateLimited = event.status === 429 || event.status === 529;
-    if ((lastFast || lastGoogle === 'priority') && rateLimited) {
+    if ((lastFast || lastGoogle) && rateLimited) {
       failedStatus = event.status;
-      retryAfter = retryAfterMs(event.headers);
+      retryAfter = lastFast || lastGoogle === 'priority' ? retryAfterMs(event.headers) : undefined;
     } else {
       failedStatus = undefined;
       retryAfter = undefined;
@@ -205,21 +214,24 @@ function attachRequestHooks(
     if (!state || (!lastFast && !lastGoogle) || message.role !== 'assistant') return;
     const provider = lastFast;
     const googleTier = lastGoogle;
+    const sentModelKey = lastModelKey;
     const status = failedStatus;
     const waitMs = retryAfter;
     lastFast = undefined;
     lastGoogle = undefined;
+    lastModelKey = undefined;
     failedStatus = undefined;
     retryAfter = undefined;
     if (message.stopReason === 'error') {
-      const modelKey = `${message.provider}/${message.model}`;
+      const modelKey =
+        message.provider && message.model ? `${message.provider}/${message.model}` : (sentModelKey ?? 'unknown');
       const errorMessage = message.errorMessage ?? '';
       if (provider) {
         // Check transient 429/529/overload before permanent refusals so temporary
         // capacity errors cool down instead of disabling Fast for the whole session.
         const until = noteFastError(state, errorMessage, Date.now(), waitMs, status);
         if (until !== undefined) {
-          retryStandard = true;
+          retryStandardFor = { state, modelKey };
           hooks.onCooldown?.(until, ctx);
           return;
         }
@@ -229,13 +241,18 @@ function attachRequestHooks(
         return;
       }
       if (googleTier) {
-        if (googleTier === 'priority') {
-          const until = noteGoogleTierError(state, errorMessage, Date.now(), waitMs, status);
-          if (until !== undefined) {
-            retryStandard = true;
-            hooks.onGoogleCooldown?.(until, ctx);
-            return;
+        // Never treat transient 429/529 capacity errors as permanent tier refusals:
+        // Priority cools down to Standard, while Flex keeps Flex so capacity limits
+        // never silently upgrade half-price traffic to paid Standard.
+        if (isRateLimitOrOverloadError(errorMessage, status)) {
+          if (googleTier === 'priority') {
+            const until = noteGoogleTierError(state, errorMessage, Date.now(), waitMs, status);
+            if (until !== undefined) {
+              retryStandardFor = { state, modelKey };
+              hooks.onGoogleCooldown?.(until, ctx);
+            }
           }
+          return;
         }
         if (noteGoogleTierUnavailable(state, errorMessage, modelKey, googleTier)) {
           hooks.onGoogleUnavailable?.(modelKey, googleTier, ctx);

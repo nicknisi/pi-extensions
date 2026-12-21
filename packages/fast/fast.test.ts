@@ -308,7 +308,14 @@ describe('Google request tiers', () => {
     expect(
       injectGoogleTierPayload({ model: neonCf.id, config: { serviceTier: 'standard' } }, neonCf, 'flex'),
     ).toBeUndefined();
+    // Standard omits the tier field cleanly to restore Google's native default.
+    expect(injectGoogleTierPayload({ model: neonCf.id }, neonCf, 'standard')).toBeUndefined();
+    expect(injectGoogleTierPayload({ model: neonDirect.id }, neonDirect, 'standard')).toBeUndefined();
+    // Missing, non-string, and unrelated prefixed model identifiers are rejected.
+    expect(injectGoogleTierPayload({ config: {} }, neonCf, 'priority')).toBeUndefined();
+    expect(injectGoogleTierPayload({ model: 123 }, neonCf, 'priority')).toBeUndefined();
     expect(injectGoogleTierPayload({ model: 'other-model' }, neonCf, 'flex')).toBeUndefined();
+    expect(injectGoogleTierPayload({ model: `other-provider/${neonCf.id}` }, neonCf, 'priority')).toBeUndefined();
     expect(injectGoogleTierPayload({ model: `models/${neonCf.id}` }, neonCf, 'flex')).toEqual({
       model: `models/${neonCf.id}`,
       config: { serviceTier: 'flex' },

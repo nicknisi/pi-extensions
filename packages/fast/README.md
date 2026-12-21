@@ -13,7 +13,7 @@ Fast mode trades higher usage cost for faster output. It does not change the sel
 - **Provider request hooks:**
   - Anthropic: adds `speed: "fast"` to Messages API payloads. For the two older research-preview models (Opus 5 and Opus 4.8) it also appends the `fast-mode-2026-02-01` beta to the payload's `betas`, keeping every beta pi computed.
   - OpenAI Codex and Cloudflare AI Gateway: adds `service_tier: "priority"` to OAuth-backed Codex Responses and Cloudflare AI Gateway OpenAI Responses payloads.
-  - Google (`google` and `cloudflare-google`): adds `config.serviceTier` on `google-generative-ai` or top-level `service_tier` on `google-interactions`.
+  - Google (`google` and `cloudflare-google`): adds `config.serviceTier` on `google-generative-ai` or top-level `service_tier` on `google-interactions` for `flex` and `priority`; `standard` omits the field to restore Google's native default.
 - **Fast-mode pricing:** Anthropic replies sent at Fast speed are recorded at 2x the standard cost, since pi prices every reply at the standard rate.
 - **Rate-limit fallback:** a Fast-mode `429`/`529` switches the session to standard speed for 60 seconds, so pi's automatic retry resends at standard speed.
 - **Plan fallback:** if the provider refuses Fast mode for a model on your plan or workspace (including `service_tier_not_allowed`), that model uses standard speed for the rest of the session and Pi tells you to send the message again.

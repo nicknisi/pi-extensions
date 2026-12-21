@@ -222,10 +222,24 @@ describe('/google-tier command', () => {
 
     await pi.commands.get('google-tier')!.handler('standard', neonCtx);
     expect(statuses.at(-1)).toBeUndefined();
+    // Selecting standard omits the tier field to restore Google's native field-free request.
+    expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toBeUndefined();
+  });
+
+  it('omits the tier field when selecting standard to override a configured flex default', async () => {
+    writeFastConfig({ googleTier: 'flex' });
+    const neon = { provider: 'cloudflare-google', id: 'gemini-4-neon', api: 'google-generative-ai' };
+    const neonCtx = { ...ctx, model: neon };
+    const pi = fakePi();
+    fastExtension(pi.api);
+    pi.emit('session_start', {}, neonCtx);
+
     expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
       model: neon.id,
-      config: { serviceTier: 'standard' },
+      config: { serviceTier: 'flex' },
     });
+    await pi.commands.get('google-tier')!.handler('standard', neonCtx);
+    expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toBeUndefined();
   });
 
   it('falls back to standard on Google tier refusal while keeping other tiers selectable', async () => {
@@ -326,7 +340,8 @@ describe('/google-tier command', () => {
         config: { serviceTier: 'priority' },
       });
 
-      // Flex 429 keeps flex instead of silently upgrading to paid standard.
+      // Flex 429 keeps flex instead of silently upgrading to paid standard, even when the
+      // error message also matches refusal wording ("serviceTier flex is not available").
       await pi.commands.get('google-tier')!.handler('flex', neonCtx);
       expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
         model: neon.id,
@@ -345,16 +360,91 @@ describe('/google-tier command', () => {
             provider: neon.provider,
             model: neon.id,
             stopReason: 'error',
-            errorMessage: '429 RESOURCE_EXHAUSTED',
+            errorMessage: 'serviceTier flex is not available due to capacity',
           },
         },
         neonCtx,
       );
+      expect(statuses.at(-1)).toBe('google:flex');
       expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
         model: neon.id,
         config: { serviceTier: 'flex' },
       });
       pi.emit('session_shutdown', {}, neonCtx);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not let a pending Google retry suppress Fast on an unrelated model or new session', async () => {
+    vi.useFakeTimers();
+    try {
+      const neon = { provider: 'cloudflare-google', id: 'gemini-4-neon', api: 'google-generative-ai' };
+      const neonCtx = { ...ctx, model: neon };
+      const pi = fakePi();
+      fastExtension(pi.api);
+      pi.emit('session_start', {}, neonCtx);
+      await pi.commands.get('fast')!.handler('', ctx);
+      await pi.commands.get('google-tier')!.handler('priority', neonCtx);
+
+      // Google priority hits a short-retry-after 429, arming a standard retry for Neon.
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'priority' },
+      });
+      pi.emit(
+        'after_provider_response',
+        { type: 'after_provider_response', status: 429, headers: { 'retry-after-ms': '250' } },
+        neonCtx,
+      );
+      pi.emit(
+        'message_end',
+        {
+          message: {
+            role: 'assistant',
+            provider: neon.provider,
+            model: neon.id,
+            stopReason: 'error',
+            errorMessage: '429 RESOURCE_EXHAUSTED',
+          },
+        },
+        neonCtx,
+      );
+
+      // Switching to Anthropic Claude immediately must still send Fast, not consume Neon's retry flag.
+      vi.advanceTimersByTime(1_000);
+      expect(pi.emit('before_provider_request', { payload: { model: model.id } }, ctx)).toEqual({
+        model: model.id,
+        speed: 'fast',
+      });
+
+      // A new session_start also does not inherit a prior session's pending standard retry.
+      pi.emit('before_provider_request', { payload: { model: model.id } }, ctx);
+      pi.emit(
+        'after_provider_response',
+        { type: 'after_provider_response', status: 429, headers: { 'retry-after-ms': '250' } },
+        ctx,
+      );
+      pi.emit(
+        'message_end',
+        {
+          message: {
+            role: 'assistant',
+            provider: model.provider,
+            model: model.id,
+            stopReason: 'error',
+            errorMessage: '429 {"type":"error","error":{"type":"rate_limit_error"}}',
+          },
+        },
+        ctx,
+      );
+      pi.emit('session_start', {}, ctx);
+      await pi.commands.get('fast')!.handler('', ctx);
+      expect(pi.emit('before_provider_request', { payload: { model: model.id } }, ctx)).toEqual({
+        model: model.id,
+        speed: 'fast',
+      });
+      pi.emit('session_shutdown', {}, ctx);
     } finally {
       vi.useRealTimers();
     }
