@@ -10,10 +10,14 @@ import {
   isCoolingDown,
   isFastEnabled,
   isFastUnavailable,
+  isGoogleCoolingDown,
   isGoogleTier,
   isGoogleTierEligible,
+  isGoogleTierUnavailable,
   noteFastError,
   noteFastUnavailable,
+  noteGoogleTierError,
+  noteGoogleTierUnavailable,
   OPENAI_FAST_SERVICE_TIER,
   retryAfterMs,
   withFastCost,
@@ -60,24 +64,40 @@ function updateStatus(ctx: ExtensionContext, state: SessionState): void {
     return;
   }
 
-  if (isGoogleTierEligible(ctx.model) && state.googleTier && state.googleTier !== 'standard') {
-    ctx.ui.setStatus(EXTENSION_ID, `google:${state.googleTier}`);
-    return;
+  if (ctx.model && isGoogleTierEligible(ctx.model) && state.googleTier && state.googleTier !== 'standard') {
+    const modelKey = `${ctx.model.provider}/${ctx.model.id}`;
+    if (!isGoogleTierUnavailable(state, modelKey, state.googleTier)) {
+      const label =
+        state.googleTier === 'priority' && isGoogleCoolingDown(state)
+          ? 'google:priority (cooldown)'
+          : `google:${state.googleTier}`;
+      ctx.ui.setStatus(EXTENSION_ID, label);
+      return;
+    }
   }
 
   ctx.ui.setStatus(EXTENSION_ID, undefined);
 }
 
-function getGoogleTierStatus(ctx: ExtensionContext, tier: GoogleTier | undefined): string {
-  const effective = tier ?? 'standard';
-  const inactive = isGoogleTierEligible(ctx.model) ? '' : ' (inactive on this model)';
+function getGoogleTierStatus(ctx: ExtensionContext, state: SessionState): string {
+  const effective = state.googleTier ?? 'standard';
+  const eligible = isGoogleTierEligible(ctx.model);
+  const modelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : 'no-model';
+  if (eligible && effective !== 'standard' && isGoogleTierUnavailable(state, modelKey, effective)) {
+    return `Google request tier: ${effective}, refused for ${modelKey}; using standard for this session.`;
+  }
+  const inactive = eligible ? '' : ' (inactive on this model)';
+  const cooldown =
+    eligible && effective === 'priority' && isGoogleCoolingDown(state)
+      ? ` Rate limited: standard tier until ${new Date(state.googleCooldownUntil!).toLocaleTimeString()}.`
+      : '';
   const note =
     effective === 'flex'
       ? ' Half price, slower best-effort; consider httpIdleTimeoutMs: 600000.'
       : effective === 'priority'
         ? ' Premium pricing; Google may fall back to standard under load.'
         : '';
-  return `Google request tier: ${effective}${inactive}.${note}`;
+  return `Google request tier: ${effective}${inactive}.${cooldown}${note}`;
 }
 
 function getStatusMessage(ctx: ExtensionContext, state: SessionState): string {
@@ -125,55 +145,101 @@ function attachRequestHooks(
     afterRequest?: (ctx: ExtensionContext) => void;
     onCooldown?: (until: number, ctx: ExtensionContext) => void;
     onUnavailable?: (modelKey: string, ctx: ExtensionContext) => void;
+    onGoogleCooldown?: (until: number, ctx: ExtensionContext) => void;
+    onGoogleUnavailable?: (modelKey: string, tier: GoogleTier, ctx: ExtensionContext) => void;
   } = {},
 ): void {
   // Provider of the last request sent at Fast speed; cleared once its reply is handled.
   let lastFast: FastProvider | undefined;
-  // retry-after of that request's last 429/529; pi 1.6.1+ reports failed responses here.
+  // Non-standard Google tier injected on the last request; cleared once its reply is handled.
+  let lastGoogle: GoogleTier | undefined;
+  // Failed HTTP status (429/529) and retry-after of that request; pi 1.6.1+ reports them here.
+  let failedStatus: number | undefined;
   let retryAfter: number | undefined;
   // This session's next request is pi's automatic retry of a rate-limited one: send it at
   // standard speed even if a short retry-after has passed. Per hook, so a child can't use it up.
   let retryStandard = false;
   target.on('before_provider_request', (event, ctx) => {
+    failedStatus = undefined;
     retryAfter = undefined;
     const standard = retryStandard;
     retryStandard = false;
     const state = stateFor(ctx);
-    if (!state || !ctx.model) return;
+    if (!state || !ctx.model) {
+      lastFast = undefined;
+      lastGoogle = undefined;
+      return;
+    }
     const eligibility = getFastEligibility(ctx.model, usingOAuth(ctx));
     const nextPayload = standard ? undefined : injectFastPayload(event.payload, ctx.model, eligibility, state);
     if (nextPayload !== undefined) {
       lastFast = eligibility.provider;
+      lastGoogle = undefined;
       hooks.afterRequest?.(ctx);
       return nextPayload;
     }
     lastFast = undefined;
-    const googlePayload = injectGoogleTierPayload(event.payload, ctx.model, state.googleTier);
+    const googlePayload =
+      standard && state.googleTier === 'priority'
+        ? undefined
+        : injectGoogleTierPayload(event.payload, ctx.model, state.googleTier, state);
+    lastGoogle =
+      googlePayload !== undefined && state.googleTier && state.googleTier !== 'standard' ? state.googleTier : undefined;
     hooks.afterRequest?.(ctx);
     return googlePayload;
   });
   target.on('after_provider_response', (event) => {
     // Every response replaces it: a 429 followed by a successful retry leaves nothing behind.
-    retryAfter = lastFast && (event.status === 429 || event.status === 529) ? retryAfterMs(event.headers) : undefined;
+    const rateLimited = event.status === 429 || event.status === 529;
+    if ((lastFast || lastGoogle === 'priority') && rateLimited) {
+      failedStatus = event.status;
+      retryAfter = retryAfterMs(event.headers);
+    } else {
+      failedStatus = undefined;
+      retryAfter = undefined;
+    }
   });
   target.on('message_end', (event, ctx) => {
     const state = stateFor(ctx);
     const message = event.message;
-    if (!state || !lastFast || message.role !== 'assistant') return;
+    if (!state || (!lastFast && !lastGoogle) || message.role !== 'assistant') return;
     const provider = lastFast;
+    const googleTier = lastGoogle;
+    const status = failedStatus;
     const waitMs = retryAfter;
     lastFast = undefined;
+    lastGoogle = undefined;
+    failedStatus = undefined;
     retryAfter = undefined;
     if (message.stopReason === 'error') {
       const modelKey = `${message.provider}/${message.model}`;
-      if (noteFastUnavailable(state, message.errorMessage ?? '', modelKey)) {
-        hooks.onUnavailable?.(modelKey, ctx);
+      const errorMessage = message.errorMessage ?? '';
+      if (provider) {
+        // Check transient 429/529/overload before permanent refusals so temporary
+        // capacity errors cool down instead of disabling Fast for the whole session.
+        const until = noteFastError(state, errorMessage, Date.now(), waitMs, status);
+        if (until !== undefined) {
+          retryStandard = true;
+          hooks.onCooldown?.(until, ctx);
+          return;
+        }
+        if (noteFastUnavailable(state, errorMessage, modelKey)) {
+          hooks.onUnavailable?.(modelKey, ctx);
+        }
         return;
       }
-      const until = noteFastError(state, message.errorMessage ?? '', Date.now(), waitMs);
-      if (until !== undefined) {
-        retryStandard = true;
-        hooks.onCooldown?.(until, ctx);
+      if (googleTier) {
+        if (googleTier === 'priority') {
+          const until = noteGoogleTierError(state, errorMessage, Date.now(), waitMs, status);
+          if (until !== undefined) {
+            retryStandard = true;
+            hooks.onGoogleCooldown?.(until, ctx);
+            return;
+          }
+        }
+        if (noteGoogleTierUnavailable(state, errorMessage, modelKey, googleTier)) {
+          hooks.onGoogleUnavailable?.(modelKey, googleTier, ctx);
+        }
       }
       return;
     }
@@ -193,19 +259,27 @@ export default function fastExtension(pi: ExtensionAPI) {
     cooldownTimer = undefined;
   }
 
-  // Re-arms while the cooldown is extended (e.g. a subagent child hit another 429).
+  function nextCooldownUntil(current: SessionState, now = Date.now()): number | undefined {
+    const active = [current.cooldownUntil, current.googleCooldownUntil].filter(
+      (until): until is number => until !== undefined && until > now,
+    );
+    return active.length > 0 ? Math.min(...active) : undefined;
+  }
+
+  // Re-arms while either cooldown is active or extended (e.g. a subagent child hit another 429).
   function scheduleCooldownEnd(current: SessionState, ctx: ExtensionContext): void {
     clearCooldownTimer();
-    if (current.cooldownUntil === undefined) return;
+    const next = nextCooldownUntil(current);
+    if (next === undefined) return;
     cooldownTimer = setTimeout(
       () => {
         cooldownTimer = undefined;
         if (state !== current) return;
         updateStatus(ctx, current);
-        if (isCoolingDown(current)) scheduleCooldownEnd(current, ctx);
+        if (nextCooldownUntil(current) !== undefined) scheduleCooldownEnd(current, ctx);
       },
       // setTimeout fires at once past 2^31-1 ms, which would re-arm in a tight loop.
-      Math.min(Math.max(0, current.cooldownUntil - Date.now()), 2 ** 31 - 1),
+      Math.min(Math.max(0, next - Date.now()), 2 ** 31 - 1),
     );
     cooldownTimer.unref?.();
   }
@@ -230,7 +304,7 @@ export default function fastExtension(pi: ExtensionAPI) {
       const current = getState(ctx);
       updateStatus(ctx, current);
       // A child may have started the shared cooldown without arming the parent's timer.
-      if (!cooldownTimer && isCoolingDown(current)) scheduleCooldownEnd(current, ctx);
+      if (!cooldownTimer && nextCooldownUntil(current) !== undefined) scheduleCooldownEnd(current, ctx);
     },
     onCooldown: (until, ctx) => {
       const current = getState(ctx);
@@ -248,6 +322,26 @@ export default function fastExtension(pi: ExtensionAPI) {
       if (ctx.hasUI) {
         ctx.ui.notify(
           `Fast mode isn't available for ${modelKey} on your plan; using standard speed for it this session. Send the message again.`,
+          'warning',
+        );
+      }
+    },
+    onGoogleCooldown: (until, ctx) => {
+      const current = getState(ctx);
+      updateStatus(ctx, current);
+      scheduleCooldownEnd(current, ctx);
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `Google priority tier rate limited; using standard tier until ${new Date(until).toLocaleTimeString()}.`,
+          'warning',
+        );
+      }
+    },
+    onGoogleUnavailable: (modelKey, tier, ctx) => {
+      updateStatus(ctx, getState(ctx));
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `Google ${tier} tier was refused for ${modelKey}; using standard tier for it this session.`,
           'warning',
         );
       }
@@ -288,7 +382,7 @@ export default function fastExtension(pi: ExtensionAPI) {
       const currentState = getState(ctx);
       const arg = args.trim().toLowerCase();
       if (arg === '' || arg === 'status') {
-        ctx.ui.notify(getGoogleTierStatus(ctx, currentState.googleTier), 'info');
+        ctx.ui.notify(getGoogleTierStatus(ctx, currentState), 'info');
         return;
       }
       if (!isGoogleTier(arg)) {
@@ -297,7 +391,7 @@ export default function fastExtension(pi: ExtensionAPI) {
       }
       currentState.googleTier = arg;
       updateStatus(ctx, currentState);
-      ctx.ui.notify(getGoogleTierStatus(ctx, currentState.googleTier), 'info');
+      ctx.ui.notify(getGoogleTierStatus(ctx, currentState), 'info');
     },
   });
 }

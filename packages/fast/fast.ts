@@ -41,10 +41,10 @@ function isAnthropicFastModel(id: string): boolean {
 
 function isCodexFastModel(id: string): boolean {
   // GPT-5.5 was retired for ChatGPT sign-in; mini models do not expose Codex Fast.
-  if (id === 'gpt-5.5' || /-mini(?:$|-)/i.test(id)) return false;
+  if (/-mini(?:$|-)/i.test(id)) return false;
   const version = parseMajorMinor(id, /^gpt-(\d+)(?:\.(\d+))?(?:$|-)/);
   if (!version) return false;
-  return version[0] >= 6 || (version[0] === 5 && version[1] >= 4);
+  return version[0] >= 6 || (version[0] === 5 && version[1] >= 4 && version[1] !== 5);
 }
 
 type SelectedModel = NonNullable<ExtensionContext['model']>;
@@ -64,6 +64,10 @@ export interface FastState {
   unavailable?: Set<string>;
   /** Session Google request tier override or configured default. */
   googleTier?: GoogleTier;
+  /** Epoch ms until which Google priority requests fall back to standard after a rate limit. */
+  googleCooldownUntil?: number;
+  /** `provider/model:tier` keys refused by Google this session. */
+  googleUnavailable?: Set<string>;
 }
 
 export interface FastEligibility {
@@ -176,13 +180,29 @@ export function isGoogleTierEligible(model: ExtensionContext['model']): boolean 
   return !!model && GOOGLE_TIER_PROVIDERS.has(model.provider) && GOOGLE_TIER_APIS.has(model.api);
 }
 
+export function isGoogleCoolingDown(state: FastState, now = Date.now()): boolean {
+  return state.googleCooldownUntil !== undefined && now < state.googleCooldownUntil;
+}
+
+export function isGoogleTierUnavailable(state: FastState, modelKey: string, tier: GoogleTier): boolean {
+  return state.googleUnavailable?.has(`${modelKey}:${tier}`) ?? false;
+}
+
 export function injectGoogleTierPayload(
   payload: unknown,
   model: SelectedModel,
   tier: GoogleTier | undefined,
+  state?: FastState,
+  now = Date.now(),
 ): PayloadRecord | undefined {
   if (!tier || !isGoogleTierEligible(model) || !isPayloadRecord(payload)) return undefined;
   if (typeof payload.model === 'string' && payload.model.split('/').at(-1) !== model.id) return undefined;
+  const modelKey = `${model.provider}/${model.id}`;
+  if (state && tier !== 'standard') {
+    if (isGoogleTierUnavailable(state, modelKey, tier)) return undefined;
+    // Never silently upgrade half-price Flex to Standard on capacity limits; only cool down Priority.
+    if (tier === 'priority' && isGoogleCoolingDown(state, now)) return undefined;
+  }
 
   if (model.api === 'google-interactions') {
     if ('service_tier' in payload) return undefined;
@@ -205,8 +225,9 @@ export function isCoolingDown(state: FastState, now = Date.now()): boolean {
  * Returns true when the error was that refusal.
  */
 export function noteFastUnavailable(state: FastState, errorMessage: string, modelKey: string): boolean {
+  if (/temporar(?:y|ily)/i.test(errorMessage)) return false;
   if (
-    !/mode isn't available for the selected model|service_tier_not_allowed|fast mode.*not (?:available|supported)/i.test(
+    !/mode isn't available for the selected model|service_tier_not_allowed|fast mode.*not (?:available|supported) (?:for|on|in)\b/i.test(
       errorMessage,
     )
   )
@@ -217,6 +238,27 @@ export function noteFastUnavailable(state: FastState, errorMessage: string, mode
 
 export function isFastUnavailable(state: FastState, modelKey: string): boolean {
   return state.unavailable?.has(modelKey) ?? false;
+}
+
+/**
+ * Record a Google request tier that the provider rejected as invalid or
+ * unsupported for a model/account. Returns true when the error was that refusal.
+ */
+export function noteGoogleTierUnavailable(
+  state: FastState,
+  errorMessage: string,
+  modelKey: string,
+  tier: GoogleTier,
+): boolean {
+  if (tier === 'standard' || /temporar(?:y|ily)/i.test(errorMessage)) return false;
+  const mentionsTier = /service_?tier|serviceTier/i.test(errorMessage);
+  const isRejection =
+    /service_tier_not_allowed/i.test(errorMessage) ||
+    (mentionsTier &&
+      /not (?:available|supported|allowed|enabled)|unsupported|invalid|unknown|unrecognized/i.test(errorMessage));
+  if (!isRejection) return false;
+  (state.googleUnavailable ??= new Set()).add(`${modelKey}:${tier}`);
+  return true;
 }
 
 /**
@@ -234,13 +276,21 @@ export function retryAfterMs(headers: Record<string, string>, now = Date.now()):
   return Number.isFinite(delay) && delay > 0 ? delay : undefined;
 }
 
+function isRateLimitOrOverloadError(errorMessage: string, status?: number): boolean {
+  if (status === 429 || status === 529) return true;
+  return /^(429|529)\b|\((429|529)\)|rate_limit_error|rate_limit_exceeded|overloaded_error|RESOURCE_EXHAUSTED/i.test(
+    errorMessage.trim(),
+  );
+}
+
 /**
  * Start a standard-speed cooldown after a Fast-mode request is rate limited or
- * over capacity. Provider SDK errors read like `429 {"type":"error",...}`. The
- * cooldown lasts `waitMs` (the failed response's retry-after) when known, else a
- * fixed minute: pi before 1.6.1, WebSocket transports and errors inside a started
- * stream report no failed response. A longer cooldown already running (e.g. from a
- * subagent child) is kept.
+ * over capacity. Provider SDK errors read like `429 {"type":"error",...}` or
+ * `cloudflare-ai-gateway API error (429): ...`. The cooldown lasts `waitMs`
+ * (the failed response's retry-after) when known, else a fixed minute: pi
+ * before 1.6.1, WebSocket transports and errors inside a started stream report
+ * no failed response. A longer cooldown already running (e.g. from a subagent
+ * child) is kept.
  * Returns the cooldown end, or undefined when the error is something else.
  */
 export function noteFastError(
@@ -248,10 +298,28 @@ export function noteFastError(
   errorMessage: string,
   now = Date.now(),
   waitMs: number = DEFAULT_COOLDOWN_MS,
+  status?: number,
 ): number | undefined {
-  if (!/^(429|529)\b|rate_limit_error|overloaded_error/i.test(errorMessage.trim())) return undefined;
+  if (!isRateLimitOrOverloadError(errorMessage, status)) return undefined;
   state.cooldownUntil = Math.max(state.cooldownUntil ?? 0, now + waitMs);
   return state.cooldownUntil;
+}
+
+/**
+ * Start a standard-tier cooldown after a Google Priority request is rate
+ * limited or over capacity. Flex is intentionally not cooled down to Standard
+ * so capacity errors never silently upgrade half-price traffic to paid Standard.
+ */
+export function noteGoogleTierError(
+  state: FastState,
+  errorMessage: string,
+  now = Date.now(),
+  waitMs: number = DEFAULT_COOLDOWN_MS,
+  status?: number,
+): number | undefined {
+  if (!isRateLimitOrOverloadError(errorMessage, status)) return undefined;
+  state.googleCooldownUntil = Math.max(state.googleCooldownUntil ?? 0, now + waitMs);
+  return state.googleCooldownUntil;
 }
 
 type Cost = { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };

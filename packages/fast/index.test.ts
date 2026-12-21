@@ -227,6 +227,215 @@ describe('/google-tier command', () => {
       config: { serviceTier: 'standard' },
     });
   });
+
+  it('falls back to standard on Google tier refusal while keeping other tiers selectable', async () => {
+    const neon = { provider: 'cloudflare-google', id: 'gemini-4-neon', api: 'google-generative-ai' };
+    const statuses: (string | undefined)[] = [];
+    const notes: string[] = [];
+    const neonCtx = {
+      ...ctx,
+      model: neon,
+      hasUI: true,
+      ui: {
+        notify: (text: string) => notes.push(text),
+        setStatus: (_id: string, text?: string) => statuses.push(text),
+      },
+    };
+    const pi = fakePi();
+    fastExtension(pi.api);
+    pi.emit('session_start', {}, neonCtx);
+    await pi.commands.get('google-tier')!.handler('priority', neonCtx);
+
+    expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+      model: neon.id,
+      config: { serviceTier: 'priority' },
+    });
+    pi.emit(
+      'message_end',
+      {
+        message: {
+          role: 'assistant',
+          provider: neon.provider,
+          model: neon.id,
+          stopReason: 'error',
+          errorMessage: '400 INVALID_ARGUMENT: serviceTier priority is not supported for this model',
+        },
+      },
+      neonCtx,
+    );
+
+    expect(statuses.at(-1)).toBeUndefined();
+    expect(notes.at(-1)).toContain('priority');
+    expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toBeUndefined();
+
+    // Switching to flex is still allowed for the same model.
+    await pi.commands.get('google-tier')!.handler('flex', neonCtx);
+    expect(statuses.at(-1)).toBe('google:flex');
+    expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+      model: neon.id,
+      config: { serviceTier: 'flex' },
+    });
+  });
+
+  it('cools down Google priority on 429 and never upgrades flex to standard on 429', async () => {
+    vi.useFakeTimers();
+    try {
+      const neon = { provider: 'cloudflare-google', id: 'gemini-4-neon', api: 'google-generative-ai' };
+      const statuses: (string | undefined)[] = [];
+      const neonCtx = {
+        ...ctx,
+        model: neon,
+        hasUI: true,
+        ui: { notify() {}, setStatus: (_id: string, text?: string) => statuses.push(text) },
+      };
+      const pi = fakePi();
+      fastExtension(pi.api);
+      pi.emit('session_start', {}, neonCtx);
+
+      // Priority 429 falls back to standard during cooldown, then recovers.
+      await pi.commands.get('google-tier')!.handler('priority', neonCtx);
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'priority' },
+      });
+      pi.emit(
+        'after_provider_response',
+        { type: 'after_provider_response', status: 429, headers: { 'retry-after': '5' } },
+        neonCtx,
+      );
+      pi.emit(
+        'message_end',
+        {
+          message: {
+            role: 'assistant',
+            provider: neon.provider,
+            model: neon.id,
+            stopReason: 'error',
+            errorMessage: 'cloudflare-google API error (429): RESOURCE_EXHAUSTED',
+          },
+        },
+        neonCtx,
+      );
+      expect(statuses.at(-1)).toBe('google:priority (cooldown)');
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toBeUndefined();
+
+      vi.advanceTimersByTime(5_000);
+      expect(statuses.at(-1)).toBe('google:priority');
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'priority' },
+      });
+
+      // Flex 429 keeps flex instead of silently upgrading to paid standard.
+      await pi.commands.get('google-tier')!.handler('flex', neonCtx);
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'flex' },
+      });
+      pi.emit(
+        'after_provider_response',
+        { type: 'after_provider_response', status: 429, headers: { 'retry-after': '5' } },
+        neonCtx,
+      );
+      pi.emit(
+        'message_end',
+        {
+          message: {
+            role: 'assistant',
+            provider: neon.provider,
+            model: neon.id,
+            stopReason: 'error',
+            errorMessage: '429 RESOURCE_EXHAUSTED',
+          },
+        },
+        neonCtx,
+      );
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'flex' },
+      });
+      pi.emit('session_shutdown', {}, neonCtx);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('Gateway 429 and temporary capacity cooldown', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('drops Cloudflare AI Gateway prefixed 429 retries to standard speed and recovers after retry-after', async () => {
+    vi.useFakeTimers();
+    const gwAstra = { provider: 'cloudflare-ai-gateway', id: 'gpt-6.3-astra', api: 'openai-responses' };
+    const gwCtx = { ...ctx, model: gwAstra };
+    const pi = fakePi();
+    fastExtension(pi.api);
+    pi.emit('session_start', {}, gwCtx);
+    await pi.commands.get('fast')!.handler('', gwCtx);
+
+    const request = () => pi.emit('before_provider_request', { payload: { model: gwAstra.id } }, gwCtx);
+    expect(request()).toEqual({ model: gwAstra.id, service_tier: 'priority' });
+
+    pi.emit(
+      'after_provider_response',
+      { type: 'after_provider_response', status: 429, headers: { 'retry-after': '8' } },
+      gwCtx,
+    );
+    pi.emit(
+      'message_end',
+      {
+        message: {
+          role: 'assistant',
+          provider: gwAstra.provider,
+          model: gwAstra.id,
+          stopReason: 'error',
+          errorMessage:
+            'cloudflare-ai-gateway API error (429): {"error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}',
+        },
+      },
+      gwCtx,
+    );
+
+    vi.advanceTimersByTime(7_999);
+    expect(request()).toBeUndefined();
+    vi.advanceTimersByTime(1);
+    expect(request()).toEqual({ model: gwAstra.id, service_tier: 'priority' });
+    pi.emit('session_shutdown', {}, gwCtx);
+  });
+
+  it('cools down and recovers after a temporary 529 Fast availability error instead of disabling Fast permanently', async () => {
+    vi.useFakeTimers();
+    const pi = fakePi();
+    fastExtension(pi.api);
+    pi.emit('session_start', {}, ctx);
+    await pi.commands.get('fast')!.handler('', ctx);
+    const request = () => pi.emit('before_provider_request', { payload: { model: model.id } }, ctx);
+
+    expect(request()).toEqual({ model: model.id, speed: 'fast' });
+    pi.emit(
+      'after_provider_response',
+      { type: 'after_provider_response', status: 529, headers: { 'retry-after': '5' } },
+      ctx,
+    );
+    pi.emit(
+      'message_end',
+      {
+        message: {
+          role: 'assistant',
+          provider: model.provider,
+          model: model.id,
+          stopReason: 'error',
+          errorMessage: '529 Fast mode is temporarily not available',
+        },
+      },
+      ctx,
+    );
+
+    expect(request()).toBeUndefined();
+    vi.advanceTimersByTime(5_000);
+    expect(request()).toEqual({ model: model.id, speed: 'fast' });
+    pi.emit('session_shutdown', {}, ctx);
+  });
 });
 
 describe('cooldown footer', () => {

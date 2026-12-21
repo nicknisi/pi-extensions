@@ -90,9 +90,12 @@ describe('getFastEligibility', () => {
     );
   });
 
-  it('rejects GPT-5.5, which Codex retired for ChatGPT sign-in', () => {
-    expect(getFastEligibility(model('openai-codex', 'gpt-5.5', 'openai-codex-responses'), true).eligible).toBe(false);
-  });
+  it.each(['gpt-5.5', 'gpt-5.5-pro', 'gpt-5.5-codex'])(
+    'rejects GPT-5.5 family variant %s, which Codex retired for ChatGPT sign-in',
+    (id) => {
+      expect(getFastEligibility(model('openai-codex', id, 'openai-codex-responses'), true).eligible).toBe(false);
+    },
+  );
 
   it('rejects unsupported APIs and model IDs', () => {
     expect(getFastEligibility(model('anthropic', 'claude-opus-5', 'openai-responses'), false).eligible).toBe(false);
@@ -201,6 +204,7 @@ describe('rate-limit cooldown', () => {
   it.each([
     '429 {"type":"error","error":{"type":"rate_limit_error","message":"Fast mode rate limit"}}',
     '529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+    'cloudflare-ai-gateway API error (429): {"error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}',
   ])('falls back to standard speed after %s', (message) => {
     const selected = model('anthropic', 'claude-opus-5-5', 'anthropic-messages');
     const eligibility = getFastEligibility(selected, false);
@@ -212,6 +216,20 @@ describe('rate-limit cooldown', () => {
     expect(
       injectFastPayload({ model: selected.id }, selected, eligibility, current, 1_000 + DEFAULT_COOLDOWN_MS),
     ).toEqual({ model: selected.id, speed: 'fast' });
+  });
+
+  it('triggers cooldown from HTTP 429/529 status even when the error message has a custom provider prefix', () => {
+    const current = state();
+    expect(noteFastError(current, 'gateway throttled request', 1_000, 5_000, 429)).toBe(6_000);
+    expect(noteFastError(current, 'upstream busy', 1_000, 9_000, 529)).toBe(10_000);
+  });
+
+  it('does not permanently disable Fast on temporary capacity messages', () => {
+    const current = state();
+    expect(
+      noteFastUnavailable(current, '529 Fast mode is temporarily not available', 'anthropic/claude-opus-5-6'),
+    ).toBe(false);
+    expect(current.unavailable).toBeUndefined();
   });
 
   it('stops requesting Fast for a model the plan refuses, and only that model', () => {
