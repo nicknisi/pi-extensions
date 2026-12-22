@@ -306,6 +306,29 @@ describe('tool_result hook', () => {
     expect(bash?.content[0]!.text).toBe('pw: h******');
   });
 
+  it('matches parent-relative rules (../secrets/**) for grep and legacy @-prefixed reads', async () => {
+    const workDir = join(dir, 'work');
+    mkdirSync(workDir, { recursive: true });
+    try {
+      writeConfig({ patterns: [{ filePattern: '../secrets/**', cloakPattern: 'hunter2' }] });
+      const onToolResult = await loadExtension();
+
+      const grep = await onToolResult(
+        result('grep', 'app.env:1: pw: hunter2', { pattern: 'hunter2', path: '../secrets' }),
+        { cwd: workDir },
+      );
+      expect(grep?.content[0]!.text).toBe('app.env:1: pw: h******');
+
+      hostVersion = '1.8.0';
+      const legacyRead = await onToolResult(result('read', 'pw: hunter2', { path: '@../secrets/key' }), {
+        cwd: workDir,
+      });
+      expect(legacyRead?.content[0]!.text).toBe('pw: h******');
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
   it('fails closed when the config file exists but cannot be parsed', async () => {
     writeConfig('{ not json');
     const onToolResult = await loadExtension();
@@ -360,6 +383,22 @@ describe('cloakText', () => {
   it('keeps per-line ^/$ anchoring and CRLF line endings', () => {
     const state = loadState(writeConfig({ patterns: [envRule] }));
     expect(cloakText('# c\r\nA=1\r\nB=22\r\n', '.env', dir, state)).toBe('# c\r\nA=*\r\nB=**\r\n');
+  });
+
+  it('applies active Pi host read-path normalization for direct cloakText callers', () => {
+    const state = loadState(
+      writeConfig({
+        patterns: [
+          { filePattern: 'secrets/**', cloakPattern: 'hunter2' },
+          { filePattern: '@secrets/**', cloakPattern: 'topsecret' },
+        ],
+      }),
+    );
+    hostVersion = '1.11.0';
+    expect(cloakText('pw: hunter2 / topsecret', '@secrets/key', dir, state)).toBe('pw: hunter2 / t********');
+
+    hostVersion = '1.8.0';
+    expect(cloakText('pw: hunter2 / topsecret', '@secrets/key', dir, state)).toBe('pw: h****** / topsecret');
   });
 
   it('with tryAllPatterns=false, stops at the first changing pattern per line', () => {

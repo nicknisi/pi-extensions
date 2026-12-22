@@ -219,7 +219,8 @@ export function loadState(configPath: string = DEFAULT_CONFIG_PATH): RuntimeStat
 function getPathCandidates(rawPath: string, cwd: string): string[] {
   const cleanPath = normalizePath(rawPath);
   const absolutePath = normalizePath(resolve(cwd, expandHome(rawPath)));
-  // cwd-relative form, so `config/secrets.json` also matches `/abs/cwd/config/secrets.json` and `./config/secrets.json`.
+  // cwd-relative form (including `../` for sibling dirs), so `config/secrets.json` and `../secrets/**`
+  // match resolved absolute paths as well as `./`-prefixed inputs.
   const relativePath = normalizeSlashes(relative(cwd, absolutePath));
   const candidates = [
     cleanPath,
@@ -228,7 +229,7 @@ function getPathCandidates(rawPath: string, cwd: string): string[] {
     basename(cleanPath),
     basename(absolutePath),
   ];
-  if (relativePath && !relativePath.startsWith('..') && !isAbsolute(relativePath)) candidates.push(relativePath);
+  if (relativePath && !isAbsolute(relativePath)) candidates.push(relativePath);
 
   return Array.from(new Set(candidates));
 }
@@ -378,12 +379,7 @@ function applyPatterns(
   return { text: updated, changed };
 }
 
-/**
- * Cloak `rawText` with the rules that are `global` or whose file glob matches one of `rawPaths`:
- * the read path, the files a bash command names, or grep's path and glob. `extraSources` adds paths resolved
- * against their own cwd (e.g. the command that produced a saved shell-output file).
- */
-export function cloakText(
+function cloakResolvedText(
   rawText: string,
   rawPaths: string | string[],
   cwd: string,
@@ -413,6 +409,23 @@ export function cloakText(
   return changed ? updated : rawText;
 }
 
+/**
+ * Cloak `rawText` with the rules that are `global` or whose file glob matches one of `rawPaths`:
+ * resolved using the active Pi host's read-path semantics. `extraSources` adds paths resolved
+ * against their own cwd (e.g. the command that produced a saved shell-output file).
+ */
+export function cloakText(
+  rawText: string,
+  rawPaths: string | string[],
+  cwd: string,
+  state: RuntimeState,
+  extraSources: PathSource[] = [],
+): string {
+  const list = typeof rawPaths === 'string' ? [rawPaths] : rawPaths;
+  const normalized = list.map((p) => resolvePiReadPath(p, cwd, VERSION));
+  return cloakResolvedText(rawText, normalized, cwd, state, extraSources);
+}
+
 // pi's grep tool prints `<path>:<n>: <text>` for matches and `<path>-<n>- <text>` for context lines.
 const GREP_LINE = /^(.*?)(?::\d+: |-\d+- )/;
 
@@ -437,7 +450,7 @@ export function cloakGrepText(
   for (let index = 0; index < lines.length;) {
     const linePath = GREP_LINE.exec(lines[index]!)?.[1];
     if (!linePath) {
-      out.push(cloakText(lines[index]!, inputPaths, cwd, state, extraSources));
+      out.push(cloakResolvedText(lines[index]!, inputPaths, cwd, state, extraSources));
       index++;
       continue;
     }
@@ -452,7 +465,7 @@ export function cloakGrepText(
     }
 
     const paths = [...inputPaths, linePath, join(searchPath ?? '.', linePath)];
-    const masked = cloakText(bodies.join('\n'), paths, cwd, state, extraSources).split('\n');
+    const masked = cloakResolvedText(bodies.join('\n'), paths, cwd, state, extraSources).split('\n');
     if (masked.length === prefixes.length) {
       out.push(...masked.map((body, i) => prefixes[i] + body));
     } else {
@@ -556,7 +569,7 @@ export default function (pi: ExtensionAPI) {
       const cloakedText =
         event.toolName === 'grep'
           ? cloakGrepText(part.text, rawPaths, searchPath, ctx.cwd, state, extraSources)
-          : cloakText(part.text, rawPaths, ctx.cwd, state, extraSources);
+          : cloakResolvedText(part.text, rawPaths, ctx.cwd, state, extraSources);
       if (cloakedText === part.text) {
         return part;
       }
