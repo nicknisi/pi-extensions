@@ -254,3 +254,17 @@ it('does not touch the expansion state of print, JSON, and RPC runtimes', () => 
     expect(ctx.ui.setToolsExpanded).not.toHaveBeenCalled();
   }
 });
+
+it('reuses expanded Frame lines across unchanged renders and drops them on invalidate', () => {
+  install();
+  const component = row('bash', createBashToolDefinition(process.cwd()));
+  component.updateResult(result);
+  component.setExpanded(true);
+  const first = component.render(80);
+  const second = component.render(80);
+  expect(second).toBe(first);
+  component.invalidate();
+  const afterInvalidate = component.render(80);
+  expect(afterInvalidate).not.toBe(first);
+  expect(afterInvalidate).toEqual(first);
+});

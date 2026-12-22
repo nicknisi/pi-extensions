@@ -193,6 +193,13 @@ describe('tool_result hook', () => {
       await onToolResult(result('read', 'pw: hunter2', { path: join(dir, 'other/config/secrets.json') }), { cwd: dir }),
     ).toBeUndefined();
   });
+  it('keeps a leading @ on read paths so @-prefixed rules match', async () => {
+    writeConfig({ patterns: [{ filePattern: '@secrets/**', cloakPattern: 'hunter2' }] });
+    const onToolResult = await loadExtension();
+    const read = await onToolResult(result('read', 'pw: hunter2', { path: '@secrets/.env' }), { cwd: dir });
+    expect(read?.content[0]!.text).toBe('pw: h******');
+    expect(await onToolResult(result('read', 'pw: hunter2', { path: 'secrets/.env' }), { cwd: dir })).toBeUndefined();
+  });
 
   it('fails closed when the config file exists but cannot be parsed', async () => {
     writeConfig('{ not json');

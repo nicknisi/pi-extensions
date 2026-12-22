@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
@@ -40,22 +40,34 @@ describe('buildSkillPrompt', () => {
 });
 
 describe('normalizeReadPath', () => {
-  it('strips @ and expands ~', () => {
-    expect(normalizeReadPath('@/nonexistent/a', '/cwd')).toBe('/nonexistent/a');
+  it('keeps leading @ literal and expands ~', () => {
+    expect(normalizeReadPath('@scope/SKILL.md', '/nonexistent-cwd')).toBe('/nonexistent-cwd/@scope/SKILL.md');
     expect(normalizeReadPath('~/nonexistent-dyn/a', '/cwd')).toBe(join(homedir(), 'nonexistent-dyn/a'));
     expect(normalizeReadPath('rel/a', '/nonexistent-cwd')).toBe('/nonexistent-cwd/rel/a');
   });
 
-  it('converts Unicode spaces to ASCII like pi read tool', () => {
-    expect(normalizeReadPath('/nonexistent\u00A0dir/a\u3000b', '/cwd')).toBe('/nonexistent dir/a b');
+  it('keeps Unicode spaces as written when the file exists or nothing matches, falling back to plain spaces only on ENOENT', () => {
+    expect(normalizeReadPath('/nonexistent\u00A0dir/a\u3000b', '/cwd')).toBe('/nonexistent\u00A0dir/a\u3000b');
+
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dyn-')));
+    const unicodeSkill = join(dir, 'a\u3000b', 'SKILL.md');
+    const plainSkill = join(dir, 'a b', 'SKILL.md');
+    mkdirSync(join(dir, 'a\u3000b'), { recursive: true });
+    mkdirSync(join(dir, 'a b'), { recursive: true });
+    writeFileSync(unicodeSkill, '');
+    writeFileSync(plainSkill, '');
+    // Existing as-written entry wins over plain-space variant.
+    expect(normalizeReadPath(unicodeSkill, '/')).toBe(unicodeSkill);
   });
 
-  it('does not let a Unicode-space lookalike match a registered skill path', () => {
+  it('does not let a Unicode-space lookalike match a registered skill path when read falls back to plain spaces', () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dyn-')));
     const registered = join(dir, 'a\u00A0b', 'SKILL.md');
     const lookalike = join(dir, 'a b', 'SKILL.md');
+    mkdirSync(join(dir, 'a b'), { recursive: true });
+    writeFileSync(lookalike, '');
     const allow = registeredSkillPaths(fakePi([registered]).pi);
-    // The read tool opens `a b/SKILL.md` for this input, which is not registered.
+    // `a\u00A0b/SKILL.md` is absent, so read falls back to existing `a b/SKILL.md`, which is not registered.
     expect(normalizeReadPath(registered, '/')).toBe(lookalike);
     expect(allow.has(normalizeReadPath(registered, '/'))).toBe(false);
   });

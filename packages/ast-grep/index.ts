@@ -81,7 +81,7 @@ async function run(
   if (rewrite && (typeof params.path !== 'string' || !params.path.trim())) {
     throw new Error('ast_rewrite requires an explicit file path.');
   }
-  const path = resolve(cwd, (params.path ?? '.').replace(/^@/, ''));
+  const path = resolve(cwd, params.path ?? '.');
   const execute = async () => {
     signal?.throwIfAborted();
     const info = rewrite

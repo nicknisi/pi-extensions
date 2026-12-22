@@ -35,6 +35,7 @@ afterEach(() => {
 
 describe('resolveClassifierSpecs', () => {
   it('expands preset names, explicit specs, and mixed arrays while deduplicating', () => {
+    expect(resolveClassifierSpecs('clef-2')).toEqual([...CLASSIFIER_PRESETS['clef-2']]);
     expect(resolveClassifierSpecs('clef')).toEqual([...CLASSIFIER_PRESETS.clef]);
     expect(resolveClassifierSpecs(' clef-flash ')).toEqual([...CLASSIFIER_PRESETS['clef-flash']]);
     expect(resolveClassifierSpecs(['clef', 'openrouter/cloudflare/clef', 'jev'])).toEqual([

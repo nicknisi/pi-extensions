@@ -32,7 +32,7 @@
 
 import { stripFrontmatter, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { exec as execCb } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,8 +96,9 @@ function canonical(path: string): string {
   }
 }
 
-// Replicated from pi 1.5.2 utils/paths.js + core/tools/path-utils.js (not exported).
+// Replicated from pi 1.11.0 utils/paths.js + core/tools/path-utils.js (not exported).
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+const NARROW_NO_BREAK_SPACE = '\u202F';
 
 function normalizeWindowsShellPath(filePath: string): string {
   if (!filePath.startsWith('/') || filePath.startsWith('//') || filePath.includes('\\')) return filePath;
@@ -106,12 +107,8 @@ function normalizeWindowsShellPath(filePath: string): string {
   return `${match[1]!.toUpperCase()}:\\${match[2]?.replaceAll('/', '\\') ?? ''}`;
 }
 
-function piNormalizePath(input: string, readTool: boolean): string {
+function piNormalizePath(input: string): string {
   let p = input;
-  if (readTool) {
-    p = p.replace(UNICODE_SPACES, ' ');
-    if (p.startsWith('@')) p = p.slice(1);
-  }
   if (process.platform === 'win32') p = normalizeWindowsShellPath(p);
   if (p === '~') return homedir();
   if (p.startsWith('~/') || (process.platform === 'win32' && p.startsWith('~\\'))) return join(homedir(), p.slice(2));
@@ -119,23 +116,76 @@ function piNormalizePath(input: string, readTool: boolean): string {
   return p;
 }
 
-/** Mirror of pi's resolveReadPath: the file the read tool actually opens. */
-function piResolveReadPath(path: string, cwd: string): string {
-  const p = piNormalizePath(path, true);
-  const resolved = isAbsolute(p) ? resolve(p) : resolve(piNormalizePath(cwd, false), p);
-  if (existsSync(resolved)) return resolved;
-  const curly = (s: string) => s.replace(/'/g, '\u2019');
-  const nfd = resolved.normalize('NFD');
-  for (const variant of [resolved.replace(/ (AM|PM)\./gi, '\u202F$1.'), nfd, curly(resolved), curly(nfd)]) {
-    if (variant !== resolved && existsSync(variant)) return variant;
+function variants(filePath: string): string[] {
+  const decomposed = filePath.normalize('NFD');
+  return [
+    filePath,
+    filePath.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`),
+    decomposed,
+    filePath.replace(/'/g, '\u2019'),
+    decomposed.replace(/'/g, '\u2019'),
+  ];
+}
+
+function forms(filePath: string): string[] {
+  return [...variants(filePath), ...variants(filePath.replace(UNICODE_SPACES, ' '))];
+}
+
+function urlForms(href: string): string[] {
+  let url: URL;
+  let names: string[][];
+  try {
+    url = new URL(href);
+    names = url.pathname.split('/').map((name) => forms(decodeURIComponent(name)));
+  } catch {
+    return [];
   }
-  return resolved;
+  const changed = new Set<string>();
+  const formCount = names[0]?.length ?? 0;
+  for (let form = 1; form < formCount; form++) {
+    if (names.every((name) => name[form] === name[0])) continue;
+    const varied = new URL(url);
+    varied.pathname = names.map((name) => encodeURIComponent(name[form]!).replace(/%3A/gi, ':')).join('/');
+    changed.add(varied.href);
+  }
+  return [...changed];
+}
+
+function spellings(filePath: string): string[] {
+  return filePath.startsWith('file://') ? [filePath, ...urlForms(filePath)] : forms(filePath);
+}
+
+function resolveToCwd(filePath: string, cwd: string): string {
+  const p = piNormalizePath(filePath);
+  return isAbsolute(p) ? resolve(p) : resolve(piNormalizePath(cwd), p);
+}
+
+/** Mirror of pi 1.11's resolveReadPath: the file the read tool actually opens. */
+function piResolveReadPath(filePath: string, cwd: string): string {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const spelling of spellings(filePath)) {
+    const absolutePath = resolveToCwd(spelling, cwd);
+    if (!seen.has(absolutePath)) {
+      seen.add(absolutePath);
+      candidates.push(absolutePath);
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      lstatSync(candidate);
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return candidate;
+    }
+  }
+  return candidates[0]!;
 }
 
 /**
- * Resolve a read-tool path exactly as pi's read tool does (Unicode spaces →
- * ASCII, strip `@`, expand `~`, macOS filename variants), then canonicalize
- * symlinks, so the allowlist checks the file that was actually read.
+ * Resolve a read-tool path as pi 1.11's read tool does (keep leading `@` and
+ * try the spelling as written before macOS and plain-space fallbacks, expand
+ * `~`), then canonicalize symlinks, so the allowlist checks the file actually read.
  */
 export function normalizeReadPath(path: string, cwd: string): string {
   return canonical(piResolveReadPath(path, cwd));

@@ -91,10 +91,6 @@ function normalizePath(value: string): string {
   return normalizeSlashes(expandHome(value.trim()));
 }
 
-function stripLeadingAt(value: string): string {
-  return value.startsWith('@') ? value.slice(1) : value;
-}
-
 function stripLeadingDotSlash(value: string): string {
   return value.replace(/^(?:\.\/)+/, '');
 }
@@ -220,8 +216,8 @@ export function loadState(configPath: string = DEFAULT_CONFIG_PATH): RuntimeStat
 }
 
 function getPathCandidates(rawPath: string, cwd: string): string[] {
-  const cleanPath = normalizePath(stripLeadingAt(rawPath));
-  const absolutePath = normalizePath(resolve(cwd, expandHome(stripLeadingAt(rawPath))));
+  const cleanPath = normalizePath(rawPath);
+  const absolutePath = normalizePath(resolve(cwd, expandHome(rawPath.trim())));
   // cwd-relative form, so `config/secrets.json` also matches `/abs/cwd/config/secrets.json` and `./config/secrets.json`.
   const relativePath = normalizeSlashes(relative(cwd, absolutePath));
   const candidates = [
@@ -474,7 +470,7 @@ export default function (pi: ExtensionAPI) {
   // selected rules for it, so a later read of that file is cloaked the same way. Keyed by absolute path.
   const fullOutputSources = new Map<string, PathSource[]>();
   const fullOutputSourcesFor = (paths: string[], cwd: string): PathSource[] =>
-    paths.flatMap((path) => fullOutputSources.get(resolve(cwd, expandHome(stripLeadingAt(path)))) ?? []);
+    paths.flatMap((path) => fullOutputSources.get(resolve(cwd, expandHome(path.trim()))) ?? []);
 
   const reloadConfig = () => {
     state = loadState();

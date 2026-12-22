@@ -329,6 +329,8 @@ export interface SubagentRuntime {
   listRuns(): RunRecord[];
   /** Currently executing (not queued) spawns. */
   activeCount(): number;
+  /** Dispose any self-created fallback ModelRuntime (pi >= 1.11). Never touches a borrowed parent runtime. */
+  dispose?: () => Promise<void>;
 }
 
 // ── Internals ──────────────────────────────────────────────────────────────
@@ -730,6 +732,14 @@ export async function parentModelRuntime(registry: ModelRegistry): Promise<Model
     else if (config) child.registerProvider(id, config);
   }
   return child;
+}
+
+async function disposeModelRuntime(runtime: ModelRuntime | undefined): Promise<void> {
+  try {
+    await (runtime as { dispose?: () => Promise<void> } | undefined)?.dispose?.();
+  } catch {
+    // best-effort teardown
+  }
 }
 
 function mergeExtensionPaths(hostPaths: readonly string[], spawnPaths?: readonly string[]): string[] {
@@ -1234,8 +1244,17 @@ export function createSubagentRuntime(options: {
     let sessionManager: SessionManager;
     let session: Awaited<ReturnType<PiSdk['createAgentSession']>>['session'];
     let inExtensionSetup = false;
+    let ownedRuntime: ModelRuntime | undefined;
+    const disposeOwnedRuntime = async () => {
+      const toDispose = ownedRuntime;
+      ownedRuntime = undefined;
+      await disposeModelRuntime(toDispose);
+    };
     try {
       const runtime = parent ? await parentModelRuntime(parent.modelRegistry) : await modelRuntime();
+      if (parent && runtime !== (parent.modelRegistry as unknown as { runtime?: unknown }).runtime) {
+        ownedRuntime = runtime;
+      }
 
       let model: ReturnType<PiSdk['resolveCliModel']>['model'];
       let thinkingLevel = opts.thinkingLevel;
@@ -1244,6 +1263,7 @@ export function createSubagentRuntime(options: {
         if (resolved.error || !resolved.model) {
           const error = resolved.error ?? `Unknown model: ${opts.model}`;
           cleanupFailedSetup(error);
+          await disposeOwnedRuntime();
           return fail(runId, 'crashed', error, startedAt);
         }
         model = resolved.model;
@@ -1260,11 +1280,13 @@ export function createSubagentRuntime(options: {
       const hostResolved = await resolveExtensionSpecs(sdk, hostExtensionPaths, hostCwd, agentDir, settingsManager);
       if (hostResolved.error) {
         cleanupFailedSetup(hostResolved.error, { preserveInterrupted: true });
+        await disposeOwnedRuntime();
         return fail(runId, 'crashed', hostResolved.error, startedAt);
       }
       const spawnResolved = await resolveExtensionSpecs(sdk, opts.extensionPaths ?? [], cwd, agentDir, settingsManager);
       if (spawnResolved.error) {
         cleanupFailedSetup(spawnResolved.error, { preserveInterrupted: true });
+        await disposeOwnedRuntime();
         return fail(runId, 'crashed', spawnResolved.error, startedAt);
       }
       const extensionPaths = mergeExtensionPaths(hostResolved.paths, spawnResolved.paths);
@@ -1293,6 +1315,7 @@ export function createSubagentRuntime(options: {
       );
       if (loadError) {
         cleanupFailedSetup(loadError, { preserveInterrupted: true });
+        await disposeOwnedRuntime();
         return fail(runId, 'crashed', loadError, startedAt);
       }
       inExtensionSetup = false;
@@ -1364,6 +1387,7 @@ export function createSubagentRuntime(options: {
         } else {
           const error = 'fork requested but no parent session is available';
           cleanupFailedSetup(error);
+          await disposeOwnedRuntime();
           return fail(runId, 'crashed', error, startedAt);
         }
       } else if (opts.parentSession !== undefined) {
@@ -1390,6 +1414,7 @@ export function createSubagentRuntime(options: {
       // spawn() never rejects: a setup throw settles as a typed crash.
       const error = err instanceof Error ? err.message : String(err);
       cleanupFailedSetup(error, { preserveInterrupted: inExtensionSetup });
+      await disposeOwnedRuntime();
       return fail(runId, 'crashed', error, startedAt);
     }
 
@@ -1553,6 +1578,7 @@ export function createSubagentRuntime(options: {
     const stateError = childSessionError(session);
     unsubscribe();
     session.dispose();
+    await disposeOwnedRuntime();
     // If a forked child never prompted (e.g. aborted before prompt()), drop the
     // untouched fork file so neither cancels nor pre-prompt interrupts leave an
     // unused copy of the parent (an interrupted run restarts from opts.prompt instead).
@@ -1686,5 +1712,12 @@ export function createSubagentRuntime(options: {
     resumeDetached,
     listRuns: () => runs.map((r) => ({ ...r })),
     activeCount: () => active,
+    async dispose() {
+      const pending = modelRuntimePromise;
+      modelRuntimePromise = undefined;
+      if (!pending) return;
+      const runtime = await pending.catch(() => undefined);
+      await disposeModelRuntime(runtime);
+    },
   };
 }

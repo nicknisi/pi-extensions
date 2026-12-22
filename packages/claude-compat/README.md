@@ -57,7 +57,7 @@ When a registered skill's `SKILL.md` contains dynamic-command placeholders, the 
 
 ### Security boundary
 
-Commands run **only** for `SKILL.md` files pi registered as skills in the current session. The read path is normalized like pi's read tool (leading `@` stripped, `~` expanded, resolved against the project cwd) and both sides are compared by `realpath`, so symlinked aliases match. Reading any other `SKILL.md` — e.g. from a freshly cloned untrusted repo — never executes anything; the extension posts a `warning` notification (`Skipped !\`cmd\` expansion in unregistered …`) and passes the result through unchanged.
+Commands run **only** for `SKILL.md` files pi registered as skills in the current session. The read path is normalized like pi's read tool (leading `@` kept literal, `~` expanded, path tried as written before macOS and plain-space fallbacks, resolved against the project cwd) and both sides are compared by `realpath`, so symlinked aliases match. Reading any other `SKILL.md` — e.g. from a freshly cloned untrusted repo — never executes anything; the extension posts a `warning` notification (`Skipped !\`cmd\` expansion in unregistered …`) and passes the result through unchanged.
 
 ### Placeholder syntax
 

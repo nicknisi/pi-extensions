@@ -83,6 +83,7 @@ class Line implements Component {
 
 /** Pi's default tool shell (outcome background, outputPad, one blank line above and below), for one slot. */
 class Frame extends Box {
+  private frameCache: { width: number; innerLines: readonly string[]; bottom: boolean; lines: string[] } | undefined;
   constructor(
     readonly inner: Component,
     private readonly paint: (text: string) => string,
@@ -94,8 +95,20 @@ class Frame extends Box {
     this.addChild(inner);
   }
   override render(width: number): string[] {
+    const innerLines = super.render(width);
+    const showBottom = this.bottom();
+    const cached = this.frameCache;
+    if (cached && cached.width === width && cached.innerLines === innerLines && cached.bottom === showBottom) {
+      return cached.lines;
+    }
     const blank = this.paint(' '.repeat(Math.max(0, width)));
-    return [...(this.top ? [blank] : []), ...super.render(width), ...(this.bottom() ? [blank] : [])];
+    const lines = [...(this.top ? [blank] : []), ...innerLines, ...(showBottom ? [blank] : [])];
+    this.frameCache = { width, innerLines, bottom: showBottom, lines };
+    return lines;
+  }
+  override invalidate(): void {
+    this.frameCache = undefined;
+    super.invalidate();
   }
   override handleMouse(event: Parameters<Box['handleMouse']>[0]) {
     if (!this.top) return super.handleMouse(event);

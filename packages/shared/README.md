@@ -207,7 +207,7 @@ const p = model
 
 Optional classifier calls that degrade instead of failing. `findClassifier` returns the first `provider/model-id` in the list that is an available classifier with credentials, or `undefined`. That covers no match, no credentials, a failed lookup, and a pi without classifier support. `classifyBool` returns the probability for one yes/no question, or `undefined` on an error result or a throw.
 
-`CLASSIFIER_PRESETS` maps preset names (`jev`, `clef`, `clef-flash`, `clef-omni`) to ordered provider/model-id lists; `DEFAULT_CLASSIFIERS` aliases `CLASSIFIER_PRESETS.jev`. `resolveClassifierSpecs` expands a preset name or an array of presets and `provider/model-id` strings (deduplicated; `[]` disables classifiers; returns `undefined` on any invalid entry). `loadClassifierConfig(agentDir?)` reads `~/.pi/agent/configs/classifier.json` (`{ "preset": "clef" }` and/or `{ "models": [...] }`, where `models` takes precedence) and falls back to `DEFAULT_CLASSIFIERS` when missing or invalid. Used by `heads-up` (check gate), `answer` (footer hint), and `session-name` (auto-rename).
+`CLASSIFIER_PRESETS` maps preset names (`jev`, `clef-2`, `clef`, `clef-flash`, `clef-omni`) to ordered provider/model-id lists; `DEFAULT_CLASSIFIERS` aliases `CLASSIFIER_PRESETS.jev`. `resolveClassifierSpecs` expands a preset name or an array of presets and `provider/model-id` strings (deduplicated; `[]` disables classifiers; returns `undefined` on any invalid entry). `loadClassifierConfig(agentDir?)` reads `~/.pi/agent/configs/classifier.json` (`{ "preset": "clef" }` and/or `{ "models": [...] }`, where `models` takes precedence) and falls back to `DEFAULT_CLASSIFIERS` when missing or invalid. Used by `heads-up` (check gate), `answer` (footer hint), and `session-name` (auto-rename).
 
 ## Configuration
 
@@ -219,7 +219,7 @@ Optional shared classifier config at `~/.pi/agent/configs/classifier.json` (read
 }
 ```
 
-Accepts `"preset"` (`"jev"`, `"clef"`, `"clef-flash"`, `"clef-omni"`) or `"models"` (a preset name, or an array of preset names and `provider/model-id` strings; `[]` disables classifiers globally; `"models"` takes precedence over `"preset"`). Per-extension config fields (`hintModels`, `gateModels`, `renameModels`) override it when set.
+Accepts `"preset"` (`"jev"`, `"clef-2"`, `"clef"`, `"clef-flash"`, `"clef-omni"`) or `"models"` (a preset name, or an array of preset names and `provider/model-id` strings; `[]` disables classifiers globally; `"models"` takes precedence over `"preset"`). Per-extension config fields (`hintModels`, `gateModels`, `renameModels`) override it when set.
 
 Environment variables read at call time:
 

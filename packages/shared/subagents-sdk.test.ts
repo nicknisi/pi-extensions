@@ -48,4 +48,53 @@ describe('pi SDK binding', () => {
     expect(result).toMatchObject({ ok: false, kind: 'crashed', error: 'bound sdk used' });
     expect(resolveCliModel).toHaveBeenCalledOnce();
   });
+
+  it('disposes self-created fallback ModelRuntimes without touching a borrowed parent runtime', async () => {
+    const parentDispose = vi.fn(async () => {});
+    const fallbackDispose = vi.fn(async () => {});
+    const parentlessDispose = vi.fn(async () => {});
+    let created = 0;
+    bindPiSdk({
+      SessionManager: { inMemory: () => ({}) },
+      ModelRuntime: {
+        create: async () => ({
+          registerNativeProvider: () => {},
+          registerProvider: () => {},
+          dispose: created++ === 0 ? fallbackDispose : parentlessDispose,
+        }),
+      },
+      resolveCliModel: () => ({ error: 'stop after acquire' }),
+    } as unknown as PiSdk);
+
+    // 1. Borrowed parent runtime must NOT be disposed.
+    const borrowed = { streamSimple: () => {}, getModel: () => {}, dispose: parentDispose };
+    await createSubagentRuntime({
+      namespace: 'sdk-borrowed',
+      artifactsDir,
+      parent: () => ({ modelRegistry: { runtime: borrowed } as never, model: undefined }),
+    }).spawn({ prompt: 'hi', model: 'any/model' });
+    expect(parentDispose).not.toHaveBeenCalled();
+
+    // 2. Fallback replay runtime (when private `.runtime` is missing) IS disposed.
+    await createSubagentRuntime({
+      namespace: 'sdk-fallback',
+      artifactsDir,
+      parent: () => ({
+        modelRegistry: {
+          getRegisteredProviderIds: () => [],
+          getRegisteredNativeProvider: () => undefined,
+          getRegisteredProviderConfig: () => undefined,
+        } as never,
+        model: undefined,
+      }),
+    }).spawn({ prompt: 'hi', model: 'any/model' });
+    expect(fallbackDispose).toHaveBeenCalledOnce();
+
+    // 3. Parentless cached runtime IS disposed via runtime.dispose().
+    const rt = createSubagentRuntime({ namespace: 'sdk-parentless', artifactsDir });
+    await rt.spawn({ prompt: 'hi', model: 'any/model' });
+    expect(parentlessDispose).not.toHaveBeenCalled();
+    await rt.dispose?.();
+    expect(parentlessDispose).toHaveBeenCalledOnce();
+  });
 });
