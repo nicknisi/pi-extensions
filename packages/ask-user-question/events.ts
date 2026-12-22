@@ -1,13 +1,13 @@
 /**
- * Public event contract for @juicesharp/rpiv-ask-user-question.
+ * Public event contract for @nicknisi/pi-ask-user-question.
  *
- * STABILITY POLICY — applies to every event in the `rpiv:*` namespace.
+ * STABILITY POLICY — applies to every event in the `ask-user-question:*` namespace.
  *
  *   1. Channel names are immutable. Once shipped, never rename.
  *   2. Payload changes are append-only. Listeners MUST tolerate unknown
  *      fields. New fields ship as optional (`?:`).
  *   3. Breaking changes (rename, retype, remove a field; change emission
- *      semantics) require a NEW channel, e.g. `rpiv:ask-user:prompt.v2`,
+ *      semantics) require a NEW channel, e.g. `ask-user-question:prompt.v2`,
  *      with dual-emit during a deprecation window.
  *   4. No `version` field inside payloads. Version via channel name only.
  *   5. Payloads must be JSON-safe: primitives, arrays, plain objects.
@@ -15,11 +15,11 @@
  *      serialization when listeners forward them across process or
  *      network boundaries.
  *
- * Naming: `rpiv:<package-or-tool>:<phase>`, lowercase, hyphen-separated.
- * Aligns with Pi's `"my-extension:status"` example and UniPi's `unipi:*`.
+ * Naming: `ask-user-question:<phase>`, lowercase, hyphen-separated.
+ * Aligns with Pi's `"my-extension:status"` example.
  */
 
-export const ASK_USER_PROMPT_EVENT = 'rpiv:ask-user:prompt' as const;
+export const ASK_USER_PROMPT_EVENT = 'ask-user-question:prompt' as const;
 
 export interface AskUserPromptEventPayload {
   questions: ReadonlyArray<AskUserPromptQuestion>;
@@ -35,7 +35,7 @@ export interface AskUserPromptEventPayload {
  * RPC dialog walker). Cleared with `{ active: false }` in `finally` so listeners
  * can distinguish blocked-on-human from working.
  */
-export const ASK_USER_BLOCKED_EVENT = 'rpiv:ask-user:blocked' as const;
+export const ASK_USER_BLOCKED_EVENT = 'ask-user-question:blocked' as const;
 
 export interface AskUserBlockedEventPayload {
   /** True while input is awaited; false when the wait ends (answer, cancel, or error). */
@@ -87,7 +87,7 @@ export interface AskUserPromptOption {
  * Every attempt gets one verdict on `ASK_USER_ANSWER_RESULT_EVENT`; this payload
  * carries no callback because payloads must survive JSON serialization.
  */
-export const ASK_USER_ANSWER_EVENT = 'rpiv:ask-user:answer' as const;
+export const ASK_USER_ANSWER_EVENT = 'ask-user-question:answer' as const;
 
 export interface AskUserAnswerEventPayload {
   /** The questionnaire to answer — `toolCallId` from its prompt event. */
@@ -119,7 +119,7 @@ export interface AskUserAnswerEntry {
 }
 
 /** Verdict for an `ASK_USER_ANSWER_EVENT`. One per attempt, accepted or not. */
-export const ASK_USER_ANSWER_RESULT_EVENT = 'rpiv:ask-user:answer-result' as const;
+export const ASK_USER_ANSWER_RESULT_EVENT = 'ask-user-question:answer-result' as const;
 
 /**
  * Why an answer was refused — branch on this, not on `reason`:

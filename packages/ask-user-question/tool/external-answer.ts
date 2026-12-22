@@ -16,7 +16,7 @@ function noteOf(v: string | undefined): string | undefined {
 }
 
 /**
- * Turn an inbound `rpiv:ask-user:answer` payload (`AskUserAnswerEventPayload`, still
+ * Turn an inbound `ask-user-question:answer` payload (`AskUserAnswerEventPayload`, still
  * untrusted) into the `QuestionnaireResult` the dialog would have produced. Pure of
  * `(questions, payload)`. Answers are shaped as the reducer shapes them — preview
  * attached to a picked single-select option, multi-select labels in authored order
