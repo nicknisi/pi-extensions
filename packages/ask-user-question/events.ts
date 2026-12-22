@@ -3,6 +3,9 @@
  *
  * STABILITY POLICY — applies to every event in the `ask-user-question:*` namespace.
  *
+ * The namespace itself replaced the upstream fork's in one breaking release, on
+ * purpose without dual-emit. The rules below apply from that release on.
+ *
  *   1. Channel names are immutable. Once shipped, never rename.
  *   2. Payload changes are append-only. Listeners MUST tolerate unknown
  *      fields. New fields ship as optional (`?:`).
