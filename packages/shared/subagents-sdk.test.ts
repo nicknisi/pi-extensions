@@ -62,25 +62,27 @@ describe('pi SDK binding', () => {
     const fallbackDispose = vi.fn(async () => {});
     const parentlessDispose = vi.fn(async () => {});
     let created = 0;
+    const createRuntime = vi.fn(async () => ({
+      registerNativeProvider: () => {},
+      registerProvider: () => {},
+      dispose: created++ === 0 ? fallbackDispose : parentlessDispose,
+    }));
+    const resolveCliModel = vi.fn(() => ({ error: 'stop after acquire' }));
     bindPiSdk({
       SessionManager: { inMemory: () => ({}) },
-      ModelRuntime: {
-        create: async () => ({
-          registerNativeProvider: () => {},
-          registerProvider: () => {},
-          dispose: created++ === 0 ? fallbackDispose : parentlessDispose,
-        }),
-      },
-      resolveCliModel: () => ({ error: 'stop after acquire' }),
+      ModelRuntime: { create: createRuntime },
+      resolveCliModel,
     } as unknown as PiSdk);
 
-    // 1. Borrowed parent runtime must NOT be disposed.
+    // 1. Borrowed parent runtime is passed to resolveCliModel and must NOT be disposed.
     const borrowed = { streamSimple: () => {}, getModel: () => {}, dispose: parentDispose };
     await createSubagentRuntime({
       namespace: 'sdk-borrowed',
       artifactsDir,
       parent: () => ({ modelRegistry: { runtime: borrowed } as never, model: undefined }),
     }).spawn({ prompt: 'hi', model: 'any/model' });
+    expect(resolveCliModel).toHaveBeenCalledWith({ cliModel: 'any/model', modelRuntime: borrowed });
+    expect(createRuntime).not.toHaveBeenCalled();
     expect(parentDispose).not.toHaveBeenCalled();
 
     // 2. Fallback replay runtime (when private `.runtime` is missing) IS disposed.
@@ -266,5 +268,38 @@ describe('pi SDK binding', () => {
     expect(createRuntime).toHaveBeenCalledOnce();
     expect(dispose).toHaveBeenCalledOnce();
     expect(disposedDone).toBe(true);
+  });
+
+  it('releases cached runtime ownership if post-setup teardown throws so dispose() does not wedge', async () => {
+    const dispose = vi.fn(async () => {});
+    bindPiSdk({
+      getAgentDir: () => artifactsDir,
+      SettingsManager: { inMemory: () => ({}) },
+      DefaultResourceLoader: class {
+        async reload() {}
+        getExtensions() {
+          return undefined;
+        }
+      },
+      SessionManager: { inMemory: () => ({ getSessionFile: () => undefined }) },
+      ModelRuntime: { create: async () => ({ dispose }) },
+      createAgentSession: async () => ({
+        session: {
+          agent: { state: {} },
+          messages: [],
+          subscribe: () => {
+            throw new Error('subscribe boom');
+          },
+          prompt: async () => {},
+          abort: async () => {},
+          dispose: () => {},
+        },
+      }),
+    } as unknown as PiSdk);
+
+    const rt = createSubagentRuntime({ namespace: 'sdk-teardown-throw', artifactsDir });
+    await expect(rt.spawn({ prompt: 'boom' })).rejects.toThrow('subscribe boom');
+    await rt.dispose!();
+    expect(dispose).toHaveBeenCalledOnce();
   });
 });

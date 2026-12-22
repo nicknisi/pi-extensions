@@ -1039,6 +1039,9 @@ export function createSubagentRuntime(options: {
 
   async function spawnChild(runId: string, opts: SpawnOptions, resumed?: RunRecord): Promise<SpawnResult> {
     const startedAt = Date.now();
+    if (disposed && !options.parent) {
+      return fail(runId, 'crashed', 'Subagent runtime is disposed', startedAt);
+    }
     const { paths: hostExtensionPaths, error: hostExtensionError } = resolveHostExtensionPaths();
     // On resume, fail before clearing `interrupted` on disk so reopening once
     // the guardrail is available can still resume the run.
@@ -1127,9 +1130,22 @@ export function createSubagentRuntime(options: {
 
     await acquire();
     await globalSlots.acquire(globalLimit);
-    record.status = 'running';
-    persist(record);
     try {
+      if (disposed && !options.parent) {
+        const result = fail(runId, 'crashed', 'Subagent runtime is disposed', startedAt);
+        if (resumed) {
+          record.status = 'aborted';
+          record.interrupted = true;
+          record.endedAt = Date.now();
+          record.error = result.error;
+          persist(record);
+        } else {
+          failRun(record, result);
+        }
+        return result;
+      }
+      record.status = 'running';
+      persist(record);
       return await runChild(runId, opts, startedAt, record, resumed !== undefined, hostExtensionPaths, forkSnapshot);
     } finally {
       release();
@@ -1281,462 +1297,466 @@ export function createSubagentRuntime(options: {
       await disposeModelRuntime(toDispose);
     };
     try {
-      const runtime = parent ? await parentModelRuntime(parent.modelRegistry) : await acquireCachedRuntime();
-      if (!parent) {
-        usingCachedRuntime = true;
-      } else if (runtime !== (parent.modelRegistry as unknown as { runtime?: unknown }).runtime) {
-        ownedRuntime = runtime;
-      }
-
-      let model: ReturnType<PiSdk['resolveCliModel']>['model'];
-      let thinkingLevel = opts.thinkingLevel;
-      if (opts.model !== undefined) {
-        const resolved = sdk.resolveCliModel({ cliModel: opts.model, modelRuntime: runtime });
-        if (resolved.error || !resolved.model) {
-          const error = resolved.error ?? `Unknown model: ${opts.model}`;
-          cleanupFailedSetup(error);
-          await disposeOwnedRuntime();
-          return fail(runId, 'crashed', error, startedAt);
+      try {
+        const runtime = parent ? await parentModelRuntime(parent.modelRegistry) : await acquireCachedRuntime();
+        if (!parent) {
+          usingCachedRuntime = true;
+        } else if (runtime !== (parent.modelRegistry as unknown as { runtime?: unknown }).runtime) {
+          ownedRuntime = runtime;
         }
-        model = resolved.model;
-        thinkingLevel ??= resolved.thinkingLevel;
-      } else if (parent?.model) {
-        model = parent.model;
-        // Pin it: a resumed run continues on this model, not whatever the parent uses by then.
-        if (record.resume) record.resume.model = `${model.provider}/${model.id}`;
-      }
 
-      const agentDir = sdk.getAgentDir();
-      const settingsManager = sdk.SettingsManager.inMemory();
-      inExtensionSetup = true;
-      const hostResolved = await resolveExtensionSpecs(sdk, hostExtensionPaths, hostCwd, agentDir, settingsManager);
-      if (hostResolved.error) {
-        cleanupFailedSetup(hostResolved.error, { preserveInterrupted: true });
-        await disposeOwnedRuntime();
-        return fail(runId, 'crashed', hostResolved.error, startedAt);
-      }
-      const spawnResolved = await resolveExtensionSpecs(sdk, opts.extensionPaths ?? [], cwd, agentDir, settingsManager);
-      if (spawnResolved.error) {
-        cleanupFailedSetup(spawnResolved.error, { preserveInterrupted: true });
-        await disposeOwnedRuntime();
-        return fail(runId, 'crashed', spawnResolved.error, startedAt);
-      }
-      const extensionPaths = mergeExtensionPaths(hostResolved.paths, spawnResolved.paths);
-      const loader = new sdk.DefaultResourceLoader({
-        cwd,
-        agentDir,
-        settingsManager,
-        noExtensions: true,
-        noSkills: true,
-        noPromptTemplates: true,
-        noThemes: true,
-        noContextFiles: !opts.includeContextFiles,
-        additionalExtensionPaths: extensionPaths,
-        extensionFactories: [...childExtensions()].map(([name, factory]) => ({ name, factory, hidden: true })),
-        additionalSkillPaths: opts.skillPaths ?? [],
-        ...(opts.systemPrompt !== undefined && opts.replaceSystemPrompt ? { systemPrompt: opts.systemPrompt } : {}),
-        appendSystemPrompt: [
-          ...(opts.systemPrompt !== undefined && !opts.replaceSystemPrompt ? [opts.systemPrompt] : []),
-          ...(opts.outputSchema ? [schemaInstructions(opts.outputSchema)] : []),
-        ],
-      });
-      await loader.reload();
-      const loadError = extensionLoadError(
-        typeof loader.getExtensions === 'function' ? loader.getExtensions() : undefined,
-        extensionPaths,
-      );
-      if (loadError) {
-        cleanupFailedSetup(loadError, { preserveInterrupted: true });
-        await disposeOwnedRuntime();
-        return fail(runId, 'crashed', loadError, startedAt);
-      }
-      inExtensionSetup = false;
+        let model: ReturnType<PiSdk['resolveCliModel']>['model'];
+        let thinkingLevel = opts.thinkingLevel;
+        if (opts.model !== undefined) {
+          const resolved = sdk.resolveCliModel({ cliModel: opts.model, modelRuntime: runtime });
+          if (resolved.error || !resolved.model) {
+            const error = resolved.error ?? `Unknown model: ${opts.model}`;
+            cleanupFailedSetup(error);
+            return fail(runId, 'crashed', error, startedAt);
+          }
+          model = resolved.model;
+          thinkingLevel ??= resolved.thinkingLevel;
+        } else if (parent?.model) {
+          model = parent.model;
+          // Pin it: a resumed run continues on this model, not whatever the parent uses by then.
+          if (record.resume) record.resume.model = `${model.provider}/${model.id}`;
+        }
 
-      // Create the child sessionManager last so model/extension failures never write a forked file.
-      if (resumeFile) {
-        sessionManager = sdk.SessionManager.open(resumeFile);
-      } else if (opts.fork) {
-        if (opts.parentSession !== undefined && fs.existsSync(opts.parentSession)) {
-          const sessionsDir = subagentsDir('sessions');
-          const forkId = randomUUID();
-          try {
-            sessionManager = sdk.SessionManager.forkFrom(opts.parentSession, cwd, sessionsDir, { id: forkId });
-            createdForkFile = sessionManager.getSessionFile();
-          } catch (err) {
-            // forkFrom creates its destination before copying entries and leaves partial
-            // files on disk if a write fails; remove any matching _<forkId>.jsonl file.
-            try {
-              const dir = sessionsDir ?? sdk.SessionManager.create(cwd).getSessionDir();
-              for (const entry of fs.readdirSync(dir)) {
-                if (entry.endsWith(`_${forkId}.jsonl`)) {
-                  fs.rmSync(path.join(dir, entry), { force: true });
-                }
-              }
-            } catch {
-              // best-effort
-            }
-            throw err;
-          }
-          const leafId = forkSnapshot !== undefined ? forkSnapshot.leafId : parent?.sessionManager?.getLeafId();
-          if (leafId === null) {
-            sessionManager.resetLeaf();
-          } else if (leafId && sessionManager.getLeafId() !== leafId && sessionManager.getEntry(leafId)) {
-            sessionManager.branch(leafId);
-          }
-        } else if (forkSnapshot !== undefined || parent?.sessionManager) {
-          const branch = forkSnapshot ? forkSnapshot.entries : parent!.sessionManager!.getBranch();
-          if (opts.parentSession !== undefined) {
+        const agentDir = sdk.getAgentDir();
+        const settingsManager = sdk.SettingsManager.inMemory();
+        inExtensionSetup = true;
+        const hostResolved = await resolveExtensionSpecs(sdk, hostExtensionPaths, hostCwd, agentDir, settingsManager);
+        if (hostResolved.error) {
+          cleanupFailedSetup(hostResolved.error, { preserveInterrupted: true });
+          return fail(runId, 'crashed', hostResolved.error, startedAt);
+        }
+        const spawnResolved = await resolveExtensionSpecs(
+          sdk,
+          opts.extensionPaths ?? [],
+          cwd,
+          agentDir,
+          settingsManager,
+        );
+        if (spawnResolved.error) {
+          cleanupFailedSetup(spawnResolved.error, { preserveInterrupted: true });
+          return fail(runId, 'crashed', spawnResolved.error, startedAt);
+        }
+        const extensionPaths = mergeExtensionPaths(hostResolved.paths, spawnResolved.paths);
+        const loader = new sdk.DefaultResourceLoader({
+          cwd,
+          agentDir,
+          settingsManager,
+          noExtensions: true,
+          noSkills: true,
+          noPromptTemplates: true,
+          noThemes: true,
+          noContextFiles: !opts.includeContextFiles,
+          additionalExtensionPaths: extensionPaths,
+          extensionFactories: [...childExtensions()].map(([name, factory]) => ({ name, factory, hidden: true })),
+          additionalSkillPaths: opts.skillPaths ?? [],
+          ...(opts.systemPrompt !== undefined && opts.replaceSystemPrompt ? { systemPrompt: opts.systemPrompt } : {}),
+          appendSystemPrompt: [
+            ...(opts.systemPrompt !== undefined && !opts.replaceSystemPrompt ? [opts.systemPrompt] : []),
+            ...(opts.outputSchema ? [schemaInstructions(opts.outputSchema)] : []),
+          ],
+        });
+        await loader.reload();
+        const loadError = extensionLoadError(
+          typeof loader.getExtensions === 'function' ? loader.getExtensions() : undefined,
+          extensionPaths,
+        );
+        if (loadError) {
+          cleanupFailedSetup(loadError, { preserveInterrupted: true });
+          return fail(runId, 'crashed', loadError, startedAt);
+        }
+        inExtensionSetup = false;
+
+        // Create the child sessionManager last so model/extension failures never write a forked file.
+        if (resumeFile) {
+          sessionManager = sdk.SessionManager.open(resumeFile);
+        } else if (opts.fork) {
+          if (opts.parentSession !== undefined && fs.existsSync(opts.parentSession)) {
             const sessionsDir = subagentsDir('sessions');
-            const seed = sdk.SessionManager.create(cwd, sessionsDir, {
-              parentSession: path.resolve(opts.parentSession),
-            });
-            if (branch.length === 0) {
-              sessionManager = seed;
-            } else {
-              const dest = seed.getSessionFile();
-              const header = seed.getHeader();
-              if (!dest || !header) throw new Error('SessionManager.create did not initialize a persisted session');
-              const tmp = `${dest}.${randomUUID()}.tmp`;
-              const lines = `${[header, ...branch].map((e) => JSON.stringify(e)).join('\n')}\n`;
-              fs.mkdirSync(path.dirname(dest), { recursive: true });
+            const forkId = randomUUID();
+            try {
+              sessionManager = sdk.SessionManager.forkFrom(opts.parentSession, cwd, sessionsDir, { id: forkId });
+              createdForkFile = sessionManager.getSessionFile();
+            } catch (err) {
+              // forkFrom creates its destination before copying entries and leaves partial
+              // files on disk if a write fails; remove any matching _<forkId>.jsonl file.
               try {
-                fs.writeFileSync(tmp, lines, { flag: 'wx' });
-                fs.renameSync(tmp, dest);
-              } catch (err) {
-                try {
-                  fs.rmSync(tmp, { force: true });
-                } catch {
-                  // best-effort
+                const dir = sessionsDir ?? sdk.SessionManager.create(cwd).getSessionDir();
+                for (const entry of fs.readdirSync(dir)) {
+                  if (entry.endsWith(`_${forkId}.jsonl`)) {
+                    fs.rmSync(path.join(dir, entry), { force: true });
+                  }
                 }
-                throw err;
+              } catch {
+                // best-effort
               }
-              createdForkFile = dest;
-              sessionManager = sdk.SessionManager.open(dest, sessionsDir);
+              throw err;
+            }
+            const leafId = forkSnapshot !== undefined ? forkSnapshot.leafId : parent?.sessionManager?.getLeafId();
+            if (leafId === null) {
+              sessionManager.resetLeaf();
+            } else if (leafId && sessionManager.getLeafId() !== leafId && sessionManager.getEntry(leafId)) {
+              sessionManager.branch(leafId);
+            }
+          } else if (forkSnapshot !== undefined || parent?.sessionManager) {
+            const branch = forkSnapshot ? forkSnapshot.entries : parent!.sessionManager!.getBranch();
+            if (opts.parentSession !== undefined) {
+              const sessionsDir = subagentsDir('sessions');
+              const seed = sdk.SessionManager.create(cwd, sessionsDir, {
+                parentSession: path.resolve(opts.parentSession),
+              });
+              if (branch.length === 0) {
+                sessionManager = seed;
+              } else {
+                const dest = seed.getSessionFile();
+                const header = seed.getHeader();
+                if (!dest || !header) throw new Error('SessionManager.create did not initialize a persisted session');
+                const tmp = `${dest}.${randomUUID()}.tmp`;
+                const lines = `${[header, ...branch].map((e) => JSON.stringify(e)).join('\n')}\n`;
+                fs.mkdirSync(path.dirname(dest), { recursive: true });
+                try {
+                  fs.writeFileSync(tmp, lines, { flag: 'wx' });
+                  fs.renameSync(tmp, dest);
+                } catch (err) {
+                  try {
+                    fs.rmSync(tmp, { force: true });
+                  } catch {
+                    // best-effort
+                  }
+                  throw err;
+                }
+                createdForkFile = dest;
+                sessionManager = sdk.SessionManager.open(dest, sessionsDir);
+              }
+            } else {
+              sessionManager = sdk.SessionManager.inMemory(cwd, undefined, [...branch]);
             }
           } else {
-            sessionManager = sdk.SessionManager.inMemory(cwd, undefined, [...branch]);
+            const error = 'fork requested but no parent session is available';
+            cleanupFailedSetup(error);
+            return fail(runId, 'crashed', error, startedAt);
           }
+        } else if (opts.parentSession !== undefined) {
+          sessionManager = sdk.SessionManager.create(cwd, subagentsDir('sessions'), {
+            parentSession: opts.parentSession,
+          });
         } else {
-          const error = 'fork requested but no parent session is available';
-          cleanupFailedSetup(error);
-          await disposeOwnedRuntime();
-          return fail(runId, 'crashed', error, startedAt);
+          sessionManager = sdk.SessionManager.inMemory(cwd);
         }
-      } else if (opts.parentSession !== undefined) {
-        sessionManager = sdk.SessionManager.create(cwd, subagentsDir('sessions'), {
-          parentSession: opts.parentSession,
-        });
-      } else {
-        sessionManager = sdk.SessionManager.inMemory(cwd);
+
+        ({ session } = await sdk.createAgentSession({
+          cwd,
+          agentDir,
+          modelRuntime: runtime,
+          ...(model !== undefined ? { model } : {}),
+          ...(thinkingLevel !== undefined ? { thinkingLevel: thinkingLevel as never } : {}),
+          ...(tools !== undefined ? { tools } : {}),
+          customTools,
+          resourceLoader: loader,
+          sessionManager,
+          settingsManager,
+        }));
+      } catch (err) {
+        // spawn() never rejects: a setup throw settles as a typed crash.
+        const error = err instanceof Error ? err.message : String(err);
+        cleanupFailedSetup(error, { preserveInterrupted: inExtensionSetup || (!parent && disposed) });
+        return fail(runId, 'crashed', error, startedAt);
       }
 
-      ({ session } = await sdk.createAgentSession({
-        cwd,
-        agentDir,
-        modelRuntime: runtime,
-        ...(model !== undefined ? { model } : {}),
-        ...(thinkingLevel !== undefined ? { thinkingLevel: thinkingLevel as never } : {}),
-        ...(tools !== undefined ? { tools } : {}),
-        customTools,
-        resourceLoader: loader,
-        sessionManager,
-        settingsManager,
-      }));
-    } catch (err) {
-      // spawn() never rejects: a setup throw settles as a typed crash.
-      const error = err instanceof Error ? err.message : String(err);
-      cleanupFailedSetup(error, { preserveInterrupted: inExtensionSetup });
-      await disposeOwnedRuntime();
-      return fail(runId, 'crashed', error, startedAt);
-    }
-
-    let abortReason: string | undefined;
-    const abortOnce = (reason: string) => {
-      if (abortReason !== undefined) return;
-      abortReason = reason;
-      void session.abort();
-    };
-    // Host exit (not a cancel) interrupts a durable run: it keeps its worktree and resumes later.
-    let interrupted = false;
-    const onSignalAbort = () => {
-      interrupted = record.resume !== undefined && opts.signal?.reason === HOST_EXIT && abortReason === undefined;
-      abortOnce(interrupted ? INTERRUPTED_ERROR : 'Aborted by caller');
-    };
-    if (opts.signal) {
-      if (opts.signal.aborted) onSignalAbort();
-      else opts.signal.addEventListener('abort', onSignalAbort, { once: true });
-    }
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            abortOnce(`Timed out after ${timeoutMs}ms`);
-          }, timeoutMs)
-        : undefined;
-
-    // Stall watchdog: re-armed on every child event, paused while a tool runs.
-    const stallMs = opts.stallMs ?? 0;
-    let stalled = false;
-    let settled = false;
-    let toolsRunning = 0;
-    let stallTimer: ReturnType<typeof setTimeout> | undefined;
-    const armStall = () => {
-      if (stallMs <= 0 || settled || abortReason !== undefined) return;
-      clearTimeout(stallTimer);
-      stallTimer =
-        toolsRunning > 0
-          ? undefined
-          : setTimeout(() => {
-              // Already aborting for another reason (timeout, caller): not a stall.
-              if (abortReason !== undefined) return;
-              stalled = true;
-              abortOnce(`Stalled: no output for ${stallMs}ms`);
-            }, stallMs);
-    };
-    armStall();
-
-    let turnCount = 0;
-    let toolCallCount = 0;
-    let responseStarted = false;
-    const executedTools = new Set<string>();
-    const transcript: TranscriptEntry[] = [];
-    // Collected from message_end (not sliced from session.messages) so auto-compaction
-    // shrinking session.messages mid-run never drops a forked child's own replies.
-    const ownMessages: any[] = [];
-    const liveUsage: SpawnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-    // From message_end, not session.messages, so a resumed run doesn't count its first attempt again.
-    const modelUsage = new Map<string, UsageRecord>();
-    const usageNote = opts.agent ? `${namespace}: ${opts.agent}` : namespace;
-    const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-      // Typed narrowing: a pi event rename fails the build here instead of
-      // silently disabling budget enforcement.
-      switch (event.type) {
-        case 'turn_start': {
-          turnCount++;
-          transcript.push({ kind: 'turn', label: `turn ${turnCount}` });
-          if (opts.maxTurns !== undefined && turnCount > opts.maxTurns) {
-            abortOnce(`Turn budget exceeded (${opts.maxTurns})`);
-          }
-          break;
-        }
-        case 'tool_execution_end': {
-          toolsRunning = Math.max(0, toolsRunning - 1);
-          break;
-        }
-        case 'tool_execution_start': {
-          toolsRunning++;
-          toolCallCount++;
-          const toolName =
-            typeof (event as { toolName?: unknown }).toolName === 'string'
-              ? ((event as { toolName?: string }).toolName as string)
-              : 'tool';
-          executedTools.add(toolName);
-          transcript.push({ kind: 'tool', label: toolName });
-          if (opts.maxToolCalls !== undefined && toolCallCount > opts.maxToolCalls) {
-            abortOnce(`Tool-call budget exceeded (${opts.maxToolCalls})`);
-          }
-          break;
-        }
-        case 'message_start': {
-          if (event.message.role === 'assistant' && !responseStarted) {
-            responseStarted = true;
-            try {
-              opts.onResponseStart?.();
-            } catch {
-              // Progress observers must never fail the child run.
-            }
-          }
-          break;
-        }
-        case 'message_end': {
-          ownMessages.push(event.message);
-          addMessageUsage(liveUsage, event.message);
-          addModelUsage(modelUsage, 'subagent', usageNote, event.message);
-          if (event.message.role === 'assistant') {
-            record.usage = { ...liveUsage };
-            if (opts.parentSession !== undefined) record.sessionFile ??= sessionManager.getSessionFile();
-            persist(record);
-            try {
-              opts.onUsage?.({ ...liveUsage });
-            } catch {
-              // Progress observers must never fail the child run.
-            }
-          }
-          break;
-        }
+      let abortReason: string | undefined;
+      const abortOnce = (reason: string) => {
+        if (abortReason !== undefined) return;
+        abortReason = reason;
+        void session.abort();
+      };
+      // Host exit (not a cancel) interrupts a durable run: it keeps its worktree and resumes later.
+      let interrupted = false;
+      const onSignalAbort = () => {
+        interrupted = record.resume !== undefined && opts.signal?.reason === HOST_EXIT && abortReason === undefined;
+        abortOnce(interrupted ? INTERRUPTED_ERROR : 'Aborted by caller');
+      };
+      if (opts.signal) {
+        if (opts.signal.aborted) onSignalAbort();
+        else opts.signal.addEventListener('abort', onSignalAbort, { once: true });
       }
-      if (transcript.length > MAX_TRANSCRIPT_ENTRIES) transcript.splice(0, transcript.length - MAX_TRANSCRIPT_ENTRIES);
-      // Mirror onto the record so /fleet can show live activity mid-run
-      // (transcript/usage otherwise only exist after settle).
-      record.transcript = [...transcript];
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              abortOnce(`Timed out after ${timeoutMs}ms`);
+            }, timeoutMs)
+          : undefined;
+
+      // Stall watchdog: re-armed on every child event, paused while a tool runs.
+      const stallMs = opts.stallMs ?? 0;
+      let stalled = false;
+      let settled = false;
+      let toolsRunning = 0;
+      let stallTimer: ReturnType<typeof setTimeout> | undefined;
+      const armStall = () => {
+        if (stallMs <= 0 || settled || abortReason !== undefined) return;
+        clearTimeout(stallTimer);
+        stallTimer =
+          toolsRunning > 0
+            ? undefined
+            : setTimeout(() => {
+                // Already aborting for another reason (timeout, caller): not a stall.
+                if (abortReason !== undefined) return;
+                stalled = true;
+                abortOnce(`Stalled: no output for ${stallMs}ms`);
+              }, stallMs);
+      };
       armStall();
-    });
 
-    let promptError: unknown;
-    let prompted = false;
-    try {
-      // session.abort() is a no-op on an idle session, so a child aborted
-      // before it started (stopped while queued) must not prompt at all.
-      if (abortReason === undefined) {
-        prompted = true;
-        await session.prompt(resumeFile ? RESUME_PROMPT : opts.prompt);
-      }
-      // A non-empty answer that fails the schema gets corrected in-session
-      // (the context is already cached) instead of failing the run outright.
-      for (let attempt = 1; opts.outputSchema && attempt < SCHEMA_ATTEMPTS && abortReason === undefined; attempt++) {
-        const candidateMessages = opts.fork ? ownMessages : (session.messages as readonly any[]);
-        const last = candidateMessages.at(-1);
-        // A provider error or abort isn't a schema problem; don't re-prompt into it.
-        if (childSessionError(session)) break;
-        if (last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted')) break;
-        const text = lastAssistantText(candidateMessages);
-        const problem = text ? schemaProblem(opts.outputSchema, text) : undefined;
-        if (!problem) break;
-        await session.prompt(
-          `Your final message must be only JSON that validates against the required schema. Problem: ${problem}. Reply with only the corrected JSON.`,
-        );
-      }
-    } catch (err) {
-      promptError = err;
-    } finally {
-      if (timer) clearTimeout(timer);
-      settled = true;
-      clearTimeout(stallTimer);
-      opts.signal?.removeEventListener('abort', onSignalAbort);
-    }
+      let turnCount = 0;
+      let toolCallCount = 0;
+      let responseStarted = false;
+      const executedTools = new Set<string>();
+      const transcript: TranscriptEntry[] = [];
+      // Collected from message_end (not sliced from session.messages) so auto-compaction
+      // shrinking session.messages mid-run never drops a forked child's own replies.
+      const ownMessages: any[] = [];
+      const liveUsage: SpawnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+      // From message_end, not session.messages, so a resumed run doesn't count its first attempt again.
+      const modelUsage = new Map<string, UsageRecord>();
+      const usageNote = opts.agent ? `${namespace}: ${opts.agent}` : namespace;
+      const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+        // Typed narrowing: a pi event rename fails the build here instead of
+        // silently disabling budget enforcement.
+        switch (event.type) {
+          case 'turn_start': {
+            turnCount++;
+            transcript.push({ kind: 'turn', label: `turn ${turnCount}` });
+            if (opts.maxTurns !== undefined && turnCount > opts.maxTurns) {
+              abortOnce(`Turn budget exceeded (${opts.maxTurns})`);
+            }
+            break;
+          }
+          case 'tool_execution_end': {
+            toolsRunning = Math.max(0, toolsRunning - 1);
+            break;
+          }
+          case 'tool_execution_start': {
+            toolsRunning++;
+            toolCallCount++;
+            const toolName =
+              typeof (event as { toolName?: unknown }).toolName === 'string'
+                ? ((event as { toolName?: string }).toolName as string)
+                : 'tool';
+            executedTools.add(toolName);
+            transcript.push({ kind: 'tool', label: toolName });
+            if (opts.maxToolCalls !== undefined && toolCallCount > opts.maxToolCalls) {
+              abortOnce(`Tool-call budget exceeded (${opts.maxToolCalls})`);
+            }
+            break;
+          }
+          case 'message_start': {
+            if (event.message.role === 'assistant' && !responseStarted) {
+              responseStarted = true;
+              try {
+                opts.onResponseStart?.();
+              } catch {
+                // Progress observers must never fail the child run.
+              }
+            }
+            break;
+          }
+          case 'message_end': {
+            ownMessages.push(event.message);
+            addMessageUsage(liveUsage, event.message);
+            addModelUsage(modelUsage, 'subagent', usageNote, event.message);
+            if (event.message.role === 'assistant') {
+              record.usage = { ...liveUsage };
+              if (opts.parentSession !== undefined) record.sessionFile ??= sessionManager.getSessionFile();
+              persist(record);
+              try {
+                opts.onUsage?.({ ...liveUsage });
+              } catch {
+                // Progress observers must never fail the child run.
+              }
+            }
+            break;
+          }
+        }
+        if (transcript.length > MAX_TRANSCRIPT_ENTRIES)
+          transcript.splice(0, transcript.length - MAX_TRANSCRIPT_ENTRIES);
+        // Mirror onto the record so /fleet can show live activity mid-run
+        // (transcript/usage otherwise only exist after settle).
+        record.transcript = [...transcript];
+        armStall();
+      });
 
-    const messages = session.messages as readonly any[];
-    const text = lastAssistantText(opts.fork ? ownMessages : messages);
-    const usage = opts.fork ? { ...liveUsage } : sumUsage(messages);
-    const stateError = childSessionError(session);
-    unsubscribe();
-    session.dispose();
-    // If a forked child never prompted (e.g. aborted before prompt()), drop the
-    // untouched fork file so neither cancels nor pre-prompt interrupts leave an
-    // unused copy of the parent (an interrupted run restarts from opts.prompt instead).
-    if (createdForkFile && !prompted) {
+      let promptError: unknown;
+      let prompted = false;
       try {
-        fs.rmSync(createdForkFile, { force: true });
-      } catch {
-        // best-effort
+        // session.abort() is a no-op on an idle session, so a child aborted
+        // before it started (stopped while queued) must not prompt at all.
+        if (abortReason === undefined) {
+          prompted = true;
+          await session.prompt(resumeFile ? RESUME_PROMPT : opts.prompt);
+        }
+        // A non-empty answer that fails the schema gets corrected in-session
+        // (the context is already cached) instead of failing the run outright.
+        for (let attempt = 1; opts.outputSchema && attempt < SCHEMA_ATTEMPTS && abortReason === undefined; attempt++) {
+          const candidateMessages = opts.fork ? ownMessages : (session.messages as readonly any[]);
+          const last = candidateMessages.at(-1);
+          // A provider error or abort isn't a schema problem; don't re-prompt into it.
+          if (childSessionError(session)) break;
+          if (last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted')) break;
+          const text = lastAssistantText(candidateMessages);
+          const problem = text ? schemaProblem(opts.outputSchema, text) : undefined;
+          if (!problem) break;
+          await session.prompt(
+            `Your final message must be only JSON that validates against the required schema. Problem: ${problem}. Reply with only the corrected JSON.`,
+          );
+        }
+      } catch (err) {
+        promptError = err;
+      } finally {
+        if (timer) clearTimeout(timer);
+        settled = true;
+        clearTimeout(stallTimer);
+        opts.signal?.removeEventListener('abort', onSignalAbort);
       }
-    }
-    // Worktree handoff/cleanup policy:
-    // - Every run with a worktree captures its full patch (incl. untracked
-    //   files) beside the artifact — including timeouts, stalls and
-    //   turn/tool-call budget aborts, so a builder that runs out of time
-    //   doesn't lose its work.
-    // - The worktree itself is kept on disk for the 7-day inspection window
-    //   and removed by sweepRunArtifacts alongside the aged-out artifact.
-    // - A run the caller cancelled (opts.signal: cancel/host-shutdown) has its
-    //   worktree removed immediately so an interrupt or parent exit can never
-    //   leak a detached worktree; its patch (if any) stays at
-    //   <artifactsDir>/<namespace>/<runId>.patch. The worktree is dropped from
-    //   the record so /fleet never advertises a path that no longer exists.
-    if (record.worktree) {
-      if (artifactsDir) {
+
+      const messages = session.messages as readonly any[];
+      const text = lastAssistantText(opts.fork ? ownMessages : messages);
+      const usage = opts.fork ? { ...liveUsage } : sumUsage(messages);
+      const stateError = childSessionError(session);
+      unsubscribe();
+      session.dispose();
+      // If a forked child never prompted (e.g. aborted before prompt()), drop the
+      // untouched fork file so neither cancels nor pre-prompt interrupts leave an
+      // unused copy of the parent (an interrupted run restarts from opts.prompt instead).
+      if (createdForkFile && !prompted) {
         try {
-          const dir = path.join(artifactsDir, namespace);
-          fs.mkdirSync(dir, { recursive: true });
-          const handoff = captureHandoff(record.worktree.path, path.join(dir, `${runId}.patch`));
-          if (handoff.patchPath) record.worktree.patchPath = handoff.patchPath;
-          record.worktree.changedFiles = handoff.changedFiles;
+          fs.rmSync(createdForkFile, { force: true });
         } catch {
-          // handoff capture is best-effort; the worktree path on the record is the fallback
+          // best-effort
         }
       }
-      if (opts.signal?.aborted && !interrupted) {
-        removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
-        record.worktree = undefined;
-      }
-    }
-
-    const durationMs = Date.now() - startedAt;
-    record.endedAt = Date.now();
-    record.usage = usage;
-    if (transcript.length > 0) record.transcript = [...transcript];
-
-    // Only advertise a session file pi actually flushed (it waits for the first reply).
-    const sessionFile = opts.parentSession !== undefined ? sessionManager.getSessionFile() : undefined;
-    record.sessionFile = sessionFile && fs.existsSync(sessionFile) ? sessionFile : undefined;
-
-    const finish = async (result: SpawnResult): Promise<SpawnResult> => {
-      if (result.ok) {
-        record.status = 'completed';
-      } else {
-        if (executedTools.size > 0 && result.executedTools === undefined) {
-          result = { ...result, executedTools: [...executedTools] };
+      // Worktree handoff/cleanup policy:
+      // - Every run with a worktree captures its full patch (incl. untracked
+      //   files) beside the artifact — including timeouts, stalls and
+      //   turn/tool-call budget aborts, so a builder that runs out of time
+      //   doesn't lose its work.
+      // - The worktree itself is kept on disk for the 7-day inspection window
+      //   and removed by sweepRunArtifacts alongside the aged-out artifact.
+      // - A run the caller cancelled (opts.signal: cancel/host-shutdown) has its
+      //   worktree removed immediately so an interrupt or parent exit can never
+      //   leak a detached worktree; its patch (if any) stays at
+      //   <artifactsDir>/<namespace>/<runId>.patch. The worktree is dropped from
+      //   the record so /fleet never advertises a path that no longer exists.
+      if (record.worktree) {
+        if (artifactsDir) {
+          try {
+            const dir = path.join(artifactsDir, namespace);
+            fs.mkdirSync(dir, { recursive: true });
+            const handoff = captureHandoff(record.worktree.path, path.join(dir, `${runId}.patch`));
+            if (handoff.patchPath) record.worktree.patchPath = handoff.patchPath;
+            record.worktree.changedFiles = handoff.changedFiles;
+          } catch {
+            // handoff capture is best-effort; the worktree path on the record is the fallback
+          }
         }
-        record.status = result.kind === 'aborted' ? 'aborted' : 'failed';
-        record.error = result.error;
-        if (interrupted) record.interrupted = true;
-      }
-      persist(record, result.text);
-      for (const usage of modelUsage.values()) {
-        try {
-          options.appendUsage?.(usage);
-        } catch {
-          // shortcut: a run that settles after its session was replaced (stale pi) goes unrecorded.
+        if (opts.signal?.aborted && !interrupted) {
+          removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
+          record.worktree = undefined;
         }
       }
-      // Dispose any self-created fallback runtime after worktree/run finalization so a
-      // HOST_EXIT arriving while disposal awaits cannot alter worktree cleanup.
-      await disposeOwnedRuntime();
-      return result;
-    };
 
-    if (abortReason !== undefined) {
-      return finish({
-        ok: false,
-        runId,
-        kind: stalled ? 'stalled' : 'aborted',
-        error: abortReason,
-        text,
-        usage,
-        durationMs,
-      });
-    }
-    if (promptError) {
-      return finish({
-        ok: false,
-        runId,
-        kind: 'crashed',
-        error: promptError instanceof Error ? promptError.message : String(promptError),
-        text,
-        usage,
-        durationMs,
-      });
-    }
-    if (!text) {
-      return finish({
-        ok: false,
-        runId,
-        kind: 'empty',
-        error: stateError ? `Child produced no output (session error: ${stateError})` : 'Child produced no output',
-        text: '',
-        usage,
-        durationMs,
-      });
-    }
-    if (opts.outputSchema) {
-      const parsed = extractJson(text);
-      if (!parsed.ok) {
+      const durationMs = Date.now() - startedAt;
+      record.endedAt = Date.now();
+      record.usage = usage;
+      if (transcript.length > 0) record.transcript = [...transcript];
+
+      // Only advertise a session file pi actually flushed (it waits for the first reply).
+      const sessionFile = opts.parentSession !== undefined ? sessionManager.getSessionFile() : undefined;
+      record.sessionFile = sessionFile && fs.existsSync(sessionFile) ? sessionFile : undefined;
+
+      const finish = (result: SpawnResult): SpawnResult => {
+        if (result.ok) {
+          record.status = 'completed';
+        } else {
+          if (executedTools.size > 0 && result.executedTools === undefined) {
+            result = { ...result, executedTools: [...executedTools] };
+          }
+          record.status = result.kind === 'aborted' ? 'aborted' : 'failed';
+          record.error = result.error;
+          if (interrupted) record.interrupted = true;
+        }
+        persist(record, result.text);
+        for (const usage of modelUsage.values()) {
+          try {
+            options.appendUsage?.(usage);
+          } catch {
+            // shortcut: a run that settles after its session was replaced (stale pi) goes unrecorded.
+          }
+        }
+        return result;
+      };
+
+      if (abortReason !== undefined) {
         return finish({
           ok: false,
           runId,
-          kind: 'schema_invalid',
-          error: 'Final message did not contain parseable JSON',
+          kind: stalled ? 'stalled' : 'aborted',
+          error: abortReason,
           text,
           usage,
           durationMs,
         });
       }
-      const validated = validateOutput(opts.outputSchema, parsed.value);
-      if (!validated.ok) {
-        return finish({ ok: false, runId, kind: 'schema_invalid', error: validated.error, text, usage, durationMs });
+      if (promptError) {
+        return finish({
+          ok: false,
+          runId,
+          kind: 'crashed',
+          error: promptError instanceof Error ? promptError.message : String(promptError),
+          text,
+          usage,
+          durationMs,
+        });
       }
-      return finish({ ok: true, runId, text, data: validated.data, usage, durationMs });
+      if (!text) {
+        return finish({
+          ok: false,
+          runId,
+          kind: 'empty',
+          error: stateError ? `Child produced no output (session error: ${stateError})` : 'Child produced no output',
+          text: '',
+          usage,
+          durationMs,
+        });
+      }
+      if (opts.outputSchema) {
+        const parsed = extractJson(text);
+        if (!parsed.ok) {
+          return finish({
+            ok: false,
+            runId,
+            kind: 'schema_invalid',
+            error: 'Final message did not contain parseable JSON',
+            text,
+            usage,
+            durationMs,
+          });
+        }
+        const validated = validateOutput(opts.outputSchema, parsed.value);
+        if (!validated.ok) {
+          return finish({ ok: false, runId, kind: 'schema_invalid', error: validated.error, text, usage, durationMs });
+        }
+        return finish({ ok: true, runId, text, data: validated.data, usage, durationMs });
+      }
+      return finish({ ok: true, runId, text, usage, durationMs });
+    } finally {
+      // Runs after synchronous worktree/run finalization on normal completion, and still
+      // releases/disposes any acquired runtime if post-setup teardown throws.
+      await disposeOwnedRuntime();
     }
-    return finish({ ok: true, runId, text, usage, durationMs });
   }
 
   return {
