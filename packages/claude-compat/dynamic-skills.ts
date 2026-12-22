@@ -30,12 +30,11 @@
  * Without this guard, `read`ing a hostile SKILL.md is remote code execution.
  */
 
-import { stripFrontmatter, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { stripFrontmatter, VERSION, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { resolvePiReadPath } from '@nicknisi/pi-shared/read-path';
 import { exec as execCb } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { readFileSync, realpathSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 
 /**
  * Matches both dynamic-command forms, mirroring Claude Code:
@@ -96,49 +95,12 @@ function canonical(path: string): string {
   }
 }
 
-// Replicated from pi 1.5.2 utils/paths.js + core/tools/path-utils.js (not exported).
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-
-function normalizeWindowsShellPath(filePath: string): string {
-  if (!filePath.startsWith('/') || filePath.startsWith('//') || filePath.includes('\\')) return filePath;
-  const match = filePath.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
-  if (!match) return filePath;
-  return `${match[1]!.toUpperCase()}:\\${match[2]?.replaceAll('/', '\\') ?? ''}`;
-}
-
-function piNormalizePath(input: string, readTool: boolean): string {
-  let p = input;
-  if (readTool) {
-    p = p.replace(UNICODE_SPACES, ' ');
-    if (p.startsWith('@')) p = p.slice(1);
-  }
-  if (process.platform === 'win32') p = normalizeWindowsShellPath(p);
-  if (p === '~') return homedir();
-  if (p.startsWith('~/') || (process.platform === 'win32' && p.startsWith('~\\'))) return join(homedir(), p.slice(2));
-  if (p.startsWith('file://')) return fileURLToPath(p);
-  return p;
-}
-
-/** Mirror of pi's resolveReadPath: the file the read tool actually opens. */
-function piResolveReadPath(path: string, cwd: string): string {
-  const p = piNormalizePath(path, true);
-  const resolved = isAbsolute(p) ? resolve(p) : resolve(piNormalizePath(cwd, false), p);
-  if (existsSync(resolved)) return resolved;
-  const curly = (s: string) => s.replace(/'/g, '\u2019');
-  const nfd = resolved.normalize('NFD');
-  for (const variant of [resolved.replace(/ (AM|PM)\./gi, '\u202F$1.'), nfd, curly(resolved), curly(nfd)]) {
-    if (variant !== resolved && existsSync(variant)) return variant;
-  }
-  return resolved;
-}
-
 /**
- * Resolve a read-tool path exactly as pi's read tool does (Unicode spaces →
- * ASCII, strip `@`, expand `~`, macOS filename variants), then canonicalize
- * symlinks, so the allowlist checks the file that was actually read.
+ * Resolve a read-tool path as the active pi host's read tool does, then
+ * canonicalize symlinks, so the allowlist checks the file actually opened.
  */
-export function normalizeReadPath(path: string, cwd: string): string {
-  return canonical(piResolveReadPath(path, cwd));
+export function normalizeReadPath(path: string, cwd: string, version: string | undefined = VERSION): string {
+  return canonical(resolvePiReadPath(path, cwd, version));
 }
 
 /**
@@ -165,6 +127,47 @@ export function buildSkillPrompt(name: string, filePath: string, body: string, a
   const block = `<skill name="${name}" location="${filePath}">\nReferences are relative to ${dirname(filePath)}.\n\n${body}\n</skill>`;
   const trimmed = args?.trim();
   return trimmed ? `${block}\n\n${trimmed}` : block;
+}
+
+// Exact continuation footers emitted by pi's built-in read tool.
+const READ_FOOTER_RE =
+  /\n\n\[(?:Showing lines \d+-\d+ of \d+(?: \(\d+(?:\.\d+)?(?:B|KB|MB|GB) limit\))?|\d+ more lines in file)\. Use offset=\d+ to continue\.\]$/;
+
+/**
+ * Verify that `text` returned by pi's `read` tool matches the canonical registered
+ * skill file on disk (accounting for optional `offset`/`limit` and pi's exact
+ * continuation footer). Returns the verified `{ body, footer }` pair on match,
+ * or `undefined` if provenance cannot be confirmed (preventing TOCTOU fallbacks
+ * or forged footers from executing unverified placeholders).
+ */
+function splitVerifiedReadText(
+  filePath: string,
+  text: string,
+  offset?: number,
+  limit?: number,
+): { body: string; footer: string } | undefined {
+  let fileContent: string;
+  try {
+    fileContent = readFileSync(filePath, 'utf-8');
+  } catch {
+    return undefined;
+  }
+  const footerMatch = READ_FOOTER_RE.exec(text);
+  const footer = footerMatch?.[0] ?? '';
+  const body = footer ? text.slice(0, -footer.length) : text;
+  const startLine = typeof offset === 'number' && Number.isInteger(offset) && offset >= 1 ? offset - 1 : 0;
+  const allLines = fileContent.split('\n');
+  if (startLine >= allLines.length) return undefined;
+  const maxLines =
+    typeof limit === 'number' && Number.isInteger(limit) && limit >= 0
+      ? Math.min(allLines.length - startLine, limit)
+      : allLines.length - startLine;
+  const bodyLines = body.split('\n');
+  if (bodyLines.length > maxLines) return undefined;
+  for (let i = 0; i < bodyLines.length; i++) {
+    if (bodyLines[i] !== allLines[startLine + i]) return undefined;
+  }
+  return { body, footer };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -201,7 +204,7 @@ export default function (pi: ExtensionAPI) {
   pi.on('tool_result', async (event, ctx) => {
     if (event.toolName !== 'read') return;
 
-    const input = event.input as { path?: string } | undefined;
+    const input = event.input as { path?: string; offset?: number; limit?: number } | undefined;
     if (!input?.path?.endsWith('SKILL.md')) return;
 
     // Check if any text block contains dynamic commands
@@ -212,17 +215,30 @@ export default function (pi: ExtensionAPI) {
 
     // Only expand for SKILL.md files pi registered as skills. Reading some
     // other SKILL.md must never execute the commands embedded in it.
-    if (!registeredSkillPaths(pi).has(normalizeReadPath(input.path, ctx.cwd))) {
+    const resolved = normalizeReadPath(input.path, ctx.cwd);
+    if (!registeredSkillPaths(pi).has(resolved)) {
       ctx.ui.notify(`Skipped !\`cmd\` expansion in unregistered ${input.path}`, 'warning');
       return;
     }
 
+    // Confirm every text block actually came from the registered file (guards against
+    // a deleted lookalike or fabricated truncation footer executing unverified commands).
+    const verifiedBlocks = new Map<unknown, { body: string; footer: string }>();
+    for (const block of event.content) {
+      if (block.type !== 'text') continue;
+      const verified = splitVerifiedReadText(resolved, (block as { text: string }).text, input.offset, input.limit);
+      if (!verified) {
+        ctx.ui.notify(`Skipped !\`cmd\` expansion: read content did not match registered ${input.path}`, 'warning');
+        return;
+      }
+      verifiedBlocks.set(block, verified);
+    }
+
     const newContent = await Promise.all(
       event.content.map(async (block) => {
-        if (block.type !== 'text') return block;
-        const text = (block as { text: string }).text;
-        if (!HAS_CMD.test(text)) return block;
-        return { ...block, text: await expandCommands(text, ctx.cwd, ctx.signal) };
+        const verified = verifiedBlocks.get(block);
+        if (!verified || !HAS_CMD.test(verified.body)) return block;
+        return { ...block, text: (await expandCommands(verified.body, ctx.cwd, ctx.signal)) + verified.footer };
       }),
     );
 
