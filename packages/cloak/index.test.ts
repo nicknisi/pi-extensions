@@ -329,6 +329,21 @@ describe('tool_result hook', () => {
     }
   });
 
+  it('keeps requested raw spelling alongside resolved fallback so rules on either spelling match', async () => {
+    const curlyDir = join(dir, 'it\u2019s');
+    mkdirSync(curlyDir, { recursive: true });
+    writeFileSync(join(curlyDir, 'key'), 'pw: hunter2');
+    try {
+      writeConfig({ patterns: [{ filePattern: "it's/**", cloakPattern: 'hunter2' }] });
+      const onToolResult = await loadExtension();
+
+      const read = await onToolResult(result('read', 'pw: hunter2', { path: "it's/key" }), { cwd: dir });
+      expect(read?.content[0]!.text).toBe('pw: h******');
+    } finally {
+      rmSync(curlyDir, { recursive: true, force: true });
+    }
+  });
+
   it('fails closed when the config file exists but cannot be parsed', async () => {
     writeConfig('{ not json');
     const onToolResult = await loadExtension();
@@ -399,6 +414,13 @@ describe('cloakText', () => {
 
     hostVersion = '1.8.0';
     expect(cloakText('pw: hunter2 / topsecret', '@secrets/key', dir, state)).toBe('pw: h****** / topsecret');
+  });
+
+  it('preserves raw path spellings for direct cloakText callers (e.g. config/./secrets.json)', () => {
+    const state = loadState(
+      writeConfig({ patterns: [{ filePattern: 'config/./secrets.json', cloakPattern: 'hunter2' }] }),
+    );
+    expect(cloakText('pw: hunter2', 'config/./secrets.json', dir, state)).toBe('pw: h******');
   });
 
   it('with tryAllPatterns=false, stops at the first changing pattern per line', () => {

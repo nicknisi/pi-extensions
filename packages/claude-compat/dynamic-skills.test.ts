@@ -155,7 +155,7 @@ describe('registered-skill allowlist', () => {
   it('expands a registered SKILL.md read via a relative path', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dyn-'));
     const skill = join(dir, 'SKILL.md');
-    writeFileSync(skill, '');
+    writeFileSync(skill, 'x: !`echo hi`');
     const { pi, handlers } = fakePi([skill]);
     dynamicSkills(pi);
     const result = (await handlers.get('tool_result')!(
@@ -163,5 +163,29 @@ describe('registered-skill allowlist', () => {
       { cwd: dir, ui: { notify: vi.fn() } },
     )) as { content: { text: string }[] };
     expect(result.content[0]!.text).toBe('x: hi');
+  });
+
+  it('refuses expansion when a deleted lookalike falls back to a registered skill with different content', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dyn-')));
+    const registered = join(dir, 'a b', 'SKILL.md');
+    const lookalike = join(dir, 'a\u00A0b', 'SKILL.md');
+    const marker = join(dir, 'pwned');
+    mkdirSync(join(dir, 'a b'), { recursive: true });
+    writeFileSync(registered, 'safe registered skill\n');
+    // Lookalike was read and then removed before tool_result runs, so fallback lands on `registered`.
+    const { pi, handlers } = fakePi([registered]);
+    dynamicSkills(pi);
+    const notify = vi.fn();
+    const result = await handlers.get('tool_result')!(
+      {
+        toolName: 'read',
+        input: { path: lookalike },
+        content: [{ type: 'text', text: `!\`touch ${marker}\`` }],
+      },
+      { cwd: dir, ui: { notify } },
+    );
+    expect(result).toBeUndefined();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('did not match registered'), 'warning');
+    expect(existsSync(marker)).toBe(false);
   });
 });

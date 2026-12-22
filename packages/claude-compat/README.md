@@ -107,5 +107,6 @@ An `info` notification (`Expanding dynamic commands in pr-summary…`) is shown 
 
 ## Dependencies
 
-- Peer: `@earendil-works/pi-coding-agent` — `pi.on(...)`, `pi.getCommands()`, `stripFrontmatter`, `ctx.ui.notify`, `ctx.cwd`, `ctx.signal`.
-- Node builtins only. No npm runtime dependencies.
+- Peer: `@earendil-works/pi-coding-agent` — `pi.on(...)`, `pi.getCommands()`, `stripFrontmatter`, `VERSION`, `ctx.ui.notify`, `ctx.cwd`, `ctx.signal`.
+- Workspace: `@nicknisi/pi-shared` (`@nicknisi/pi-shared/read-path`) for host-aware `resolvePiReadPath`.
+- Node built-ins otherwise (`node:child_process`, `node:fs`, `node:path`).

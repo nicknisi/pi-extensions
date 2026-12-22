@@ -107,8 +107,9 @@ Typical workflow: add rules to `~/.pi/agent/cloak.json`, run `/cloak-status` in 
 
 ## Dependencies
 
-- `@earendil-works/pi-coding-agent` (peer, `*`) — `ExtensionAPI` type and `getAgentDir()`; relies on the extension event API (`pi.on`, `pi.registerCommand`) and the `tool_result` event contract (`event.toolName`, `event.input.path`, mutable `content` parts).
-- Node built-ins only otherwise: `node:fs`, `node:os`, `node:path`. No npm runtime dependencies, no workspace deps.
+- `@earendil-works/pi-coding-agent` (peer, `*`) — `ExtensionAPI` type, `getAgentDir()`, and `VERSION`; relies on the extension event API (`pi.on`, `pi.registerCommand`) and the `tool_result` event contract (`event.toolName`, `event.input.path`, mutable `content` parts).
+- `@nicknisi/pi-shared` (`@nicknisi/pi-shared/read-path`) for host-aware `isLegacyPathHost` and `resolvePiReadPath`.
+- Node built-ins otherwise: `node:fs`, `node:os`, `node:path`.
 
 ## Caveats
 

@@ -1624,8 +1624,12 @@ export function createSubagentRuntime(options: {
       }
 
       const messages = session.messages as readonly any[];
-      const text = lastAssistantText(opts.fork ? ownMessages : messages);
-      const usage = opts.fork ? { ...liveUsage } : sumUsage(messages);
+      const text = prompted ? lastAssistantText(opts.fork ? ownMessages : messages) : '';
+      const usage = prompted
+        ? opts.fork
+          ? { ...liveUsage }
+          : sumUsage(messages)
+        : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
       const stateError = childSessionError(session);
       try {
         unsubscribe?.();

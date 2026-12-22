@@ -129,6 +129,37 @@ export function buildSkillPrompt(name: string, filePath: string, body: string, a
   return trimmed ? `${block}\n\n${trimmed}` : block;
 }
 
+const READ_FOOTER_RE =
+  /\n\n\[(?:Showing lines \d+-\d+ of \d+[^\n]*|\d+ more lines in file)\. Use offset=\d+ to continue\.\]$/;
+
+/**
+ * Verify that `text` returned by pi's `read` tool matches the canonical registered
+ * skill file on disk (accounting for optional `offset`/`limit` and truncation footer),
+ * preventing a TOCTOU fallback from executing commands read from an unregistered lookalike.
+ */
+function matchesRegisteredFile(filePath: string, text: string, offset?: number, limit?: number): boolean {
+  let fileContent: string;
+  try {
+    fileContent = readFileSync(filePath, 'utf-8');
+  } catch {
+    return false;
+  }
+  const body = text.replace(READ_FOOTER_RE, '');
+  const startLine = typeof offset === 'number' && Number.isInteger(offset) && offset >= 1 ? offset - 1 : 0;
+  const allLines = fileContent.split('\n');
+  if (startLine >= allLines.length) return false;
+  const maxLines =
+    typeof limit === 'number' && Number.isInteger(limit) && limit >= 0
+      ? Math.min(allLines.length - startLine, limit)
+      : allLines.length - startLine;
+  const bodyLines = body.split('\n');
+  if (bodyLines.length > maxLines) return false;
+  for (let i = 0; i < bodyLines.length; i++) {
+    if (bodyLines[i] !== allLines[startLine + i]) return false;
+  }
+  return true;
+}
+
 export default function (pi: ExtensionAPI) {
   // ── Path 1: /skill:name invocations ───────────────────────────────────
   pi.on('input', async (event, ctx) => {
@@ -163,7 +194,7 @@ export default function (pi: ExtensionAPI) {
   pi.on('tool_result', async (event, ctx) => {
     if (event.toolName !== 'read') return;
 
-    const input = event.input as { path?: string } | undefined;
+    const input = event.input as { path?: string; offset?: number; limit?: number } | undefined;
     if (!input?.path?.endsWith('SKILL.md')) return;
 
     // Check if any text block contains dynamic commands
@@ -174,8 +205,21 @@ export default function (pi: ExtensionAPI) {
 
     // Only expand for SKILL.md files pi registered as skills. Reading some
     // other SKILL.md must never execute the commands embedded in it.
-    if (!registeredSkillPaths(pi).has(normalizeReadPath(input.path, ctx.cwd))) {
+    const resolved = normalizeReadPath(input.path, ctx.cwd);
+    if (!registeredSkillPaths(pi).has(resolved)) {
       ctx.ui.notify(`Skipped !\`cmd\` expansion in unregistered ${input.path}`, 'warning');
+      return;
+    }
+
+    // Confirm the returned content actually came from the registered file (guards against
+    // a deleted lookalike causing post-read fallback resolution to land on a registered skill).
+    const verified = event.content.every(
+      (block) =>
+        block.type !== 'text' ||
+        matchesRegisteredFile(resolved, (block as { text: string }).text, input.offset, input.limit),
+    );
+    if (!verified) {
+      ctx.ui.notify(`Skipped !\`cmd\` expansion: read content did not match registered ${input.path}`, 'warning');
       return;
     }
 

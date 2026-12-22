@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { getAgentDir, VERSION } from '@earendil-works/pi-coding-agent';
-import { resolvePiReadPath } from '@nicknisi/pi-shared/read-path';
+import { isLegacyPathHost, resolvePiReadPath } from '@nicknisi/pi-shared/read-path';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
@@ -409,10 +409,16 @@ function cloakResolvedText(
   return changed ? updated : rawText;
 }
 
+function readPathSpecs(rawPath: string, cwd: string): string[] {
+  const hostInput = isLegacyPathHost(VERSION) && rawPath.startsWith('@') ? rawPath.slice(1) : rawPath;
+  const resolved = resolvePiReadPath(rawPath, cwd, VERSION);
+  return hostInput === resolved ? [resolved] : [hostInput, resolved];
+}
+
 /**
  * Cloak `rawText` with the rules that are `global` or whose file glob matches one of `rawPaths`:
- * resolved using the active Pi host's read-path semantics. `extraSources` adds paths resolved
- * against their own cwd (e.g. the command that produced a saved shell-output file).
+ * checks both the host-normalized input spelling and the active Pi host's resolved read path.
+ * `extraSources` adds paths resolved against their own cwd (e.g. saved shell-output sources).
  */
 export function cloakText(
   rawText: string,
@@ -422,7 +428,7 @@ export function cloakText(
   extraSources: PathSource[] = [],
 ): string {
   const list = typeof rawPaths === 'string' ? [rawPaths] : rawPaths;
-  const normalized = list.map((p) => resolvePiReadPath(p, cwd, VERSION));
+  const normalized = list.flatMap((p) => readPathSpecs(p, cwd));
   return cloakResolvedText(rawText, normalized, cwd, state, extraSources);
 }
 
@@ -526,21 +532,19 @@ export default function (pi: ExtensionAPI) {
     const input = (event.input ?? {}) as Record<string, unknown>;
     const strings = (...values: unknown[]) => values.filter((v): v is string => typeof v === 'string' && v !== '');
     let rawPaths: string[];
+    let sourceLookupPaths: string[];
     let searchPath: string | undefined;
     if (event.toolName === 'read') {
       const readPaths = strings(input.path);
       if (readPaths.length === 0) return undefined;
-      rawPaths = readPaths.flatMap((p) => {
-        const resolved = resolvePiReadPath(p, ctx.cwd, VERSION);
-        return resolved === resolve(ctx.cwd, expandHome(p)) ? [p, resolved] : [resolved];
-      });
+      rawPaths = readPaths.flatMap((p) => readPathSpecs(p, ctx.cwd));
+      sourceLookupPaths = readPaths.map((p) => resolvePiReadPath(p, ctx.cwd, VERSION));
     } else if (event.toolName === 'grep') {
-      const resolvedPath =
-        typeof input.path === 'string' && input.path !== ''
-          ? resolvePiReadPath(input.path, ctx.cwd, VERSION)
-          : undefined;
+      const hasPath = typeof input.path === 'string' && input.path !== '';
+      const resolvedPath = hasPath ? resolvePiReadPath(input.path as string, ctx.cwd, VERSION) : undefined;
       searchPath = resolvedPath;
-      rawPaths = strings(resolvedPath, input.glob);
+      rawPaths = [...(hasPath ? readPathSpecs(input.path as string, ctx.cwd) : []), ...strings(input.glob)];
+      sourceLookupPaths = strings(resolvedPath);
     } else {
       // shortcut: shell output is matched to rules by the file names its command mentions (`cat .env`); a secret
       // printed without naming its file (`env`, `rg KEY`) needs a `global` rule. Keep both literal tokens and
@@ -550,8 +554,9 @@ export default function (pi: ExtensionAPI) {
       rawPaths = tokens.flatMap((token) =>
         token.startsWith('@') && token.length > 1 ? [token, token.slice(1)] : [token],
       );
+      sourceLookupPaths = rawPaths;
     }
-    const extraSources = fullOutputSourcesFor(rawPaths, ctx.cwd);
+    const extraSources = fullOutputSourcesFor(sourceLookupPaths, ctx.cwd);
 
     if (SHELL_TOOLS.has(event.toolName)) {
       const fullOutputPath = (event.details as { fullOutputPath?: unknown } | undefined)?.fullOutputPath;

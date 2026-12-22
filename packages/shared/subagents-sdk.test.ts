@@ -270,7 +270,7 @@ describe('pi SDK binding', () => {
     expect(disposedDone).toBe(true);
   });
 
-  it('settles subscription errors as crashed, marks the run failed, and releases cached runtime ownership', async () => {
+  it('settles subscription errors as crashed, avoids leaking restored messages, marks the run failed, and releases cached runtime ownership', async () => {
     const dispose = vi.fn(async () => {});
     const sessionDispose = vi.fn();
     bindPiSdk({
@@ -287,7 +287,15 @@ describe('pi SDK binding', () => {
       createAgentSession: async () => ({
         session: {
           agent: { state: {} },
-          messages: [],
+          // Seeded with a restored assistant reply to verify failed pre-prompt subscribe never attributes it.
+          messages: [
+            {
+              role: 'assistant',
+              content: [{ type: 'text', text: 'stale prior reply' }],
+              usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: { total: 0.5 } },
+              stopReason: 'stop',
+            },
+          ],
           subscribe: () => {
             throw new Error('subscribe boom');
           },
@@ -300,7 +308,13 @@ describe('pi SDK binding', () => {
 
     const rt = createSubagentRuntime({ namespace: 'sdk-subscribe-throw', artifactsDir });
     const res = await rt.spawn({ prompt: 'boom' });
-    expect(res).toMatchObject({ ok: false, kind: 'crashed', error: 'subscribe boom' });
+    expect(res).toMatchObject({
+      ok: false,
+      kind: 'crashed',
+      error: 'subscribe boom',
+      text: '',
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    });
     expect(sessionDispose).toHaveBeenCalledOnce();
     expect(rt.listRuns()[0]?.status).toBe('failed');
     await rt.dispose!();
