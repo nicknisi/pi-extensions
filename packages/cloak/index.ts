@@ -536,8 +536,12 @@ export default function (pi: ExtensionAPI) {
       rawPaths = strings(input.path, input.glob);
     } else {
       // shortcut: shell output is matched to rules by the file names its command mentions (`cat .env`); a secret
-      // printed without naming its file (`env`, `rg KEY`) needs a `global` rule.
-      rawPaths = typeof input.command === 'string' ? input.command.split(/[\s;|&<>()'"`=]+/).filter(Boolean) : [];
+      // printed without naming its file (`env`, `rg KEY`) needs a `global` rule. Keep both literal tokens and
+      // `@`-stripped forms so CLI flags like `curl -w @.env` still match `.env` rules on Pi >= 1.11.
+      const tokens = typeof input.command === 'string' ? input.command.split(/[\s;|&<>()'"`=]+/).filter(Boolean) : [];
+      rawPaths = tokens.flatMap((token) =>
+        token.startsWith('@') && token.length > 1 ? [token, token.slice(1)] : [token],
+      );
     }
     const extraSources = fullOutputSourcesFor(rawPaths, ctx.cwd);
 

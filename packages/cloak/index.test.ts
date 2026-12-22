@@ -234,6 +234,26 @@ describe('tool_result hook', () => {
     expect(read?.content[0]!.text).toBe('pw: h******');
   });
 
+  it('matches @-prefixed shell file arguments (e.g. curl -w @.env) and preserves them for saved shell output', async () => {
+    writeConfig({ patterns: [envRule] });
+    const onToolResult = await loadExtension();
+    const fullOutputPath = join(dir, 'pi-bash-curl.log');
+
+    const bash = await onToolResult(
+      result(
+        'bash',
+        'API_KEY=sk-abc123',
+        { command: 'curl -s -o /dev/null -w @.env file:///dev/null' },
+        { fullOutputPath },
+      ),
+      { cwd: dir },
+    );
+    expect(bash?.content[0]!.text).toBe('API_KEY=*********');
+
+    const savedRead = await onToolResult(result('read', 'API_KEY=sk-abc123', { path: fullOutputPath }), { cwd: '/' });
+    expect(savedRead?.content[0]!.text).toBe('API_KEY=*********');
+  });
+
   it('fails closed when the config file exists but cannot be parsed', async () => {
     writeConfig('{ not json');
     const onToolResult = await loadExtension();

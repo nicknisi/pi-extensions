@@ -1523,75 +1523,76 @@ export function createSubagentRuntime(options: {
       // From message_end, not session.messages, so a resumed run doesn't count its first attempt again.
       const modelUsage = new Map<string, UsageRecord>();
       const usageNote = opts.agent ? `${namespace}: ${opts.agent}` : namespace;
-      const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-        // Typed narrowing: a pi event rename fails the build here instead of
-        // silently disabling budget enforcement.
-        switch (event.type) {
-          case 'turn_start': {
-            turnCount++;
-            transcript.push({ kind: 'turn', label: `turn ${turnCount}` });
-            if (opts.maxTurns !== undefined && turnCount > opts.maxTurns) {
-              abortOnce(`Turn budget exceeded (${opts.maxTurns})`);
-            }
-            break;
-          }
-          case 'tool_execution_end': {
-            toolsRunning = Math.max(0, toolsRunning - 1);
-            break;
-          }
-          case 'tool_execution_start': {
-            toolsRunning++;
-            toolCallCount++;
-            const toolName =
-              typeof (event as { toolName?: unknown }).toolName === 'string'
-                ? ((event as { toolName?: string }).toolName as string)
-                : 'tool';
-            executedTools.add(toolName);
-            transcript.push({ kind: 'tool', label: toolName });
-            if (opts.maxToolCalls !== undefined && toolCallCount > opts.maxToolCalls) {
-              abortOnce(`Tool-call budget exceeded (${opts.maxToolCalls})`);
-            }
-            break;
-          }
-          case 'message_start': {
-            if (event.message.role === 'assistant' && !responseStarted) {
-              responseStarted = true;
-              try {
-                opts.onResponseStart?.();
-              } catch {
-                // Progress observers must never fail the child run.
-              }
-            }
-            break;
-          }
-          case 'message_end': {
-            ownMessages.push(event.message);
-            addMessageUsage(liveUsage, event.message);
-            addModelUsage(modelUsage, 'subagent', usageNote, event.message);
-            if (event.message.role === 'assistant') {
-              record.usage = { ...liveUsage };
-              if (opts.parentSession !== undefined) record.sessionFile ??= sessionManager.getSessionFile();
-              persist(record);
-              try {
-                opts.onUsage?.({ ...liveUsage });
-              } catch {
-                // Progress observers must never fail the child run.
-              }
-            }
-            break;
-          }
-        }
-        if (transcript.length > MAX_TRANSCRIPT_ENTRIES)
-          transcript.splice(0, transcript.length - MAX_TRANSCRIPT_ENTRIES);
-        // Mirror onto the record so /fleet can show live activity mid-run
-        // (transcript/usage otherwise only exist after settle).
-        record.transcript = [...transcript];
-        armStall();
-      });
-
+      let unsubscribe: (() => void) | undefined;
       let promptError: unknown;
       let prompted = false;
       try {
+        unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+          // Typed narrowing: a pi event rename fails the build here instead of
+          // silently disabling budget enforcement.
+          switch (event.type) {
+            case 'turn_start': {
+              turnCount++;
+              transcript.push({ kind: 'turn', label: `turn ${turnCount}` });
+              if (opts.maxTurns !== undefined && turnCount > opts.maxTurns) {
+                abortOnce(`Turn budget exceeded (${opts.maxTurns})`);
+              }
+              break;
+            }
+            case 'tool_execution_end': {
+              toolsRunning = Math.max(0, toolsRunning - 1);
+              break;
+            }
+            case 'tool_execution_start': {
+              toolsRunning++;
+              toolCallCount++;
+              const toolName =
+                typeof (event as { toolName?: unknown }).toolName === 'string'
+                  ? ((event as { toolName?: string }).toolName as string)
+                  : 'tool';
+              executedTools.add(toolName);
+              transcript.push({ kind: 'tool', label: toolName });
+              if (opts.maxToolCalls !== undefined && toolCallCount > opts.maxToolCalls) {
+                abortOnce(`Tool-call budget exceeded (${opts.maxToolCalls})`);
+              }
+              break;
+            }
+            case 'message_start': {
+              if (event.message.role === 'assistant' && !responseStarted) {
+                responseStarted = true;
+                try {
+                  opts.onResponseStart?.();
+                } catch {
+                  // Progress observers must never fail the child run.
+                }
+              }
+              break;
+            }
+            case 'message_end': {
+              ownMessages.push(event.message);
+              addMessageUsage(liveUsage, event.message);
+              addModelUsage(modelUsage, 'subagent', usageNote, event.message);
+              if (event.message.role === 'assistant') {
+                record.usage = { ...liveUsage };
+                if (opts.parentSession !== undefined) record.sessionFile ??= sessionManager.getSessionFile();
+                persist(record);
+                try {
+                  opts.onUsage?.({ ...liveUsage });
+                } catch {
+                  // Progress observers must never fail the child run.
+                }
+              }
+              break;
+            }
+          }
+          if (transcript.length > MAX_TRANSCRIPT_ENTRIES)
+            transcript.splice(0, transcript.length - MAX_TRANSCRIPT_ENTRIES);
+          // Mirror onto the record so /fleet can show live activity mid-run
+          // (transcript/usage otherwise only exist after settle).
+          record.transcript = [...transcript];
+          armStall();
+        });
+
         // session.abort() is a no-op on an idle session, so a child aborted
         // before it started (stopped while queued) must not prompt at all.
         if (abortReason === undefined) {
@@ -1626,7 +1627,7 @@ export function createSubagentRuntime(options: {
       const text = lastAssistantText(opts.fork ? ownMessages : messages);
       const usage = opts.fork ? { ...liveUsage } : sumUsage(messages);
       const stateError = childSessionError(session);
-      unsubscribe();
+      unsubscribe?.();
       session.dispose();
       // If a forked child never prompted (e.g. aborted before prompt()), drop the
       // untouched fork file so neither cancels nor pre-prompt interrupts leave an

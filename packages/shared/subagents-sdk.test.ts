@@ -270,8 +270,9 @@ describe('pi SDK binding', () => {
     expect(disposedDone).toBe(true);
   });
 
-  it('releases cached runtime ownership if post-setup teardown throws so dispose() does not wedge', async () => {
+  it('settles subscription errors as crashed, marks the run failed, and releases cached runtime ownership', async () => {
     const dispose = vi.fn(async () => {});
+    const sessionDispose = vi.fn();
     bindPiSdk({
       getAgentDir: () => artifactsDir,
       SettingsManager: { inMemory: () => ({}) },
@@ -292,13 +293,49 @@ describe('pi SDK binding', () => {
           },
           prompt: async () => {},
           abort: async () => {},
-          dispose: () => {},
+          dispose: sessionDispose,
         },
       }),
     } as unknown as PiSdk);
 
-    const rt = createSubagentRuntime({ namespace: 'sdk-teardown-throw', artifactsDir });
-    await expect(rt.spawn({ prompt: 'boom' })).rejects.toThrow('subscribe boom');
+    const rt = createSubagentRuntime({ namespace: 'sdk-subscribe-throw', artifactsDir });
+    const res = await rt.spawn({ prompt: 'boom' });
+    expect(res).toMatchObject({ ok: false, kind: 'crashed', error: 'subscribe boom' });
+    expect(sessionDispose).toHaveBeenCalledOnce();
+    expect(rt.listRuns()[0]?.status).toBe('failed');
+    await rt.dispose!();
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it('releases cached runtime ownership in finally even if session.dispose() throws', async () => {
+    const dispose = vi.fn(async () => {});
+    bindPiSdk({
+      getAgentDir: () => artifactsDir,
+      SettingsManager: { inMemory: () => ({}) },
+      DefaultResourceLoader: class {
+        async reload() {}
+        getExtensions() {
+          return undefined;
+        }
+      },
+      SessionManager: { inMemory: () => ({ getSessionFile: () => undefined }) },
+      ModelRuntime: { create: async () => ({ dispose }) },
+      createAgentSession: async () => ({
+        session: {
+          agent: { state: {} },
+          messages: [{ role: 'assistant', content: [{ type: 'text', text: 'done' }], stopReason: 'stop' }],
+          subscribe: () => () => {},
+          prompt: async () => {},
+          abort: async () => {},
+          dispose: () => {
+            throw new Error('dispose boom');
+          },
+        },
+      }),
+    } as unknown as PiSdk);
+
+    const rt = createSubagentRuntime({ namespace: 'sdk-dispose-throw', artifactsDir });
+    await expect(rt.spawn({ prompt: 'boom' })).rejects.toThrow('dispose boom');
     await rt.dispose!();
     expect(dispose).toHaveBeenCalledOnce();
   });

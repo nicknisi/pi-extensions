@@ -256,15 +256,44 @@ it('does not touch the expansion state of print, JSON, and RPC runtimes', () => 
 });
 
 it('reuses expanded Frame lines across unchanged renders and drops them on invalidate', () => {
-  install();
-  const component = row('bash', createBashToolDefinition(process.cwd()));
+  const { ctx } = install();
+  const base = createBashToolDefinition(process.cwd());
+  const component = row('bash', base);
   component.updateResult(result);
   component.setExpanded(true);
   const first = component.render(80);
   const second = component.render(80);
   expect(second).toBe(first);
-  component.invalidate();
-  const afterInvalidate = component.render(80);
-  expect(afterInvalidate).not.toBe(first);
-  expect(afterInvalidate).toEqual(first);
+
+  // Invalidate the Frame instance directly (ToolExecutionComponent.invalidate() recreates it).
+  const wrapped = resolver!('bash', () => base as unknown as ReturnType<Parameters<ToolRendererResolver>[1]>)!;
+  const frame = wrapped.renderResult!(
+    { content: [{ type: 'text', text: '\nfirst\nsecond\nthird' }], details: { untouched: true } },
+    { expanded: true, isPartial: false },
+    ctx.ui.theme,
+    {
+      args: { command: 'echo hi' },
+      toolCallId: 'call-1',
+      invalidate: () => {},
+      lastComponent: undefined,
+      state: {},
+      cwd: process.cwd(),
+      executionStarted: true,
+      argsComplete: true,
+      isPartial: false,
+      expanded: true,
+      showImages: true,
+      isError: false,
+      durationMs: undefined,
+      outputPad: 1,
+      keyText: () => 'ctrl+o',
+      keyHint: () => 'ctrl+o',
+    },
+  )!;
+  const frameFirst = frame.render(80);
+  expect(frame.render(80)).toBe(frameFirst);
+  frame.invalidate();
+  const frameAfter = frame.render(80);
+  expect(frameAfter).not.toBe(frameFirst);
+  expect(frameAfter).toEqual(frameFirst);
 });
