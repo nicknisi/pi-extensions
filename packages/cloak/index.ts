@@ -427,6 +427,7 @@ export function cloakText(
   state: RuntimeState,
   extraSources: PathSource[] = [],
 ): string {
+  if (!state.config.enabled) return rawText;
   const list = typeof rawPaths === 'string' ? [rawPaths] : rawPaths;
   const normalized = list.flatMap((p) => readPathSpecs(p, cwd));
   return cloakResolvedText(rawText, normalized, cwd, state, extraSources);
@@ -441,7 +442,7 @@ const GREP_LINE = /^(.*?)(?::\d+: |-\d+- )/;
  * file line's start and multi-line patterns (PEM blocks) see the whole block. `inputPaths` (grep's `path` and `glob`)
  * select rules for every line.
  */
-export function cloakGrepText(
+function cloakResolvedGrepText(
   rawText: string,
   inputPaths: string[],
   searchPaths: string | string[] | undefined,
@@ -484,6 +485,26 @@ export function cloakGrepText(
 
   const text = out.join('\n');
   return text === rawText ? rawText : text;
+}
+
+/**
+ * Cloak grep tool output: each line's file path (relative to the searched directory) selects rules. Consecutive
+ * lines from the same file are cloaked together with their `<path>:<n>: ` prefixes stripped, so `^` anchors at the
+ * file line's start and multi-line patterns (PEM blocks) see the whole block. `inputPaths` (grep's `path` and `glob`)
+ * select rules for every line.
+ */
+export function cloakGrepText(
+  rawText: string,
+  inputPaths: string[],
+  searchPaths: string | string[] | undefined,
+  cwd: string,
+  state: RuntimeState,
+  extraSources: PathSource[] = [],
+): string {
+  if (!state.config.enabled) return rawText;
+  const normalizedInputs = inputPaths.flatMap((p) => readPathSpecs(p, cwd));
+  const normalizedSearch = toArray(searchPaths).flatMap((p) => readPathSpecs(p, cwd));
+  return cloakResolvedGrepText(rawText, normalizedInputs, normalizedSearch, cwd, state, extraSources);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -546,7 +567,12 @@ export default function (pi: ExtensionAPI) {
       const resolvedPath = hasPath ? resolvePiReadPath(input.path as string, ctx.cwd, VERSION) : undefined;
       searchPaths = hasPath ? readPathSpecs(input.path as string, ctx.cwd) : [];
       rawPaths = [...searchPaths, ...strings(input.glob)];
-      sourceLookupPaths = strings(resolvedPath, input.glob);
+      const globStr = typeof input.glob === 'string' && input.glob !== '' ? input.glob : undefined;
+      sourceLookupPaths = strings(
+        resolvedPath,
+        globStr,
+        resolvedPath && globStr ? join(resolvedPath, globStr) : undefined,
+      );
     } else {
       // shortcut: shell output is matched to rules by the file names its command mentions (`cat .env`); a secret
       // printed without naming its file (`env`, `rg KEY`) needs a `global` rule. Keep both literal tokens and
@@ -575,7 +601,7 @@ export default function (pi: ExtensionAPI) {
 
       const cloakedText =
         event.toolName === 'grep'
-          ? cloakGrepText(part.text, rawPaths, searchPaths, ctx.cwd, state, extraSources)
+          ? cloakResolvedGrepText(part.text, rawPaths, searchPaths, ctx.cwd, state, extraSources)
           : cloakResolvedText(part.text, rawPaths, ctx.cwd, state, extraSources);
       if (cloakedText === part.text) {
         return part;

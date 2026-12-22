@@ -1132,12 +1132,24 @@ export function createSubagentRuntime(options: {
     await globalSlots.acquire(globalLimit);
     try {
       if (disposed && !options.parent) {
+        const explicitlyCancelled = Boolean(opts.signal?.aborted && opts.signal.reason !== HOST_EXIT);
         const keepInterrupted =
-          resumed !== undefined || Boolean(record.resume && opts.signal?.aborted && opts.signal.reason === HOST_EXIT);
-        const result = fail(runId, keepInterrupted ? 'aborted' : 'crashed', 'Subagent runtime is disposed', startedAt);
+          (resumed !== undefined && !explicitlyCancelled) ||
+          Boolean(record.resume && opts.signal?.aborted && opts.signal.reason === HOST_EXIT);
+        const result = fail(
+          runId,
+          keepInterrupted || explicitlyCancelled ? 'aborted' : 'crashed',
+          'Subagent runtime is disposed',
+          startedAt,
+        );
         if (keepInterrupted) {
           record.status = 'aborted';
           record.interrupted = true;
+          record.endedAt = Date.now();
+          record.error = result.error;
+          persist(record);
+        } else if (explicitlyCancelled) {
+          record.status = 'aborted';
           record.endedAt = Date.now();
           record.error = result.error;
           persist(record);
@@ -1216,6 +1228,7 @@ export function createSubagentRuntime(options: {
     // session file, or leave the record 'running' under this pid (the sweep only
     // reaps dead hosts). A resumed run's worktree holds earlier work, so it is
     // never removed here.
+    const explicitlyCancelled = () => Boolean(opts.signal?.aborted && opts.signal.reason !== HOST_EXIT);
     const hostInterrupted = () => Boolean(record.resume && opts.signal?.aborted && opts.signal.reason === HOST_EXIT);
     let createdForkFile: string | undefined;
     const cleanupFailedSetup = (error: string, { preserveInterrupted = false } = {}): void => {
@@ -1231,11 +1244,15 @@ export function createSubagentRuntime(options: {
         removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
         record.worktree = undefined;
       }
-      if (preserveInterrupted && (resumed || hostInterrupted())) {
+      if (preserveInterrupted && ((resumed && !explicitlyCancelled()) || hostInterrupted())) {
         record.status = 'aborted';
         record.endedAt = Date.now();
         record.error = error;
         record.interrupted = true;
+      } else if (explicitlyCancelled()) {
+        record.status = 'aborted';
+        record.endedAt = Date.now();
+        record.error = error;
       } else {
         markFailed(record, fail(runId, 'crashed', error, startedAt));
       }
@@ -1628,16 +1645,17 @@ export function createSubagentRuntime(options: {
       }
 
       const messages = session.messages as readonly any[];
+      const useRestored = !opts.fork && Boolean(resumeFile) && !promptError;
       const text = prompted
         ? lastAssistantText(opts.fork ? ownMessages : messages)
-        : resumeFile && !promptError
+        : useRestored
           ? lastAssistantText(messages)
           : '';
       const usage = prompted
         ? opts.fork
           ? { ...liveUsage }
           : sumUsage(messages)
-        : resumeFile && !promptError
+        : useRestored
           ? sumUsage(messages)
           : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
       const stateError = childSessionError(session);

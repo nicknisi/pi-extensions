@@ -18,7 +18,7 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
   },
 }));
 
-const { cloakText, loadState, default: cloak } = await import('./index.js');
+const { cloakGrepText, cloakText, loadState, default: cloak } = await import('./index.js');
 
 afterEach(() => {
   hostVersion = '1.11.0';
@@ -357,6 +357,23 @@ describe('tool_result hook', () => {
     expect(grep?.content[0]!.text).toBe('pi-bash-grep.log:1: API_KEY=*********');
   });
 
+  it('inherits saved shell-output rules when grep passes a separate search directory and exact filename glob', async () => {
+    writeConfig({ patterns: [envRule] });
+    const onToolResult = await loadExtension();
+    const fullOutputPath = join(dir, 'pi-bash-crossdir.log');
+    await onToolResult(result('bash', 'API_KEY=sk-abc123', { command: 'cat .env' }, { fullOutputPath }), { cwd: dir });
+
+    const grep = await onToolResult(
+      result('grep', 'pi-bash-crossdir.log:1: API_KEY=sk-abc123', {
+        pattern: 'API_KEY',
+        path: dir,
+        glob: 'pi-bash-crossdir.log',
+      }),
+      { cwd: '/' },
+    );
+    expect(grep?.content[0]!.text).toBe('pi-bash-crossdir.log:1: API_KEY=*********');
+  });
+
   it('joins grep result filenames against both requested and resolved fallback directories', async () => {
     const curlyDir = join(dir, 'it\u2019s');
     mkdirSync(curlyDir, { recursive: true });
@@ -451,6 +468,23 @@ describe('cloakText', () => {
       writeConfig({ patterns: [{ filePattern: 'config/./secrets.json', cloakPattern: 'hunter2' }] }),
     );
     expect(cloakText('pw: hunter2', 'config/./secrets.json', dir, state)).toBe('pw: h******');
+  });
+
+  it('normalizes legacy search paths for direct cloakGrepText callers and tolerates malformed file URLs', () => {
+    const state = loadState(
+      writeConfig({
+        patterns: [
+          { filePattern: 'secrets/**', cloakPattern: 'hunter2' },
+          { filePattern: 'ignored', cloakPattern: 'globalSecret', global: true },
+        ],
+      }),
+    );
+    hostVersion = '1.8.0';
+    expect(cloakGrepText('key:1: pw: hunter2', [], '@secrets', dir, state)).toBe('key:1: pw: h******');
+    expect(cloakText('val: globalSecret', 'file:///tmp/%ZZ', dir, state)).toBe('val: g***********');
+
+    const disabled = loadState(writeConfig({ enabled: false, patterns: [envRule] }));
+    expect(cloakText('API_KEY=sk-123', 'file:///tmp/%ZZ', dir, disabled)).toBe('API_KEY=sk-123');
   });
 
   it('with tryAllPatterns=false, stops at the first changing pattern per line', () => {

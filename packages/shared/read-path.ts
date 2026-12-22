@@ -35,7 +35,13 @@ function normalizePath(input: string, legacyReadTool = false): string {
   if (process.platform === 'win32') p = normalizeWindowsShellPath(p);
   if (p === '~') return homedir();
   if (p.startsWith('~/') || (process.platform === 'win32' && p.startsWith('~\\'))) return join(homedir(), p.slice(2));
-  if (p.startsWith('file://')) return fileURLToPath(p);
+  if (p.startsWith('file://')) {
+    try {
+      return fileURLToPath(p);
+    } catch {
+      return p;
+    }
+  }
   return p;
 }
 

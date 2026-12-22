@@ -270,9 +270,11 @@ describe('pi SDK binding', () => {
     expect(disposedDone).toBe(true);
   });
 
-  it('settles subscription errors as crashed, avoids leaking restored messages, marks the run failed, and releases cached runtime ownership', async () => {
+  it('settles resumed subscription errors as crashed without leaking prior reply/usage and releases cached runtime ownership', async () => {
     const dispose = vi.fn(async () => {});
     const sessionDispose = vi.fn();
+    const sessionFile = path.join(artifactsDir, 'prior-attempt.jsonl');
+    fs.writeFileSync(sessionFile, '{}\n');
     bindPiSdk({
       getAgentDir: () => artifactsDir,
       SettingsManager: { inMemory: () => ({}) },
@@ -282,12 +284,15 @@ describe('pi SDK binding', () => {
           return undefined;
         }
       },
-      SessionManager: { inMemory: () => ({ getSessionFile: () => undefined }) },
+      SessionManager: {
+        inMemory: () => ({ getSessionFile: () => undefined }),
+        open: () => ({ getSessionFile: () => sessionFile }),
+      },
       ModelRuntime: { create: async () => ({ dispose }) },
       createAgentSession: async () => ({
         session: {
           agent: { state: {} },
-          // Seeded with a restored assistant reply to verify failed pre-prompt subscribe never attributes it.
+          // Seeded with a restored assistant reply from the reopened resumeFile.
           messages: [
             {
               role: 'assistant',
@@ -307,7 +312,16 @@ describe('pi SDK binding', () => {
     } as unknown as PiSdk);
 
     const rt = createSubagentRuntime({ namespace: 'sdk-subscribe-throw', artifactsDir });
-    const res = await rt.spawn({ prompt: 'boom' });
+    const res = await rt.resumeDetached({
+      runId: 'resume-sub-err',
+      namespace: 'sdk-subscribe-throw',
+      status: 'aborted',
+      interrupted: true,
+      promptPreview: 'boom',
+      startedAt: Date.now(),
+      sessionFile,
+      resume: { prompt: 'boom', parentSession: path.join(artifactsDir, 'parent.jsonl'), cwd: artifactsDir },
+    }).done;
     expect(res).toMatchObject({
       ok: false,
       kind: 'crashed',
@@ -415,6 +429,143 @@ describe('pi SDK binding', () => {
     expect(queuedResult).toMatchObject({ ok: false, kind: 'aborted' });
     const persisted = readRunArtifacts(artifactsDir).find((r) => r.promptPreview === 'durable queued');
     expect(persisted).toMatchObject({ status: 'aborted', interrupted: true });
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it('does not re-mark an explicitly cancelled queued resume as interrupted on disposal', async () => {
+    let releasePrompt!: () => void;
+    const promptStarted = new Promise<void>((resolve) => {
+      releasePrompt = resolve;
+    });
+    let finishPrompt!: () => void;
+    const promptGate = new Promise<void>((resolve) => {
+      finishPrompt = resolve;
+    });
+
+    const dispose = vi.fn(async () => {});
+    bindPiSdk({
+      getAgentDir: () => artifactsDir,
+      SettingsManager: { inMemory: () => ({}) },
+      DefaultResourceLoader: class {
+        async reload() {}
+        getExtensions() {
+          return undefined;
+        }
+      },
+      SessionManager: { inMemory: () => ({ getSessionFile: () => undefined }) },
+      ModelRuntime: { create: async () => ({ dispose }) },
+      createAgentSession: async () => ({
+        session: {
+          agent: { state: {} },
+          messages: [{ role: 'assistant', content: [{ type: 'text', text: 'ok' }], stopReason: 'stop' }],
+          subscribe: () => () => {},
+          prompt: async () => {
+            releasePrompt();
+            await promptGate;
+          },
+          abort: async () => {},
+          dispose: () => {},
+        },
+      }),
+    } as unknown as PiSdk);
+
+    const rt = createSubagentRuntime({ namespace: 'sdk-cancel-resume-dispose', maxConcurrent: 1, artifactsDir });
+    const first = rt.spawn({ prompt: 'first' });
+    const controller = new AbortController();
+    const queuedResume = rt.resumeDetached(
+      {
+        runId: 'cancelled-resume',
+        namespace: 'sdk-cancel-resume-dispose',
+        status: 'aborted',
+        interrupted: true,
+        promptPreview: 'cancelled resume',
+        startedAt: Date.now(),
+        resume: {
+          prompt: 'cancelled resume',
+          parentSession: path.join(artifactsDir, 'parent.jsonl'),
+          cwd: artifactsDir,
+        },
+      },
+      { signal: controller.signal },
+    ).done;
+    await promptStarted;
+
+    // Explicit user cancellation (not HOST_EXIT) before disposal must stay non-resumable.
+    controller.abort(new Error('user cancelled'));
+    const disposing = rt.dispose!();
+    finishPrompt();
+    const [, resumeResult] = await Promise.all([first, queuedResume]);
+    await disposing;
+
+    expect(resumeResult).toMatchObject({ ok: false, kind: 'aborted' });
+    const persisted = readRunArtifacts(artifactsDir).find((r) => r.runId === 'cancelled-resume');
+    expect(persisted?.status).toBe('aborted');
+    expect(persisted?.interrupted).toBeUndefined();
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it('does not leak parent history when a resumed fork is pre-aborted before prompting', async () => {
+    const dispose = vi.fn(async () => {});
+    const sessionFile = path.join(artifactsDir, 'fork-resume.jsonl');
+    fs.writeFileSync(sessionFile, '{}\n');
+    bindPiSdk({
+      getAgentDir: () => artifactsDir,
+      SettingsManager: { inMemory: () => ({}) },
+      DefaultResourceLoader: class {
+        async reload() {}
+        getExtensions() {
+          return undefined;
+        }
+      },
+      SessionManager: { open: () => ({ getSessionFile: () => sessionFile }) },
+      ModelRuntime: { create: async () => ({ dispose }) },
+      createAgentSession: async () => ({
+        session: {
+          agent: { state: {} },
+          messages: [
+            {
+              role: 'assistant',
+              content: [{ type: 'text', text: 'parent history answer' }],
+              usage: { input: 200, output: 80, cacheRead: 0, cacheWrite: 0, cost: { total: 0.9 } },
+              stopReason: 'stop',
+            },
+          ],
+          subscribe: () => () => {},
+          prompt: async () => {},
+          abort: async () => {},
+          dispose: () => {},
+        },
+      }),
+    } as unknown as PiSdk);
+
+    const controller = new AbortController();
+    controller.abort(HOST_EXIT);
+    const rt = createSubagentRuntime({ namespace: 'sdk-fork-preabort', artifactsDir });
+    const res = await rt.resumeDetached(
+      {
+        runId: 'fork-preabort',
+        namespace: 'sdk-fork-preabort',
+        status: 'aborted',
+        interrupted: true,
+        promptPreview: 'forked',
+        startedAt: Date.now(),
+        sessionFile,
+        resume: {
+          prompt: 'forked',
+          fork: true,
+          parentSession: path.join(artifactsDir, 'parent.jsonl'),
+          cwd: artifactsDir,
+        },
+      },
+      { signal: controller.signal },
+    ).done;
+    expect(res).toMatchObject({
+      ok: false,
+      kind: 'aborted',
+      text: '',
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    });
+    await rt.dispose!();
     expect(dispose).toHaveBeenCalledOnce();
   });
 });
