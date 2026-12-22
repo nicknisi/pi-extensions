@@ -355,4 +355,66 @@ describe('pi SDK binding', () => {
     await rt.dispose!();
     expect(dispose).toHaveBeenCalledOnce();
   });
+
+  it('preserves interrupted status for a queued durable run aborted with HOST_EXIT before disposal', async () => {
+    let releasePrompt!: () => void;
+    const promptStarted = new Promise<void>((resolve) => {
+      releasePrompt = resolve;
+    });
+    let finishPrompt!: () => void;
+    const promptGate = new Promise<void>((resolve) => {
+      finishPrompt = resolve;
+    });
+
+    const dispose = vi.fn(async () => {});
+    bindPiSdk({
+      getAgentDir: () => artifactsDir,
+      SettingsManager: { inMemory: () => ({}) },
+      DefaultResourceLoader: class {
+        async reload() {}
+        getExtensions() {
+          return undefined;
+        }
+      },
+      SessionManager: {
+        inMemory: () => ({ getSessionFile: () => undefined }),
+        create: () => ({ getSessionFile: () => undefined }),
+      },
+      ModelRuntime: { create: async () => ({ dispose }) },
+      createAgentSession: async () => ({
+        session: {
+          agent: { state: {} },
+          messages: [{ role: 'assistant', content: [{ type: 'text', text: 'ok' }], stopReason: 'stop' }],
+          subscribe: () => () => {},
+          prompt: async () => {
+            releasePrompt();
+            await promptGate;
+          },
+          abort: async () => {},
+          dispose: () => {},
+        },
+      }),
+    } as unknown as PiSdk);
+
+    const rt = createSubagentRuntime({ namespace: 'sdk-durable-dispose', maxConcurrent: 1, artifactsDir });
+    const first = rt.spawn({ prompt: 'first' });
+    const controller = new AbortController();
+    const queued = rt.spawn({
+      prompt: 'durable queued',
+      parentSession: path.join(artifactsDir, 'parent.jsonl'),
+      signal: controller.signal,
+    });
+    await promptStarted;
+
+    controller.abort(HOST_EXIT);
+    const disposing = rt.dispose!();
+    finishPrompt();
+    const [, queuedResult] = await Promise.all([first, queued]);
+    await disposing;
+
+    expect(queuedResult).toMatchObject({ ok: false, kind: 'aborted' });
+    const persisted = readRunArtifacts(artifactsDir).find((r) => r.promptPreview === 'durable queued');
+    expect(persisted).toMatchObject({ status: 'aborted', interrupted: true });
+    expect(dispose).toHaveBeenCalledOnce();
+  });
 });

@@ -344,6 +344,36 @@ describe('tool_result hook', () => {
     }
   });
 
+  it('inherits saved shell-output rules when grep targets the log by exact filename glob', async () => {
+    writeConfig({ patterns: [envRule] });
+    const onToolResult = await loadExtension();
+    const fullOutputPath = join(dir, 'pi-bash-grep.log');
+    await onToolResult(result('bash', 'API_KEY=sk-abc123', { command: 'cat .env' }, { fullOutputPath }), { cwd: dir });
+
+    const grep = await onToolResult(
+      result('grep', 'pi-bash-grep.log:1: API_KEY=sk-abc123', { pattern: 'API_KEY', glob: 'pi-bash-grep.log' }),
+      { cwd: dir },
+    );
+    expect(grep?.content[0]!.text).toBe('pi-bash-grep.log:1: API_KEY=*********');
+  });
+
+  it('joins grep result filenames against both requested and resolved fallback directories', async () => {
+    const curlyDir = join(dir, 'it\u2019s');
+    mkdirSync(curlyDir, { recursive: true });
+    writeFileSync(join(curlyDir, 'key'), 'pw: hunter2');
+    try {
+      writeConfig({ patterns: [{ filePattern: "it's/key", cloakPattern: 'hunter2' }] });
+      const onToolResult = await loadExtension();
+
+      const grep = await onToolResult(result('grep', 'key:1: pw: hunter2', { pattern: 'hunter2', path: "it's" }), {
+        cwd: dir,
+      });
+      expect(grep?.content[0]!.text).toBe('key:1: pw: h******');
+    } finally {
+      rmSync(curlyDir, { recursive: true, force: true });
+    }
+  });
+
   it('fails closed when the config file exists but cannot be parsed', async () => {
     writeConfig('{ not json');
     const onToolResult = await loadExtension();

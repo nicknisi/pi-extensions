@@ -444,13 +444,14 @@ const GREP_LINE = /^(.*?)(?::\d+: |-\d+- )/;
 export function cloakGrepText(
   rawText: string,
   inputPaths: string[],
-  searchPath: string | undefined,
+  searchPaths: string | string[] | undefined,
   cwd: string,
   state: RuntimeState,
   extraSources: PathSource[] = [],
 ): string {
   if (!state.config.enabled) return rawText;
 
+  const baseDirs = toArray(searchPaths);
   const lines = rawText.split('\n');
   const out: string[] = [];
   for (let index = 0; index < lines.length;) {
@@ -470,7 +471,8 @@ export function cloakGrepText(
       bodies.push(lines[index]!.slice(prefix[0].length));
     }
 
-    const paths = [...inputPaths, linePath, join(searchPath ?? '.', linePath)];
+    const joined = baseDirs.length > 0 ? baseDirs.map((dir) => join(dir, linePath)) : [join('.', linePath)];
+    const paths = [...inputPaths, linePath, ...joined];
     const masked = cloakResolvedText(bodies.join('\n'), paths, cwd, state, extraSources).split('\n');
     if (masked.length === prefixes.length) {
       out.push(...masked.map((body, i) => prefixes[i] + body));
@@ -533,7 +535,7 @@ export default function (pi: ExtensionAPI) {
     const strings = (...values: unknown[]) => values.filter((v): v is string => typeof v === 'string' && v !== '');
     let rawPaths: string[];
     let sourceLookupPaths: string[];
-    let searchPath: string | undefined;
+    let searchPaths: string[] = [];
     if (event.toolName === 'read') {
       const readPaths = strings(input.path);
       if (readPaths.length === 0) return undefined;
@@ -542,9 +544,9 @@ export default function (pi: ExtensionAPI) {
     } else if (event.toolName === 'grep') {
       const hasPath = typeof input.path === 'string' && input.path !== '';
       const resolvedPath = hasPath ? resolvePiReadPath(input.path as string, ctx.cwd, VERSION) : undefined;
-      searchPath = resolvedPath;
-      rawPaths = [...(hasPath ? readPathSpecs(input.path as string, ctx.cwd) : []), ...strings(input.glob)];
-      sourceLookupPaths = strings(resolvedPath);
+      searchPaths = hasPath ? readPathSpecs(input.path as string, ctx.cwd) : [];
+      rawPaths = [...searchPaths, ...strings(input.glob)];
+      sourceLookupPaths = strings(resolvedPath, input.glob);
     } else {
       // shortcut: shell output is matched to rules by the file names its command mentions (`cat .env`); a secret
       // printed without naming its file (`env`, `rg KEY`) needs a `global` rule. Keep both literal tokens and
@@ -573,7 +575,7 @@ export default function (pi: ExtensionAPI) {
 
       const cloakedText =
         event.toolName === 'grep'
-          ? cloakGrepText(part.text, rawPaths, searchPath, ctx.cwd, state, extraSources)
+          ? cloakGrepText(part.text, rawPaths, searchPaths, ctx.cwd, state, extraSources)
           : cloakResolvedText(part.text, rawPaths, ctx.cwd, state, extraSources);
       if (cloakedText === part.text) {
         return part;

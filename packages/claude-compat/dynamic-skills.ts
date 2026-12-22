@@ -129,35 +129,45 @@ export function buildSkillPrompt(name: string, filePath: string, body: string, a
   return trimmed ? `${block}\n\n${trimmed}` : block;
 }
 
+// Exact continuation footers emitted by pi's built-in read tool.
 const READ_FOOTER_RE =
-  /\n\n\[(?:Showing lines \d+-\d+ of \d+[^\n]*|\d+ more lines in file)\. Use offset=\d+ to continue\.\]$/;
+  /\n\n\[(?:Showing lines \d+-\d+ of \d+(?: \(\d+(?:\.\d+)?(?:B|KB|MB|GB) limit\))?|\d+ more lines in file)\. Use offset=\d+ to continue\.\]$/;
 
 /**
  * Verify that `text` returned by pi's `read` tool matches the canonical registered
- * skill file on disk (accounting for optional `offset`/`limit` and truncation footer),
- * preventing a TOCTOU fallback from executing commands read from an unregistered lookalike.
+ * skill file on disk (accounting for optional `offset`/`limit` and pi's exact
+ * continuation footer). Returns the verified `{ body, footer }` pair on match,
+ * or `undefined` if provenance cannot be confirmed (preventing TOCTOU fallbacks
+ * or forged footers from executing unverified placeholders).
  */
-function matchesRegisteredFile(filePath: string, text: string, offset?: number, limit?: number): boolean {
+function splitVerifiedReadText(
+  filePath: string,
+  text: string,
+  offset?: number,
+  limit?: number,
+): { body: string; footer: string } | undefined {
   let fileContent: string;
   try {
     fileContent = readFileSync(filePath, 'utf-8');
   } catch {
-    return false;
+    return undefined;
   }
-  const body = text.replace(READ_FOOTER_RE, '');
+  const footerMatch = READ_FOOTER_RE.exec(text);
+  const footer = footerMatch?.[0] ?? '';
+  const body = footer ? text.slice(0, -footer.length) : text;
   const startLine = typeof offset === 'number' && Number.isInteger(offset) && offset >= 1 ? offset - 1 : 0;
   const allLines = fileContent.split('\n');
-  if (startLine >= allLines.length) return false;
+  if (startLine >= allLines.length) return undefined;
   const maxLines =
     typeof limit === 'number' && Number.isInteger(limit) && limit >= 0
       ? Math.min(allLines.length - startLine, limit)
       : allLines.length - startLine;
   const bodyLines = body.split('\n');
-  if (bodyLines.length > maxLines) return false;
+  if (bodyLines.length > maxLines) return undefined;
   for (let i = 0; i < bodyLines.length; i++) {
-    if (bodyLines[i] !== allLines[startLine + i]) return false;
+    if (bodyLines[i] !== allLines[startLine + i]) return undefined;
   }
-  return true;
+  return { body, footer };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -211,24 +221,24 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    // Confirm the returned content actually came from the registered file (guards against
-    // a deleted lookalike causing post-read fallback resolution to land on a registered skill).
-    const verified = event.content.every(
-      (block) =>
-        block.type !== 'text' ||
-        matchesRegisteredFile(resolved, (block as { text: string }).text, input.offset, input.limit),
-    );
-    if (!verified) {
-      ctx.ui.notify(`Skipped !\`cmd\` expansion: read content did not match registered ${input.path}`, 'warning');
-      return;
+    // Confirm every text block actually came from the registered file (guards against
+    // a deleted lookalike or fabricated truncation footer executing unverified commands).
+    const verifiedBlocks = new Map<unknown, { body: string; footer: string }>();
+    for (const block of event.content) {
+      if (block.type !== 'text') continue;
+      const verified = splitVerifiedReadText(resolved, (block as { text: string }).text, input.offset, input.limit);
+      if (!verified) {
+        ctx.ui.notify(`Skipped !\`cmd\` expansion: read content did not match registered ${input.path}`, 'warning');
+        return;
+      }
+      verifiedBlocks.set(block, verified);
     }
 
     const newContent = await Promise.all(
       event.content.map(async (block) => {
-        if (block.type !== 'text') return block;
-        const text = (block as { text: string }).text;
-        if (!HAS_CMD.test(text)) return block;
-        return { ...block, text: await expandCommands(text, ctx.cwd, ctx.signal) };
+        const verified = verifiedBlocks.get(block);
+        if (!verified || !HAS_CMD.test(verified.body)) return block;
+        return { ...block, text: (await expandCommands(verified.body, ctx.cwd, ctx.signal)) + verified.footer };
       }),
     );
 

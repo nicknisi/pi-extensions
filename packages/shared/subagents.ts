@@ -1132,8 +1132,10 @@ export function createSubagentRuntime(options: {
     await globalSlots.acquire(globalLimit);
     try {
       if (disposed && !options.parent) {
-        const result = fail(runId, 'crashed', 'Subagent runtime is disposed', startedAt);
-        if (resumed) {
+        const keepInterrupted =
+          resumed !== undefined || Boolean(record.resume && opts.signal?.aborted && opts.signal.reason === HOST_EXIT);
+        const result = fail(runId, keepInterrupted ? 'aborted' : 'crashed', 'Subagent runtime is disposed', startedAt);
+        if (keepInterrupted) {
           record.status = 'aborted';
           record.interrupted = true;
           record.endedAt = Date.now();
@@ -1214,6 +1216,7 @@ export function createSubagentRuntime(options: {
     // session file, or leave the record 'running' under this pid (the sweep only
     // reaps dead hosts). A resumed run's worktree holds earlier work, so it is
     // never removed here.
+    const hostInterrupted = () => Boolean(record.resume && opts.signal?.aborted && opts.signal.reason === HOST_EXIT);
     let createdForkFile: string | undefined;
     const cleanupFailedSetup = (error: string, { preserveInterrupted = false } = {}): void => {
       if (createdForkFile) {
@@ -1228,7 +1231,7 @@ export function createSubagentRuntime(options: {
         removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
         record.worktree = undefined;
       }
-      if (preserveInterrupted && resumed) {
+      if (preserveInterrupted && (resumed || hostInterrupted())) {
         record.status = 'aborted';
         record.endedAt = Date.now();
         record.error = error;
@@ -1461,10 +1464,11 @@ export function createSubagentRuntime(options: {
           settingsManager,
         }));
       } catch (err) {
-        // spawn() never rejects: a setup throw settles as a typed crash.
+        // spawn() never rejects: a setup throw settles as a typed crash (or aborted on HOST_EXIT disposal).
         const error = err instanceof Error ? err.message : String(err);
+        const disposedHostInterrupt = !parent && disposed && hostInterrupted();
         cleanupFailedSetup(error, { preserveInterrupted: inExtensionSetup || (!parent && disposed) });
-        return fail(runId, 'crashed', error, startedAt);
+        return fail(runId, disposedHostInterrupt ? 'aborted' : 'crashed', error, startedAt);
       }
 
       let abortReason: string | undefined;
@@ -1624,12 +1628,18 @@ export function createSubagentRuntime(options: {
       }
 
       const messages = session.messages as readonly any[];
-      const text = prompted ? lastAssistantText(opts.fork ? ownMessages : messages) : '';
+      const text = prompted
+        ? lastAssistantText(opts.fork ? ownMessages : messages)
+        : resumeFile && !promptError
+          ? lastAssistantText(messages)
+          : '';
       const usage = prompted
         ? opts.fork
           ? { ...liveUsage }
           : sumUsage(messages)
-        : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+        : resumeFile && !promptError
+          ? sumUsage(messages)
+          : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
       const stateError = childSessionError(session);
       try {
         unsubscribe?.();
