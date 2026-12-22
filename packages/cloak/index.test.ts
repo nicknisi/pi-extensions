@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,11 +10,20 @@ const dir = await vi.hoisted(async () => {
   const { join } = await import('node:path');
   return mkdtempSync(join(tmpdir(), 'cloak-'));
 });
-vi.mock('@earendil-works/pi-coding-agent', () => ({ getAgentDir: () => dir }));
+let hostVersion = '1.11.0';
+vi.mock('@earendil-works/pi-coding-agent', () => ({
+  getAgentDir: () => dir,
+  get VERSION() {
+    return hostVersion;
+  },
+}));
 
-const { cloakText, loadState, default: cloak } = await import('./index.js');
+const { cloakGrepText, cloakText, loadState, default: cloak } = await import('./index.js');
 
-afterEach(() => rmSync(join(dir, 'cloak.json'), { force: true }));
+afterEach(() => {
+  hostVersion = '1.11.0';
+  rmSync(join(dir, 'cloak.json'), { force: true });
+});
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 function writeConfig(config: unknown): string {
@@ -193,6 +202,194 @@ describe('tool_result hook', () => {
       await onToolResult(result('read', 'pw: hunter2', { path: join(dir, 'other/config/secrets.json') }), { cwd: dir }),
     ).toBeUndefined();
   });
+  it('keeps a leading @ on read paths so @-prefixed rules match', async () => {
+    writeConfig({ patterns: [{ filePattern: '@secrets/**', cloakPattern: 'hunter2' }] });
+    const onToolResult = await loadExtension();
+    const read = await onToolResult(result('read', 'pw: hunter2', { path: '@secrets/.env' }), { cwd: dir });
+    expect(read?.content[0]!.text).toBe('pw: h******');
+    expect(await onToolResult(result('read', 'pw: hunter2', { path: 'secrets/.env' }), { cwd: dir })).toBeUndefined();
+  });
+
+  it('strips a leading @ on legacy Pi < 1.11 hosts for both file globs and saved shell-output lookups', async () => {
+    hostVersion = '1.8.0';
+    writeConfig({ patterns: [{ filePattern: 'secrets/**', cloakPattern: 'hunter2' }] });
+    const onToolResult = await loadExtension();
+
+    const read = await onToolResult(result('read', 'pw: hunter2', { path: '@secrets/.env' }), { cwd: dir });
+    expect(read?.content[0]!.text).toBe('pw: h******');
+
+    const fullOutputPath = join(dir, 'pi-bash-legacy.log');
+    await onToolResult(result('bash', 'pw: hunter2', { command: 'cat secrets/.env' }, { fullOutputPath }), {
+      cwd: dir,
+    });
+    const savedRead = await onToolResult(result('read', 'pw: hunter2', { path: `@${fullOutputPath}` }), { cwd: '/' });
+    expect(savedRead?.content[0]!.text).toBe('pw: h******');
+  });
+
+  it('preserves leading whitespace in directory names when resolving absolute globs', async () => {
+    writeConfig({ patterns: [{ filePattern: join(dir, ' secrets/**'), cloakPattern: 'hunter2' }] });
+    const onToolResult = await loadExtension();
+
+    const read = await onToolResult(result('read', 'pw: hunter2', { path: ' secrets/key' }), { cwd: dir });
+    expect(read?.content[0]!.text).toBe('pw: h******');
+  });
+
+  it('matches @-prefixed shell file arguments (e.g. curl -w @.env) and preserves them for saved shell output', async () => {
+    writeConfig({ patterns: [envRule] });
+    const onToolResult = await loadExtension();
+    const fullOutputPath = join(dir, 'pi-bash-curl.log');
+
+    const bash = await onToolResult(
+      result(
+        'bash',
+        'API_KEY=sk-abc123',
+        { command: 'curl -s -o /dev/null -w @.env file:///dev/null' },
+        { fullOutputPath },
+      ),
+      { cwd: dir },
+    );
+    expect(bash?.content[0]!.text).toBe('API_KEY=*********');
+
+    const savedRead = await onToolResult(result('read', 'API_KEY=sk-abc123', { path: fullOutputPath }), { cwd: '/' });
+    expect(savedRead?.content[0]!.text).toBe('API_KEY=*********');
+  });
+
+  it('resolves Unicode-space fallback spellings for read rules and saved output, while keeping existing lookalikes distinct', async () => {
+    const plainDir = join(dir, 'private keys');
+    const nbspDir = join(dir, 'private\u00A0keys');
+    const outPlainDir = join(dir, 'temp out');
+    const outNbspDir = join(dir, 'temp\u00A0out');
+    mkdirSync(plainDir, { recursive: true });
+    mkdirSync(outPlainDir, { recursive: true });
+    writeFileSync(join(plainDir, 'token'), 'SECRET=hunter2');
+    try {
+      writeConfig({ patterns: [envRule, { filePattern: 'private keys/**', cloakPattern: 'hunter2' }] });
+      const onToolResult = await loadExtension();
+
+      // Absent nbsp spelling falls back to existing plain-space file, so the rule masks it.
+      const fallback = await onToolResult(result('read', 'SECRET=hunter2', { path: 'private\u00A0keys/token' }), {
+        cwd: dir,
+      });
+      expect(fallback?.content[0]!.text).toBe('SECRET=h******');
+
+      // Saved output lookup also follows the fallback spelling (`out.log` only masks via saved `.env` provenance).
+      const savedPlain = join(outPlainDir, 'out.log');
+      writeFileSync(savedPlain, 'API_KEY=sk-abc123');
+      await onToolResult(result('bash', 'API_KEY=sk-abc123', { command: 'cat .env' }, { fullOutputPath: savedPlain }), {
+        cwd: dir,
+      });
+      const savedFallback = await onToolResult(
+        result('read', 'API_KEY=sk-abc123', { path: join(outNbspDir, 'out.log') }),
+        { cwd: '/' },
+      );
+      expect(savedFallback?.content[0]!.text).toBe('API_KEY=*********');
+
+      // When the literal nbsp file also exists on Pi 1.11+, Pi opens the literal file, not the plain-space one.
+      mkdirSync(nbspDir, { recursive: true });
+      writeFileSync(join(nbspDir, 'token'), 'SECRET=hunter2');
+      const literal = await onToolResult(result('read', 'SECRET=hunter2', { path: 'private\u00A0keys/token' }), {
+        cwd: dir,
+      });
+      expect(literal).toBeUndefined();
+    } finally {
+      rmSync(plainDir, { recursive: true, force: true });
+      rmSync(nbspDir, { recursive: true, force: true });
+      rmSync(outPlainDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves literal @-prefixed shell filenames even on legacy Pi < 1.11 hosts', async () => {
+    hostVersion = '1.8.0';
+    writeConfig({ patterns: [{ filePattern: '@secrets/**', cloakPattern: 'hunter2' }] });
+    const onToolResult = await loadExtension();
+    const bash = await onToolResult(result('bash', 'pw: hunter2', { command: 'cat @secrets/key' }), { cwd: dir });
+    expect(bash?.content[0]!.text).toBe('pw: h******');
+  });
+
+  it('matches parent-relative rules (../secrets/**) for grep and legacy @-prefixed reads', async () => {
+    const workDir = join(dir, 'work');
+    mkdirSync(workDir, { recursive: true });
+    try {
+      writeConfig({ patterns: [{ filePattern: '../secrets/**', cloakPattern: 'hunter2' }] });
+      const onToolResult = await loadExtension();
+
+      const grep = await onToolResult(
+        result('grep', 'app.env:1: pw: hunter2', { pattern: 'hunter2', path: '../secrets' }),
+        { cwd: workDir },
+      );
+      expect(grep?.content[0]!.text).toBe('app.env:1: pw: h******');
+
+      hostVersion = '1.8.0';
+      const legacyRead = await onToolResult(result('read', 'pw: hunter2', { path: '@../secrets/key' }), {
+        cwd: workDir,
+      });
+      expect(legacyRead?.content[0]!.text).toBe('pw: h******');
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps requested raw spelling alongside resolved fallback so rules on either spelling match', async () => {
+    const curlyDir = join(dir, 'it\u2019s');
+    mkdirSync(curlyDir, { recursive: true });
+    writeFileSync(join(curlyDir, 'key'), 'pw: hunter2');
+    try {
+      writeConfig({ patterns: [{ filePattern: "it's/**", cloakPattern: 'hunter2' }] });
+      const onToolResult = await loadExtension();
+
+      const read = await onToolResult(result('read', 'pw: hunter2', { path: "it's/key" }), { cwd: dir });
+      expect(read?.content[0]!.text).toBe('pw: h******');
+    } finally {
+      rmSync(curlyDir, { recursive: true, force: true });
+    }
+  });
+
+  it('inherits saved shell-output rules when grep targets the log by exact filename glob', async () => {
+    writeConfig({ patterns: [envRule] });
+    const onToolResult = await loadExtension();
+    const fullOutputPath = join(dir, 'pi-bash-grep.log');
+    await onToolResult(result('bash', 'API_KEY=sk-abc123', { command: 'cat .env' }, { fullOutputPath }), { cwd: dir });
+
+    const grep = await onToolResult(
+      result('grep', 'pi-bash-grep.log:1: API_KEY=sk-abc123', { pattern: 'API_KEY', glob: 'pi-bash-grep.log' }),
+      { cwd: dir },
+    );
+    expect(grep?.content[0]!.text).toBe('pi-bash-grep.log:1: API_KEY=*********');
+  });
+
+  it('inherits saved shell-output rules when grep passes a separate search directory and exact filename glob', async () => {
+    writeConfig({ patterns: [envRule] });
+    const onToolResult = await loadExtension();
+    const fullOutputPath = join(dir, 'pi-bash-crossdir.log');
+    await onToolResult(result('bash', 'API_KEY=sk-abc123', { command: 'cat .env' }, { fullOutputPath }), { cwd: dir });
+
+    const grep = await onToolResult(
+      result('grep', 'pi-bash-crossdir.log:1: API_KEY=sk-abc123', {
+        pattern: 'API_KEY',
+        path: dir,
+        glob: 'pi-bash-crossdir.log',
+      }),
+      { cwd: '/' },
+    );
+    expect(grep?.content[0]!.text).toBe('pi-bash-crossdir.log:1: API_KEY=*********');
+  });
+
+  it('joins grep result filenames against both requested and resolved fallback directories', async () => {
+    const curlyDir = join(dir, 'it\u2019s');
+    mkdirSync(curlyDir, { recursive: true });
+    writeFileSync(join(curlyDir, 'key'), 'pw: hunter2');
+    try {
+      writeConfig({ patterns: [{ filePattern: "it's/key", cloakPattern: 'hunter2' }] });
+      const onToolResult = await loadExtension();
+
+      const grep = await onToolResult(result('grep', 'key:1: pw: hunter2', { pattern: 'hunter2', path: "it's" }), {
+        cwd: dir,
+      });
+      expect(grep?.content[0]!.text).toBe('key:1: pw: h******');
+    } finally {
+      rmSync(curlyDir, { recursive: true, force: true });
+    }
+  });
 
   it('fails closed when the config file exists but cannot be parsed', async () => {
     writeConfig('{ not json');
@@ -248,6 +445,46 @@ describe('cloakText', () => {
   it('keeps per-line ^/$ anchoring and CRLF line endings', () => {
     const state = loadState(writeConfig({ patterns: [envRule] }));
     expect(cloakText('# c\r\nA=1\r\nB=22\r\n', '.env', dir, state)).toBe('# c\r\nA=*\r\nB=**\r\n');
+  });
+
+  it('applies active Pi host read-path normalization for direct cloakText callers', () => {
+    const state = loadState(
+      writeConfig({
+        patterns: [
+          { filePattern: 'secrets/**', cloakPattern: 'hunter2' },
+          { filePattern: '@secrets/**', cloakPattern: 'topsecret' },
+        ],
+      }),
+    );
+    hostVersion = '1.11.0';
+    expect(cloakText('pw: hunter2 / topsecret', '@secrets/key', dir, state)).toBe('pw: hunter2 / t********');
+
+    hostVersion = '1.8.0';
+    expect(cloakText('pw: hunter2 / topsecret', '@secrets/key', dir, state)).toBe('pw: h****** / topsecret');
+  });
+
+  it('preserves raw path spellings for direct cloakText callers (e.g. config/./secrets.json)', () => {
+    const state = loadState(
+      writeConfig({ patterns: [{ filePattern: 'config/./secrets.json', cloakPattern: 'hunter2' }] }),
+    );
+    expect(cloakText('pw: hunter2', 'config/./secrets.json', dir, state)).toBe('pw: h******');
+  });
+
+  it('normalizes legacy search paths for direct cloakGrepText callers and tolerates malformed file URLs', () => {
+    const state = loadState(
+      writeConfig({
+        patterns: [
+          { filePattern: 'secrets/**', cloakPattern: 'hunter2' },
+          { filePattern: 'ignored', cloakPattern: 'globalSecret', global: true },
+        ],
+      }),
+    );
+    hostVersion = '1.8.0';
+    expect(cloakGrepText('key:1: pw: hunter2', [], '@secrets', dir, state)).toBe('key:1: pw: h******');
+    expect(cloakText('val: globalSecret', 'file:///tmp/%ZZ', dir, state)).toBe('val: g***********');
+
+    const disabled = loadState(writeConfig({ enabled: false, patterns: [envRule] }));
+    expect(cloakText('API_KEY=sk-123', 'file:///tmp/%ZZ', dir, disabled)).toBe('API_KEY=sk-123');
   });
 
   it('with tryAllPatterns=false, stops at the first changing pattern per line', () => {

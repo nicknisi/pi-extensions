@@ -254,3 +254,111 @@ it('does not touch the expansion state of print, JSON, and RPC runtimes', () => 
     expect(ctx.ui.setToolsExpanded).not.toHaveBeenCalled();
   }
 });
+
+it('reuses expanded Frame lines across unchanged renders and drops them on invalidate', () => {
+  const { ctx } = install();
+  const base = createBashToolDefinition(process.cwd());
+  const component = row('bash', base);
+  component.updateResult(result);
+  component.setExpanded(true);
+  const first = component.render(80);
+  const second = component.render(80);
+  expect(second).toBe(first);
+
+  // Invalidate the Frame instance directly (ToolExecutionComponent.invalidate() recreates it).
+  const wrapped = resolver!('bash', () => base as unknown as ReturnType<Parameters<ToolRendererResolver>[1]>)!;
+  const frame = wrapped.renderResult!(
+    { content: [{ type: 'text', text: '\nfirst\nsecond\nthird' }], details: { untouched: true } },
+    { expanded: true, isPartial: false },
+    ctx.ui.theme,
+    {
+      args: { command: 'echo hi' },
+      toolCallId: 'call-1',
+      invalidate: () => {},
+      lastComponent: undefined,
+      state: {},
+      cwd: process.cwd(),
+      executionStarted: true,
+      argsComplete: true,
+      isPartial: false,
+      expanded: true,
+      showImages: true,
+      isError: false,
+      durationMs: undefined,
+      outputPad: 1,
+      keyText: () => 'ctrl+o',
+      keyHint: () => 'ctrl+o',
+    },
+  )!;
+  const frameFirst = frame.render(80);
+  expect(frame.render(80)).toBe(frameFirst);
+  // Resize produces freshly laid-out lines at the new width.
+  const frameResized = frame.render(40);
+  expect(frameResized).not.toBe(frameFirst);
+  expect(frameResized.every((line) => visibleWidth(line) <= 40)).toBe(true);
+  // Invalidating clears the cache even at the same width.
+  frame.invalidate();
+  const frameAfter = frame.render(40);
+  expect(frameAfter).not.toBe(frameResized);
+  expect(frameAfter).toEqual(frameResized);
+
+  // Inner content mutation and call-frame bottom-padding state change both invalidate the cached output.
+  const innerText = new Text('initial', 0, 0);
+  const sharedState: Record<string, unknown> = {};
+  const custom = resolver!('custom', () => ({
+    renderCall: () => innerText,
+    renderResult: () => new Text('done', 0, 0),
+  }))!;
+  const callFrame = custom.renderCall!({}, ctx.ui.theme, {
+    args: {},
+    toolCallId: 'call-2',
+    invalidate: () => {},
+    lastComponent: undefined,
+    state: sharedState,
+    cwd: process.cwd(),
+    executionStarted: true,
+    argsComplete: true,
+    isPartial: true,
+    expanded: true,
+    showImages: true,
+    isError: false,
+    durationMs: undefined,
+    outputPad: 1,
+    keyText: () => 'ctrl+o',
+    keyHint: () => 'ctrl+o',
+  })!;
+  const callPending = callFrame.render(40);
+  expect(callFrame.render(40)).toBe(callPending);
+  // Changing inner text produces updated lines.
+  innerText.setText('updated');
+  const callUpdated = callFrame.render(40);
+  expect(callUpdated).not.toBe(callPending);
+  expect(callUpdated.map((l) => stripVTControlCharacters(l).trim())).toContain('updated');
+  // Recording a result flips the call frame's bottom blank padding off.
+  custom.renderResult!(
+    { content: [{ type: 'text', text: 'done' }], details: undefined },
+    { expanded: true, isPartial: false },
+    ctx.ui.theme,
+    {
+      args: {},
+      toolCallId: 'call-2',
+      invalidate: () => {},
+      lastComponent: undefined,
+      state: sharedState,
+      cwd: process.cwd(),
+      executionStarted: true,
+      argsComplete: true,
+      isPartial: false,
+      expanded: true,
+      showImages: true,
+      isError: false,
+      durationMs: undefined,
+      outputPad: 1,
+      keyText: () => 'ctrl+o',
+      keyHint: () => 'ctrl+o',
+    },
+  );
+  const callWithResult = callFrame.render(40);
+  expect(callWithResult).not.toBe(callUpdated);
+  expect(callWithResult).toHaveLength(callUpdated.length - 1);
+});
