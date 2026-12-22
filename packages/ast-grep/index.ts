@@ -1,7 +1,13 @@
 // Adapted from dannote/dot-pi extensions/ast-grep.ts. See THIRD_PARTY_NOTICES.md.
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { type ExtensionAPI, truncateHead, truncateLine, withFileMutationQueue } from '@earendil-works/pi-coding-agent';
+import {
+  type ExtensionAPI,
+  truncateHead,
+  truncateLine,
+  VERSION,
+  withFileMutationQueue,
+} from '@earendil-works/pi-coding-agent';
 import { declareUnlessSearchable } from '@nicknisi/pi-shared/tools';
 import { Type, type Static } from 'typebox';
 
@@ -69,6 +75,18 @@ function bounded(output: string) {
   };
 }
 
+/** Pi < 1.11 stripped a leading `@` from file tool paths; match the active host. */
+export function resolveTargetPath(
+  rawPath: string | undefined,
+  cwd: string,
+  version: string | undefined = VERSION,
+): string {
+  const input = rawPath ?? '.';
+  const match = /^(\d+)\.(\d+)/.exec(version ?? '');
+  const legacy = match !== null && (Number(match[1]) < 1 || (Number(match[1]) === 1 && Number(match[2]) < 11));
+  return resolve(cwd, legacy ? input.replace(/^@/, '') : input);
+}
+
 async function run(
   pi: Pick<ExtensionAPI, 'exec'>,
   versionChecked: { ok: boolean },
@@ -81,7 +99,7 @@ async function run(
   if (rewrite && (typeof params.path !== 'string' || !params.path.trim())) {
     throw new Error('ast_rewrite requires an explicit file path.');
   }
-  const path = resolve(cwd, params.path ?? '.');
+  const path = resolveTargetPath(params.path, cwd);
   const execute = async () => {
     signal?.throwIfAborted();
     const info = rewrite

@@ -30,7 +30,7 @@
  * Without this guard, `read`ing a hostile SKILL.md is remote code execution.
  */
 
-import { stripFrontmatter, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { stripFrontmatter, VERSION, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { exec as execCb } from 'node:child_process';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -96,9 +96,17 @@ function canonical(path: string): string {
   }
 }
 
-// Replicated from pi 1.11.0 utils/paths.js + core/tools/path-utils.js (not exported).
+// Replicated from pi utils/paths.js + core/tools/path-utils.js (not exported).
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const NARROW_NO_BREAK_SPACE = '\u202F';
+
+function isLegacyPathHost(version: string | undefined = VERSION): boolean {
+  const match = /^(\d+)\.(\d+)/.exec(version ?? '');
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major < 1 || (major === 1 && minor < 11);
+}
 
 function normalizeWindowsShellPath(filePath: string): string {
   if (!filePath.startsWith('/') || filePath.startsWith('//') || filePath.includes('\\')) return filePath;
@@ -107,8 +115,12 @@ function normalizeWindowsShellPath(filePath: string): string {
   return `${match[1]!.toUpperCase()}:\\${match[2]?.replaceAll('/', '\\') ?? ''}`;
 }
 
-function piNormalizePath(input: string): string {
+function piNormalizePath(input: string, legacyReadTool = false): string {
   let p = input;
+  if (legacyReadTool) {
+    p = p.replace(UNICODE_SPACES, ' ');
+    if (p.startsWith('@')) p = p.slice(1);
+  }
   if (process.platform === 'win32') p = normalizeWindowsShellPath(p);
   if (p === '~') return homedir();
   if (p.startsWith('~/') || (process.platform === 'win32' && p.startsWith('~\\'))) return join(homedir(), p.slice(2));
@@ -160,8 +172,25 @@ function resolveToCwd(filePath: string, cwd: string): string {
   return isAbsolute(p) ? resolve(p) : resolve(piNormalizePath(cwd), p);
 }
 
-/** Mirror of pi 1.11's resolveReadPath: the file the read tool actually opens. */
-function piResolveReadPath(filePath: string, cwd: string): string {
+function entryExists(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== 'ENOENT';
+  }
+}
+
+/** Mirror of pi's resolveReadPath for the active host version (pi < 1.11 vs >= 1.11). */
+function piResolveReadPath(filePath: string, cwd: string, legacy = isLegacyPathHost()): string {
+  if (legacy) {
+    const p = piNormalizePath(filePath, true);
+    const resolved = isAbsolute(p) ? resolve(p) : resolve(piNormalizePath(cwd), p);
+    for (const candidate of variants(resolved)) {
+      if (entryExists(candidate)) return candidate;
+    }
+    return resolved;
+  }
   const candidates: string[] = [];
   const seen = new Set<string>();
   for (const spelling of spellings(filePath)) {
@@ -172,23 +201,17 @@ function piResolveReadPath(filePath: string, cwd: string): string {
     }
   }
   for (const candidate of candidates) {
-    try {
-      lstatSync(candidate);
-      return candidate;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return candidate;
-    }
+    if (entryExists(candidate)) return candidate;
   }
   return candidates[0]!;
 }
 
 /**
- * Resolve a read-tool path as pi 1.11's read tool does (keep leading `@` and
- * try the spelling as written before macOS and plain-space fallbacks, expand
- * `~`), then canonicalize symlinks, so the allowlist checks the file actually read.
+ * Resolve a read-tool path as the active pi host's read tool does, then
+ * canonicalize symlinks, so the allowlist checks the file actually opened.
  */
-export function normalizeReadPath(path: string, cwd: string): string {
-  return canonical(piResolveReadPath(path, cwd));
+export function normalizeReadPath(path: string, cwd: string, version: string | undefined = VERSION): string {
+  return canonical(piResolveReadPath(path, cwd, isLegacyPathHost(version)));
 }
 
 /**

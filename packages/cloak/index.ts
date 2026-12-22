@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { getAgentDir } from '@earendil-works/pi-coding-agent';
+import { getAgentDir, VERSION } from '@earendil-works/pi-coding-agent';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
@@ -89,6 +89,22 @@ function expandHome(value: string): string {
 
 function normalizePath(value: string): string {
   return normalizeSlashes(expandHome(value.trim()));
+}
+
+function isLegacyPathHost(version: string | undefined = VERSION): boolean {
+  const match = /^(\d+)\.(\d+)/.exec(version ?? '');
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major < 1 || (major === 1 && minor < 11);
+}
+
+function stripLeadingAt(value: string): string {
+  return value.startsWith('@') ? value.slice(1) : value;
+}
+
+function normalizeHostInput(value: string, legacy = isLegacyPathHost()): string {
+  return legacy ? stripLeadingAt(value) : value;
 }
 
 function stripLeadingDotSlash(value: string): string {
@@ -216,8 +232,9 @@ export function loadState(configPath: string = DEFAULT_CONFIG_PATH): RuntimeStat
 }
 
 function getPathCandidates(rawPath: string, cwd: string): string[] {
-  const cleanPath = normalizePath(rawPath);
-  const absolutePath = normalizePath(resolve(cwd, expandHome(rawPath.trim())));
+  const input = normalizeHostInput(rawPath);
+  const cleanPath = normalizePath(input);
+  const absolutePath = normalizePath(resolve(cwd, expandHome(input.trim())));
   // cwd-relative form, so `config/secrets.json` also matches `/abs/cwd/config/secrets.json` and `./config/secrets.json`.
   const relativePath = normalizeSlashes(relative(cwd, absolutePath));
   const candidates = [
@@ -470,7 +487,7 @@ export default function (pi: ExtensionAPI) {
   // selected rules for it, so a later read of that file is cloaked the same way. Keyed by absolute path.
   const fullOutputSources = new Map<string, PathSource[]>();
   const fullOutputSourcesFor = (paths: string[], cwd: string): PathSource[] =>
-    paths.flatMap((path) => fullOutputSources.get(resolve(cwd, expandHome(path.trim()))) ?? []);
+    paths.flatMap((path) => fullOutputSources.get(resolve(cwd, expandHome(normalizeHostInput(path).trim()))) ?? []);
 
   const reloadConfig = () => {
     state = loadState();

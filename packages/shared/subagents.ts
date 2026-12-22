@@ -1578,7 +1578,6 @@ export function createSubagentRuntime(options: {
     const stateError = childSessionError(session);
     unsubscribe();
     session.dispose();
-    await disposeOwnedRuntime();
     // If a forked child never prompted (e.g. aborted before prompt()), drop the
     // untouched fork file so neither cancels nor pre-prompt interrupts leave an
     // unused copy of the parent (an interrupted run restarts from opts.prompt instead).
@@ -1628,7 +1627,7 @@ export function createSubagentRuntime(options: {
     const sessionFile = opts.parentSession !== undefined ? sessionManager.getSessionFile() : undefined;
     record.sessionFile = sessionFile && fs.existsSync(sessionFile) ? sessionFile : undefined;
 
-    const finish = (result: SpawnResult): SpawnResult => {
+    const finish = async (result: SpawnResult): Promise<SpawnResult> => {
       if (result.ok) {
         record.status = 'completed';
       } else {
@@ -1647,6 +1646,9 @@ export function createSubagentRuntime(options: {
           // shortcut: a run that settles after its session was replaced (stale pi) goes unrecorded.
         }
       }
+      // Dispose any self-created fallback runtime after worktree/run finalization so a
+      // HOST_EXIT arriving while disposal awaits cannot alter worktree cleanup.
+      await disposeOwnedRuntime();
       return result;
     };
 

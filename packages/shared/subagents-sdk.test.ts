@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -8,7 +9,7 @@ vi.mock('@earendil-works/pi-coding-agent', () => {
   throw new Error('pi not installed');
 });
 
-import { bindPiSdk, createSubagentRuntime, readRunArtifacts, type PiSdk } from './subagents.js';
+import { bindPiSdk, createSubagentRuntime, HOST_EXIT, readRunArtifacts, type PiSdk } from './subagents.js';
 
 describe('pi SDK binding', () => {
   let artifactsDir: string;
@@ -96,5 +97,80 @@ describe('pi SDK binding', () => {
     expect(parentlessDispose).not.toHaveBeenCalled();
     await rt.dispose?.();
     expect(parentlessDispose).toHaveBeenCalledOnce();
+  });
+
+  it('preserves a completed child worktree if HOST_EXIT arrives while fallback ModelRuntime disposal is pending', async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-sdk-wt-'));
+    const subagentsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-sdk-sub-'));
+    const prevSubagentsDir = process.env.PI_SUBAGENTS_DIR;
+    process.env.PI_SUBAGENTS_DIR = subagentsRoot;
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+      fs.writeFileSync(path.join(repo, 'README.md'), 'hi\n');
+      execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+      const controller = new AbortController();
+      const dispose = vi.fn(async () => {
+        // Simulate session_shutdown firing HOST_EXIT while disposal is still awaiting.
+        controller.abort(HOST_EXIT);
+        await Promise.resolve();
+      });
+      bindPiSdk({
+        getAgentDir: () => artifactsDir,
+        SettingsManager: { inMemory: () => ({}) },
+        DefaultResourceLoader: class {
+          async reload() {}
+          getExtensions() {
+            return undefined;
+          }
+        },
+        SessionManager: { inMemory: () => ({ getSessionFile: () => undefined }) },
+        ModelRuntime: {
+          create: async () => ({
+            registerNativeProvider: () => {},
+            registerProvider: () => {},
+            dispose,
+          }),
+        },
+        createAgentSession: async () => ({
+          session: {
+            agent: { state: {} },
+            messages: [{ role: 'assistant', content: [{ type: 'text', text: 'done' }], stopReason: 'stop' }],
+            subscribe: () => () => {},
+            prompt: async () => {},
+            abort: async () => {},
+            dispose: () => {},
+          },
+        }),
+      } as unknown as PiSdk);
+
+      const rt = createSubagentRuntime({
+        namespace: 'sdk-wt-dispose',
+        artifactsDir,
+        parent: () => ({
+          modelRegistry: {
+            getRegisteredProviderIds: () => [],
+            getRegisteredNativeProvider: () => undefined,
+            getRegisteredProviderConfig: () => undefined,
+          } as never,
+          model: undefined,
+        }),
+      });
+
+      const res = await rt.spawn({ prompt: 'hi', cwd: repo, worktree: true, signal: controller.signal });
+      expect(res).toMatchObject({ ok: true, text: 'done' });
+      expect(dispose).toHaveBeenCalledOnce();
+      const run = rt.listRuns()[0];
+      expect(run?.worktree?.path).toBeTruthy();
+      expect(fs.existsSync(run!.worktree!.path)).toBe(true);
+    } finally {
+      if (prevSubagentsDir === undefined) delete process.env.PI_SUBAGENTS_DIR;
+      else process.env.PI_SUBAGENTS_DIR = prevSubagentsDir;
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(subagentsRoot, { recursive: true, force: true });
+    }
   });
 });

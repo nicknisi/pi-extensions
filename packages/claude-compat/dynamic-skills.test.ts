@@ -71,6 +71,25 @@ describe('normalizeReadPath', () => {
     expect(normalizeReadPath(registered, '/')).toBe(lookalike);
     expect(allow.has(normalizeReadPath(registered, '/'))).toBe(false);
   });
+  it('matches legacy Pi < 1.11 read resolution so allowlist checks the file older hosts open', () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dyn-')));
+    const registeredAt = join(dir, '@scope', 'SKILL.md');
+    const unregistered = join(dir, 'scope', 'SKILL.md');
+    mkdirSync(join(dir, '@scope'), { recursive: true });
+    mkdirSync(join(dir, 'scope'), { recursive: true });
+    writeFileSync(registeredAt, '');
+    writeFileSync(unregistered, '');
+    const allow = registeredSkillPaths(fakePi([registeredAt]).pi);
+
+    // On Pi 1.11+, read('@scope/SKILL.md') opens `@scope/SKILL.md` (registered).
+    expect(normalizeReadPath('@scope/SKILL.md', dir, '1.11.0')).toBe(registeredAt);
+    expect(allow.has(normalizeReadPath('@scope/SKILL.md', dir, '1.11.0'))).toBe(true);
+
+    // On Pi < 1.11, read('@scope/SKILL.md') strips `@` and opens `scope/SKILL.md` (unregistered).
+    expect(normalizeReadPath('@scope/SKILL.md', dir, '1.8.0')).toBe(unregistered);
+    expect(allow.has(normalizeReadPath('@scope/SKILL.md', dir, '1.8.0'))).toBe(false);
+    expect(normalizeReadPath('/nonexistent\u00A0dir/a\u3000b', '/cwd', '1.8.0')).toBe('/nonexistent dir/a b');
+  });
 });
 
 function fakePi(skillPaths: string[]) {

@@ -10,11 +10,20 @@ const dir = await vi.hoisted(async () => {
   const { join } = await import('node:path');
   return mkdtempSync(join(tmpdir(), 'cloak-'));
 });
-vi.mock('@earendil-works/pi-coding-agent', () => ({ getAgentDir: () => dir }));
+let hostVersion = '1.11.0';
+vi.mock('@earendil-works/pi-coding-agent', () => ({
+  getAgentDir: () => dir,
+  get VERSION() {
+    return hostVersion;
+  },
+}));
 
 const { cloakText, loadState, default: cloak } = await import('./index.js');
 
-afterEach(() => rmSync(join(dir, 'cloak.json'), { force: true }));
+afterEach(() => {
+  hostVersion = '1.11.0';
+  rmSync(join(dir, 'cloak.json'), { force: true });
+});
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 function writeConfig(config: unknown): string {
@@ -199,6 +208,22 @@ describe('tool_result hook', () => {
     const read = await onToolResult(result('read', 'pw: hunter2', { path: '@secrets/.env' }), { cwd: dir });
     expect(read?.content[0]!.text).toBe('pw: h******');
     expect(await onToolResult(result('read', 'pw: hunter2', { path: 'secrets/.env' }), { cwd: dir })).toBeUndefined();
+  });
+
+  it('strips a leading @ on legacy Pi < 1.11 hosts for both file globs and saved shell-output lookups', async () => {
+    hostVersion = '1.8.0';
+    writeConfig({ patterns: [{ filePattern: 'secrets/**', cloakPattern: 'hunter2' }] });
+    const onToolResult = await loadExtension();
+
+    const read = await onToolResult(result('read', 'pw: hunter2', { path: '@secrets/.env' }), { cwd: dir });
+    expect(read?.content[0]!.text).toBe('pw: h******');
+
+    const fullOutputPath = join(dir, 'pi-bash-legacy.log');
+    await onToolResult(result('bash', 'pw: hunter2', { command: 'cat secrets/.env' }, { fullOutputPath }), {
+      cwd: dir,
+    });
+    const savedRead = await onToolResult(result('read', 'pw: hunter2', { path: `@${fullOutputPath}` }), { cwd: '/' });
+    expect(savedRead?.content[0]!.text).toBe('pw: h******');
   });
 
   it('fails closed when the config file exists but cannot be parsed', async () => {
