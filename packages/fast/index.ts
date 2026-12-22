@@ -154,35 +154,45 @@ function attachRequestHooks(
   let lastFast: FastProvider | undefined;
   // Non-standard Google tier injected on the last request; cleared once its reply is handled.
   let lastGoogle: GoogleTier | undefined;
-  // `provider/model` key of the request that received Fast or Google tier injection.
+  // `provider/model` key and session state of the request that received injection.
   let lastModelKey: string | undefined;
-  // Failed HTTP status (429/529) and retry-after of that request; pi 1.6.1+ reports them here.
+  let lastState: FastState | undefined;
+  // Failed HTTP status (429/5xx) and retry-after of that request; pi 1.6.1+ reports them here.
   let failedStatus: number | undefined;
   let retryAfter: number | undefined;
   // This session's next request for the same model is pi's automatic retry of a rate-limited
   // one: send it at standard speed even if a short retry-after has passed. Scoped by session
-  // state and model key so a model switch or new session never loses Fast on an unrelated model.
+  // state and model key so an unrelated request never consumes or loses a pending retry.
   let retryStandardFor: { state: FastState; modelKey: string } | undefined;
   target.on('before_provider_request', (event, ctx) => {
     failedStatus = undefined;
     retryAfter = undefined;
-    const pendingRetry = retryStandardFor;
-    retryStandardFor = undefined;
     const state = stateFor(ctx);
     if (!state || !ctx.model) {
+      if (retryStandardFor !== undefined && retryStandardFor.state !== state) retryStandardFor = undefined;
       lastFast = undefined;
       lastGoogle = undefined;
       lastModelKey = undefined;
+      lastState = undefined;
       return;
     }
     const modelKey = `${ctx.model.provider}/${ctx.model.id}`;
-    const standard = pendingRetry !== undefined && pendingRetry.state === state && pendingRetry.modelKey === modelKey;
+    let standard = false;
+    if (retryStandardFor !== undefined) {
+      if (retryStandardFor.state !== state) {
+        retryStandardFor = undefined;
+      } else if (retryStandardFor.modelKey === modelKey) {
+        standard = true;
+        retryStandardFor = undefined;
+      }
+    }
     const eligibility = getFastEligibility(ctx.model, usingOAuth(ctx));
     const nextPayload = standard ? undefined : injectFastPayload(event.payload, ctx.model, eligibility, state);
     if (nextPayload !== undefined) {
       lastFast = eligibility.provider;
       lastGoogle = undefined;
       lastModelKey = modelKey;
+      lastState = state;
       hooks.afterRequest?.(ctx);
       return nextPayload;
     }
@@ -194,15 +204,19 @@ function attachRequestHooks(
     lastGoogle =
       googlePayload !== undefined && state.googleTier && state.googleTier !== 'standard' ? state.googleTier : undefined;
     lastModelKey = lastGoogle ? modelKey : undefined;
+    lastState = lastGoogle ? state : undefined;
     hooks.afterRequest?.(ctx);
     return googlePayload;
   });
   target.on('after_provider_response', (event) => {
-    // Every response replaces it: a 429 followed by a successful retry leaves nothing behind.
-    const rateLimited = event.status === 429 || event.status === 529;
-    if ((lastFast || lastGoogle) && rateLimited) {
+    // Every response replaces it: a 429/5xx followed by a successful retry leaves nothing behind.
+    const transientStatus = event.status === 429 || event.status >= 500;
+    if ((lastFast || lastGoogle) && transientStatus) {
       failedStatus = event.status;
-      retryAfter = lastFast || lastGoogle === 'priority' ? retryAfterMs(event.headers) : undefined;
+      retryAfter =
+        (lastFast || lastGoogle === 'priority') && (event.status === 429 || event.status === 529)
+          ? retryAfterMs(event.headers)
+          : undefined;
     } else {
       failedStatus = undefined;
       retryAfter = undefined;
@@ -215,13 +229,17 @@ function attachRequestHooks(
     const provider = lastFast;
     const googleTier = lastGoogle;
     const sentModelKey = lastModelKey;
+    const originState = lastState;
     const status = failedStatus;
     const waitMs = retryAfter;
     lastFast = undefined;
     lastGoogle = undefined;
     lastModelKey = undefined;
+    lastState = undefined;
     failedStatus = undefined;
     retryAfter = undefined;
+    // Ignore late responses (e.g. an in-flight child) whose originating session has been replaced.
+    if (originState !== state) return;
     if (message.stopReason === 'error') {
       const modelKey =
         message.provider && message.model ? `${message.provider}/${message.model}` : (sentModelKey ?? 'unknown');
@@ -235,7 +253,7 @@ function attachRequestHooks(
           hooks.onCooldown?.(until, ctx);
           return;
         }
-        if (noteFastUnavailable(state, errorMessage, modelKey)) {
+        if (noteFastUnavailable(state, errorMessage, modelKey, status)) {
           hooks.onUnavailable?.(modelKey, ctx);
         }
         return;
@@ -254,7 +272,7 @@ function attachRequestHooks(
           }
           return;
         }
-        if (noteGoogleTierUnavailable(state, errorMessage, modelKey, googleTier)) {
+        if (noteGoogleTierUnavailable(state, errorMessage, modelKey, googleTier, status)) {
           hooks.onGoogleUnavailable?.(modelKey, googleTier, ctx);
         }
       }
@@ -268,12 +286,14 @@ function attachRequestHooks(
 
 export default function fastExtension(pi: ExtensionAPI) {
   let state: SessionState | undefined;
-  // Clears the `fast (cooldown)` footer once the rate-limit cooldown ends.
+  // Clears the cooldown footer once the earliest active rate-limit cooldown ends.
   let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
+  let cooldownTimerTarget: number | undefined;
 
   function clearCooldownTimer(): void {
     if (cooldownTimer) clearTimeout(cooldownTimer);
     cooldownTimer = undefined;
+    cooldownTimerTarget = undefined;
   }
 
   function nextCooldownUntil(current: SessionState, now = Date.now()): number | undefined {
@@ -288,9 +308,11 @@ export default function fastExtension(pi: ExtensionAPI) {
     clearCooldownTimer();
     const next = nextCooldownUntil(current);
     if (next === undefined) return;
+    cooldownTimerTarget = next;
     cooldownTimer = setTimeout(
       () => {
         cooldownTimer = undefined;
+        cooldownTimerTarget = undefined;
         if (state !== current) return;
         updateStatus(ctx, current);
         if (nextCooldownUntil(current) !== undefined) scheduleCooldownEnd(current, ctx);
@@ -320,8 +342,12 @@ export default function fastExtension(pi: ExtensionAPI) {
     afterRequest: (ctx) => {
       const current = getState(ctx);
       updateStatus(ctx, current);
-      // A child may have started the shared cooldown without arming the parent's timer.
-      if (!cooldownTimer && nextCooldownUntil(current) !== undefined) scheduleCooldownEnd(current, ctx);
+      // A child may have started a shared cooldown (potentially shorter than an already-armed
+      // timer for the other cooldown) without arming the parent's timer.
+      const next = nextCooldownUntil(current);
+      if (next !== undefined && (cooldownTimerTarget === undefined || next < cooldownTimerTarget)) {
+        scheduleCooldownEnd(current, ctx);
+      }
     },
     onCooldown: (until, ctx) => {
       const current = getState(ctx);

@@ -57,12 +57,12 @@ Arguments are intentionally not accepted. Use `/fast`, not `/fast on` or `/fast 
 
 Eligibility uses provider, API, and family/version rules so new point releases work without updating a static ID list, while plan/model refusals auto-pause Fast mode per model for the session.
 
-| Provider                       | Required Pi API                                | Supported models                                                                       | Injected request setting                           |
-| ------------------------------ | ---------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| `anthropic`                    | `anthropic-messages`                           | Claude 5+ (`opus`, `sonnet`, `fable`, `mythos`) and `claude-opus-4-8`                  | `speed: "fast"` (+ beta on Opus 5 / Opus 4.8 only) |
-| `openai-codex`                 | `openai-codex-responses`                       | Non-mini `gpt-5.4+` and `gpt-6+` (excluding retired `gpt-5.5`; requires ChatGPT OAuth) | `service_tier: "priority"`                         |
-| `cloudflare-ai-gateway`        | `openai-responses`                             | `gpt-*`, `o3`, `o3-2025-04-16`, `o4-mini`, `o4-mini-2025-04-16`                        | `service_tier: "priority"`                         |
-| `google` / `cloudflare-google` | `google-generative-ai` / `google-interactions` | All models on those APIs via `/google-tier [standard\|flex\|priority]`                 | `config.serviceTier` or top-level `service_tier`   |
+| Provider                       | Required Pi API                                | Supported models                                                                                  | Injected request setting                           |
+| ------------------------------ | ---------------------------------------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `anthropic`                    | `anthropic-messages`                           | Claude 5+ (`opus`, `sonnet`, `fable`, `mythos`) and `claude-opus-4-8`                             | `speed: "fast"` (+ beta on Opus 5 / Opus 4.8 only) |
+| `openai-codex`                 | `openai-codex-responses`                       | Non-mini `gpt-5.4+` and `gpt-6+` (excluding retired `gpt-5.5`; requires ChatGPT OAuth)            | `service_tier: "priority"`                         |
+| `cloudflare-ai-gateway`        | `openai-responses`                             | Non-nano `gpt-4.1+` / `gpt-5+` / `gpt-6+`, `o3`, `o3-2025-04-16`, `o4-mini`, `o4-mini-2025-04-16` | `service_tier: "priority"`                         |
+| `google` / `cloudflare-google` | `google-generative-ai` / `google-interactions` | All models on those APIs via `/google-tier [standard\|flex\|priority]`                            | `config.serviceTier` or top-level `service_tier`   |
 
 OpenAI Codex eligibility also requires ChatGPT OAuth (`/login` in Pi). Cloudflare AI Gateway routes use gateway auth and do not require OAuth.
 

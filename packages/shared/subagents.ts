@@ -739,7 +739,7 @@ const SHORT_CACHE_METHODS = new Set<PropertyKey>(['stream', 'complete', 'streamS
  * `PI_CACHE_RETENTION=long` never charges extended-cache writes for short-lived
  * child sessions, while preserving explicit overrides such as compaction's `'none'`.
  */
-function withShortCacheRetention(runtime: ModelRuntime): ModelRuntime {
+export function withShortCacheRetention(runtime: ModelRuntime): ModelRuntime {
   return new Proxy(runtime, {
     get(target, prop) {
       if (SHORT_CACHE_METHODS.has(prop)) {

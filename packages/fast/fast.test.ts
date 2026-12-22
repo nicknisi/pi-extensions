@@ -11,6 +11,7 @@ import {
   isGoogleTierEligible,
   noteFastError,
   noteFastUnavailable,
+  noteGoogleTierUnavailable,
   retryAfterMs,
   withFastCost,
   type FastState,
@@ -71,7 +72,7 @@ describe('getFastEligibility', () => {
     expect(getFastEligibility(model('openai-codex', id, 'openai-codex-responses'), true).eligible).toBe(true);
   });
 
-  it.each(['gpt-6.3-astra', 'gpt-6.2-sol', 'o3', 'o4-mini'])(
+  it.each(['gpt-4.1', 'gpt-5.4', 'gpt-6.3-astra', 'gpt-6.2-sol', 'o3', 'o4-mini'])(
     'supports Cloudflare AI Gateway priority model %s without OAuth',
     (id) => {
       expect(getFastEligibility(model('cloudflare-ai-gateway', id, 'openai-responses'), false)).toMatchObject({
@@ -81,13 +82,17 @@ describe('getFastEligibility', () => {
     },
   );
 
+  it.each(['gpt-oss-120b', 'gpt-4.1-nano', 'gpt-5-nano', 'gpt-4o', 'gpt-3.5-turbo', 'grok-4.5'])(
+    'rejects unsupported Cloudflare AI Gateway model %s on openai-responses',
+    (id) => {
+      expect(getFastEligibility(model('cloudflare-ai-gateway', id, 'openai-responses'), false).eligible).toBe(false);
+    },
+  );
+
   it('rejects non-OpenAI or non-Responses Cloudflare AI Gateway models', () => {
     expect(
       getFastEligibility(model('cloudflare-ai-gateway', 'claude-opus-5-5', 'anthropic-messages'), false).eligible,
     ).toBe(false);
-    expect(getFastEligibility(model('cloudflare-ai-gateway', 'grok-4.5', 'openai-responses'), false).eligible).toBe(
-      false,
-    );
   });
 
   it.each(['gpt-5.5', 'gpt-5.5-pro', 'gpt-5.5-codex'])(
@@ -224,12 +229,64 @@ describe('rate-limit cooldown', () => {
     expect(noteFastError(current, 'upstream busy', 1_000, 9_000, 529)).toBe(10_000);
   });
 
-  it('does not permanently disable Fast on temporary capacity messages', () => {
+  it('does not permanently disable Fast on temporary, 5xx, or capacity messages', () => {
     const current = state();
     expect(
       noteFastUnavailable(current, '529 Fast mode is temporarily not available', 'anthropic/claude-opus-5-6'),
     ).toBe(false);
+    expect(
+      noteFastUnavailable(
+        current,
+        '503 Fast mode is not available for this model due to capacity',
+        'anthropic/claude-opus-5-6',
+        503,
+      ),
+    ).toBe(false);
+    expect(
+      noteFastUnavailable(current, 'Fast mode is not available for this model', 'anthropic/claude-opus-5-6', 503),
+    ).toBe(false);
     expect(current.unavailable).toBeUndefined();
+  });
+
+  it('pauses Fast on generic service_tier invalid or unsupported rejections', () => {
+    const current = state();
+    expect(noteFastUnavailable(current, '400 Invalid value for service_tier', 'cloudflare-ai-gateway/gpt-5.4')).toBe(
+      true,
+    );
+    expect(current.unavailable?.has('cloudflare-ai-gateway/gpt-5.4')).toBe(true);
+  });
+
+  it('ignores unrelated Google INVALID_ARGUMENT errors and 503 capacity errors mentioning serviceTier', () => {
+    const current = state();
+    expect(
+      noteGoogleTierUnavailable(
+        current,
+        '400 INVALID_ARGUMENT: invalid temperature for serviceTier flex',
+        'cloudflare-google/gemini-4-neon',
+        'flex',
+      ),
+    ).toBe(false);
+    expect(
+      noteGoogleTierUnavailable(
+        current,
+        '503 serviceTier flex is not available due to capacity',
+        'cloudflare-google/gemini-4-neon',
+        'flex',
+        503,
+      ),
+    ).toBe(false);
+    expect(current.googleUnavailable).toBeUndefined();
+
+    // Explicit tier rejections still disable that (model, tier).
+    expect(
+      noteGoogleTierUnavailable(
+        current,
+        '400 INVALID_ARGUMENT: Unknown name "serviceTier" at generation_config',
+        'cloudflare-google/gemini-4-neon',
+        'flex',
+      ),
+    ).toBe(true);
+    expect(current.googleUnavailable?.has('cloudflare-google/gemini-4-neon:flex')).toBe(true);
   });
 
   it('stops requesting Fast for a model the plan refuses, and only that model', () => {

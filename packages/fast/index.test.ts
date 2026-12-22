@@ -370,13 +370,34 @@ describe('/google-tier command', () => {
         model: neon.id,
         config: { serviceTier: 'flex' },
       });
+
+      // Flex 503 capacity failure (even without 429) also keeps flex instead of upgrading to standard.
+      pi.emit('after_provider_response', { type: 'after_provider_response', status: 503, headers: {} }, neonCtx);
+      pi.emit(
+        'message_end',
+        {
+          message: {
+            role: 'assistant',
+            provider: neon.provider,
+            model: neon.id,
+            stopReason: 'error',
+            errorMessage: '503 serviceTier flex is not available due to capacity',
+          },
+        },
+        neonCtx,
+      );
+      expect(statuses.at(-1)).toBe('google:flex');
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'flex' },
+      });
       pi.emit('session_shutdown', {}, neonCtx);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('does not let a pending Google retry suppress Fast on an unrelated model or new session', async () => {
+  it('does not let an unrelated request consume a pending Google retry or leak across sessions', async () => {
     vi.useFakeTimers();
     try {
       const neon = { provider: 'cloudflare-google', id: 'gemini-4-neon', api: 'google-generative-ai' };
@@ -411,11 +432,17 @@ describe('/google-tier command', () => {
         neonCtx,
       );
 
-      // Switching to Anthropic Claude immediately must still send Fast, not consume Neon's retry flag.
+      // Switching to Anthropic Claude immediately must still send Fast AND leave Neon's pending retry intact.
       vi.advanceTimersByTime(1_000);
       expect(pi.emit('before_provider_request', { payload: { model: model.id } }, ctx)).toEqual({
         model: model.id,
         speed: 'fast',
+      });
+      // Retrying Neon afterward still runs at standard speed once, then restores priority.
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toBeUndefined();
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'priority' },
       });
 
       // A new session_start also does not inherit a prior session's pending standard retry.
@@ -445,6 +472,111 @@ describe('/google-tier command', () => {
         speed: 'fast',
       });
       pi.emit('session_shutdown', {}, ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores late child errors after session_start replaces parent state and reschedules shorter child cooldown timers', async () => {
+    vi.useFakeTimers();
+    try {
+      writeFastConfig({ enabled: true, googleTier: 'priority', subagents: true });
+      const neon = { provider: 'cloudflare-google', id: 'gemini-4-neon', api: 'google-generative-ai' };
+      const statuses: (string | undefined)[] = [];
+      let activeModel: any = model;
+      const sharedCtx = {
+        ...ctx,
+        get model() {
+          return activeModel;
+        },
+        hasUI: true,
+        ui: { notify() {}, setStatus: (_id: string, text?: string) => statuses.push(text) },
+      };
+      const pi = fakePi();
+      fastExtension(pi.api);
+      pi.emit('session_start', {}, sharedCtx);
+
+      // Parent hits a 60s Fast cooldown (arming the timer for 60s).
+      expect(pi.emit('before_provider_request', { payload: { model: model.id } }, sharedCtx)).toMatchObject({
+        speed: 'fast',
+      });
+      pi.emit(
+        'message_end',
+        {
+          message: {
+            role: 'assistant',
+            provider: model.provider,
+            model: model.id,
+            stopReason: 'error',
+            errorMessage: '429 {"type":"rate_limit_error"}',
+          },
+        },
+        sharedCtx,
+      );
+      expect(statuses.at(-1)).toBe('fast (cooldown)');
+
+      // An opted-in child hits a shorter 5s Google Priority cooldown.
+      const child = fakePi();
+      await childExtensions().get('fast')!(child.api);
+      const childNeonCtx = { ...ctx, model: neon };
+      expect(child.emit('before_provider_request', { payload: { model: neon.id } }, childNeonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'priority' },
+      });
+      child.emit(
+        'after_provider_response',
+        { type: 'after_provider_response', status: 429, headers: { 'retry-after': '5' } },
+        childNeonCtx,
+      );
+      child.emit(
+        'message_end',
+        {
+          message: {
+            role: 'assistant',
+            provider: neon.provider,
+            model: neon.id,
+            stopReason: 'error',
+            errorMessage: '429 RESOURCE_EXHAUSTED',
+          },
+        },
+        childNeonCtx,
+      );
+
+      // Parent switches to Neon and sees the shorter 5s cooldown; timer must fire at 5s, not 60s.
+      activeModel = neon;
+      pi.emit('before_provider_request', { payload: { model: neon.id } }, sharedCtx);
+      expect(statuses.at(-1)).toBe('google:priority (cooldown)');
+      vi.advanceTimersByTime(5_000);
+      expect(statuses.at(-1)).toBe('google:priority');
+
+      // A late child error from an in-flight request started before session_start must not taint the new session.
+      const lateChild = fakePi();
+      await childExtensions().get('fast')!(lateChild.api);
+      expect(lateChild.emit('before_provider_request', { payload: { model: neon.id } }, childNeonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'priority' },
+      });
+      // Replace parent session while the child request is still in flight.
+      pi.emit('session_start', {}, sharedCtx);
+      lateChild.emit(
+        'message_end',
+        {
+          message: {
+            role: 'assistant',
+            provider: neon.provider,
+            model: neon.id,
+            stopReason: 'error',
+            errorMessage: '400 INVALID_ARGUMENT: serviceTier priority is not supported for this model',
+          },
+        },
+        childNeonCtx,
+      );
+      // The new session must still send Google Priority cleanly.
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, sharedCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'priority' },
+      });
+      pi.emit('session_shutdown', {}, sharedCtx);
     } finally {
       vi.useRealTimers();
     }

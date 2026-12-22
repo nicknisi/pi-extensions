@@ -47,6 +47,15 @@ function isCodexFastModel(id: string): boolean {
   return version[0] >= 6 || (version[0] === 5 && version[1] >= 4 && version[1] !== 5);
 }
 
+function isGatewayOpenAiFastModel(id: string): boolean {
+  if (OPENAI_GATEWAY_O_MODELS.has(id)) return true;
+  if (/-nano(?:$|-)/i.test(id)) return false;
+  // Version floor excludes non-OpenAI routes like gpt-oss-* as well as older GPT-3.5/4/4o IDs.
+  const version = parseMajorMinor(id, /^gpt-(\d+)(?:\.(\d+))?(?:$|-)/);
+  if (!version) return false;
+  return version[0] >= 5 || (version[0] === 4 && version[1] >= 1);
+}
+
 type SelectedModel = NonNullable<ExtensionContext['model']>;
 type PayloadRecord = Record<string, unknown>;
 
@@ -154,11 +163,11 @@ export function getFastEligibility(model: ExtensionContext['model'], openAiUsing
       };
     }
 
-    if (!model.id.startsWith('gpt-') && !OPENAI_GATEWAY_O_MODELS.has(model.id)) {
+    if (!isGatewayOpenAiFastModel(model.id)) {
       return {
         eligible: false,
         modelKey: key,
-        reason: 'Cloudflare AI Gateway Fast mode currently supports OpenAI gpt-* and o3/o4-mini models',
+        reason: 'Cloudflare AI Gateway Fast mode currently supports non-nano GPT-4.1+/5+/6+ and o3/o4-mini models',
       };
     }
 
@@ -223,17 +232,42 @@ export function isCoolingDown(state: FastState, now = Date.now()): boolean {
   return state.cooldownUntil !== undefined && now < state.cooldownUntil;
 }
 
+const EXPLICIT_SERVICE_TIER_REJECTION =
+  /\bservice_tier_not_allowed\b|(?:invalid|unsupported|unknown|unrecognized|disallowed)\s+(?:(?:field|name|value|parameter|enum(?:\s+value)?|request\s+field)\s+)?(?:for\s+)?["'`]?(?:config\.)?service_?tier["'`]?|["'`]?(?:config\.)?service_?tier["'`]?(?:\s+(?:flex|priority|standard|value))?\s+(?:is\s+)?(?:not\s+(?:available|supported|allowed|enabled)|unsupported|invalid|unknown|unrecognized|disallowed)/i;
+
+/**
+ * True for transient rate-limit, overload, capacity, or 5xx errors that must
+ * never permanently disable Fast or downgrade half-price Flex to Standard.
+ */
+export function isTransientFailure(errorMessage: string, status?: number): boolean {
+  if (isRateLimitOrOverloadError(errorMessage, status)) return true;
+  if (status !== undefined && status >= 500) return true;
+  return (
+    /\bUNAVAILABLE\b/.test(errorMessage) ||
+    /^(?:5\d\d)\b|\((?:5\d\d)\)|\b(?:temporar(?:y|ily)|due to capacity|at capacity|capacity|overloaded|try again|service unavailable)\b/i.test(
+      errorMessage.trim(),
+    )
+  );
+}
+
 /**
  * Record a model whose plan or workspace refuses Fast mode, e.g. Codex's
- * "Fast mode isn't available for the selected model in your workspace".
- * Returns true when the error was that refusal.
+ * "Fast mode isn't available for the selected model in your workspace" or an
+ * explicit `service_tier` rejection.
+ * Returns true when the error was that permanent refusal.
  */
-export function noteFastUnavailable(state: FastState, errorMessage: string, modelKey: string): boolean {
-  if (/temporar(?:y|ily)/i.test(errorMessage)) return false;
+export function noteFastUnavailable(
+  state: FastState,
+  errorMessage: string,
+  modelKey: string,
+  status?: number,
+): boolean {
+  if (isTransientFailure(errorMessage, status)) return false;
   if (
-    !/mode isn't available for the selected model|service_tier_not_allowed|fast mode.*not (?:available|supported) (?:for|on|in)\b/i.test(
+    !/mode isn't available for the selected model|fast mode.*not (?:available|supported) (?:for|on|in)\b/i.test(
       errorMessage,
-    )
+    ) &&
+    !EXPLICIT_SERVICE_TIER_REJECTION.test(errorMessage)
   )
     return false;
   (state.unavailable ??= new Set()).add(modelKey);
@@ -245,22 +279,20 @@ export function isFastUnavailable(state: FastState, modelKey: string): boolean {
 }
 
 /**
- * Record a Google request tier that the provider rejected as invalid or
- * unsupported for a model/account. Returns true when the error was that refusal.
+ * Record a Google request tier that the provider explicitly rejected as invalid
+ * or unsupported for a model/account. Unrelated validation errors that merely
+ * mention the tier (e.g. invalid temperature) and transient capacity errors are
+ * ignored. Returns true when the error was a permanent tier refusal.
  */
 export function noteGoogleTierUnavailable(
   state: FastState,
   errorMessage: string,
   modelKey: string,
   tier: GoogleTier,
+  status?: number,
 ): boolean {
-  if (tier === 'standard' || /temporar(?:y|ily)/i.test(errorMessage)) return false;
-  const mentionsTier = /service_?tier|serviceTier/i.test(errorMessage);
-  const isRejection =
-    /service_tier_not_allowed/i.test(errorMessage) ||
-    (mentionsTier &&
-      /not (?:available|supported|allowed|enabled)|unsupported|invalid|unknown|unrecognized/i.test(errorMessage));
-  if (!isRejection) return false;
+  if (tier === 'standard' || isTransientFailure(errorMessage, status)) return false;
+  if (!EXPLICIT_SERVICE_TIER_REJECTION.test(errorMessage)) return false;
   (state.googleUnavailable ??= new Set()).add(`${modelKey}:${tier}`);
   return true;
 }

@@ -17,10 +17,16 @@ import type { AddressInfo } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { Api, Model, Provider } from '@earendil-works/pi-ai';
-import { ModelRegistry, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
+import { ModelRegistry, ModelRuntime, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { subagentsDir } from './subagents-dir.js';
-import { createSubagentRuntime, HOST_EXIT, parentModelRuntime, readRunArtifacts } from './subagents.js';
+import {
+  createSubagentRuntime,
+  HOST_EXIT,
+  parentModelRuntime,
+  readRunArtifacts,
+  withShortCacheRetention,
+} from './subagents.js';
 import { runWorkflow } from './workflow.js';
 import { addWorktree, removeWorktree } from './worktree.js';
 
@@ -1363,8 +1369,58 @@ describe('conversation forking (fork: true)', () => {
     expect(entries.filter((e) => e.type === 'session')).toHaveLength(1);
   });
 
+  it('withShortCacheRetention defaults all four ModelRuntime request methods to short while preserving explicit overrides', () => {
+    const calls: Array<{ method: string; options: Record<string, unknown> | undefined }> = [];
+    const stubRuntime = {
+      stream(_m: unknown, _c: unknown, options?: Record<string, unknown>) {
+        calls.push({ method: 'stream', options });
+        return 'stream-ok';
+      },
+      complete(_m: unknown, _c: unknown, options?: Record<string, unknown>) {
+        calls.push({ method: 'complete', options });
+        return 'complete-ok';
+      },
+      streamSimple(_m: unknown, _c: unknown, options?: Record<string, unknown>) {
+        calls.push({ method: 'streamSimple', options });
+        return 'streamSimple-ok';
+      },
+      completeSimple(_m: unknown, _c: unknown, options?: Record<string, unknown>) {
+        calls.push({ method: 'completeSimple', options });
+        return 'completeSimple-ok';
+      },
+    } as unknown as ModelRuntime;
+
+    const wrapped = withShortCacheRetention(stubRuntime);
+    for (const method of ['stream', 'complete', 'streamSimple', 'completeSimple'] as const) {
+      const fn = wrapped[method] as (m: unknown, c: unknown, options?: Record<string, unknown>) => unknown;
+      fn({}, {});
+      fn({}, {}, { temperature: 0.2 });
+      fn({}, {}, { cacheRetention: 'none', temperature: 0.5 });
+      fn({}, {}, { cacheRetention: 'long' });
+    }
+
+    expect(calls).toEqual([
+      { method: 'stream', options: { cacheRetention: 'short' } },
+      { method: 'stream', options: { temperature: 0.2, cacheRetention: 'short' } },
+      { method: 'stream', options: { cacheRetention: 'none', temperature: 0.5 } },
+      { method: 'stream', options: { cacheRetention: 'long' } },
+      { method: 'complete', options: { cacheRetention: 'short' } },
+      { method: 'complete', options: { temperature: 0.2, cacheRetention: 'short' } },
+      { method: 'complete', options: { cacheRetention: 'none', temperature: 0.5 } },
+      { method: 'complete', options: { cacheRetention: 'long' } },
+      { method: 'streamSimple', options: { cacheRetention: 'short' } },
+      { method: 'streamSimple', options: { temperature: 0.2, cacheRetention: 'short' } },
+      { method: 'streamSimple', options: { cacheRetention: 'none', temperature: 0.5 } },
+      { method: 'streamSimple', options: { cacheRetention: 'long' } },
+      { method: 'completeSimple', options: { cacheRetention: 'short' } },
+      { method: 'completeSimple', options: { temperature: 0.2, cacheRetention: 'short' } },
+      { method: 'completeSimple', options: { cacheRetention: 'none', temperature: 0.5 } },
+      { method: 'completeSimple', options: { cacheRetention: 'long' } },
+    ]);
+  });
+
   it(
-    'defaults child sessions to short cacheRetention even when PI_CACHE_RETENTION=long',
+    'defaults child sessions to short cacheRetention and disables cacheWarming even when PI_CACHE_RETENTION=long',
     { timeout: 20_000 },
     async () => {
       const savedRetention = process.env.PI_CACHE_RETENTION;
@@ -1380,14 +1436,17 @@ describe('conversation forking (fork: true)', () => {
         seen.push(options?.cacheRetention);
         return orig.call(this, m, context, options);
       });
+      const settingsSpy = vi.spyOn(SettingsManager, 'inMemory');
       try {
         const { registry, model } = await parentRegistry();
         const result = await spawnChild(registry, model);
         expect(result, result.ok ? '' : result.error).toMatchObject({ ok: true, text: 'stub reply' });
         expect(seen.length).toBeGreaterThan(0);
         expect(seen.every((r) => r === 'short')).toBe(true);
+        expect(settingsSpy).toHaveBeenCalledWith({ cacheWarming: 'off' });
       } finally {
         spy.mockRestore();
+        settingsSpy.mockRestore();
         if (savedRetention === undefined) delete process.env.PI_CACHE_RETENTION;
         else process.env.PI_CACHE_RETENTION = savedRetention;
       }
