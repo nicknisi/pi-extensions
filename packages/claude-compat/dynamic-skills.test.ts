@@ -90,6 +90,23 @@ describe('normalizeReadPath', () => {
     expect(allow.has(normalizeReadPath('@scope/SKILL.md', dir, '1.8.0'))).toBe(false);
     expect(normalizeReadPath('/nonexistent\u00A0dir/a\u3000b', '/cwd', '1.8.0')).toBe('/nonexistent dir/a b');
   });
+
+  it('matches legacy Pi < 1.11 existsSync behavior when a registered skill is a dangling symlink with an existing variant', () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dyn-')));
+    const registered = join(dir, "it's", 'SKILL.md');
+    const variant = join(dir, 'it\u2019s', 'SKILL.md');
+    mkdirSync(join(dir, "it's"), { recursive: true });
+    mkdirSync(join(dir, 'it\u2019s'), { recursive: true });
+    symlinkSync(join(dir, 'missing-target'), registered);
+    writeFileSync(variant, '');
+    const allow = registeredSkillPaths(fakePi([registered]).pi);
+
+    // Legacy Pi < 1.11 skips the dangling symlink via existsSync and opens the curly-apostrophe variant.
+    expect(normalizeReadPath(registered, '/', '1.8.0')).toBe(variant);
+    expect(allow.has(normalizeReadPath(registered, '/', '1.8.0'))).toBe(false);
+    // Pi 1.11+ stops on the as-written entry via lstatSync so the dangling link fails rather than falling through.
+    expect(normalizeReadPath(registered, '/', '1.11.0')).toBe(registered);
+  });
 });
 
 function fakePi(skillPaths: string[]) {

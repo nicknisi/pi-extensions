@@ -725,13 +725,18 @@ export async function parentModelRuntime(registry: ModelRegistry): Promise<Model
     console.warn('[subagents] ModelRegistry runtime not reachable; replaying parent providers into a fresh runtime');
   }
   const child = await (await piSdk()).ModelRuntime.create();
-  for (const id of registry.getRegisteredProviderIds()) {
-    const native = registry.getRegisteredNativeProvider(id);
-    const config = registry.getRegisteredProviderConfig(id);
-    if (native) child.registerNativeProvider(native);
-    else if (config) child.registerProvider(id, config);
+  try {
+    for (const id of registry.getRegisteredProviderIds()) {
+      const native = registry.getRegisteredNativeProvider(id);
+      const config = registry.getRegisteredProviderConfig(id);
+      if (native) child.registerNativeProvider(native);
+      else if (config) child.registerProvider(id, config);
+    }
+    return child;
+  } catch (err) {
+    await disposeModelRuntime(child);
+    throw err;
   }
-  return child;
 }
 
 async function disposeModelRuntime(runtime: ModelRuntime | undefined): Promise<void> {
@@ -898,16 +903,36 @@ export function createSubagentRuntime(options: {
   let active = 0;
   const waiters: Array<() => void> = [];
   let modelRuntimePromise: Promise<ModelRuntime> | undefined;
+  let disposed = false;
+  let cachedRuntimeUsers = 0;
+  let disposePromise: Promise<void> | undefined;
+  const disposeWaiters: Array<() => void> = [];
 
-  function modelRuntime(): Promise<ModelRuntime> {
-    // Don't cache a rejection: one transient failure must not poison every later spawn.
-    modelRuntimePromise ??= piSdk()
-      .then((sdk) => sdk.ModelRuntime.create())
-      .catch((err: unknown) => {
-        modelRuntimePromise = undefined;
-        throw err;
-      });
-    return modelRuntimePromise;
+  function releaseCachedRuntime(): void {
+    cachedRuntimeUsers = Math.max(0, cachedRuntimeUsers - 1);
+    if (cachedRuntimeUsers === 0) {
+      for (const wake of disposeWaiters.splice(0)) wake();
+    }
+  }
+
+  async function acquireCachedRuntime(): Promise<ModelRuntime> {
+    if (disposed) throw new Error('Subagent runtime is disposed');
+    cachedRuntimeUsers++;
+    try {
+      // Don't cache a rejection: one transient failure must not poison every later spawn.
+      modelRuntimePromise ??= piSdk()
+        .then((sdk) => sdk.ModelRuntime.create())
+        .catch((err: unknown) => {
+          modelRuntimePromise = undefined;
+          throw err;
+        });
+      const runtime = await modelRuntimePromise;
+      if (disposed) throw new Error('Subagent runtime is disposed');
+      return runtime;
+    } catch (err) {
+      releaseCachedRuntime();
+      throw err;
+    }
   }
 
   /**
@@ -1245,14 +1270,21 @@ export function createSubagentRuntime(options: {
     let session: Awaited<ReturnType<PiSdk['createAgentSession']>>['session'];
     let inExtensionSetup = false;
     let ownedRuntime: ModelRuntime | undefined;
+    let usingCachedRuntime = false;
     const disposeOwnedRuntime = async () => {
       const toDispose = ownedRuntime;
       ownedRuntime = undefined;
+      if (usingCachedRuntime) {
+        usingCachedRuntime = false;
+        releaseCachedRuntime();
+      }
       await disposeModelRuntime(toDispose);
     };
     try {
-      const runtime = parent ? await parentModelRuntime(parent.modelRegistry) : await modelRuntime();
-      if (parent && runtime !== (parent.modelRegistry as unknown as { runtime?: unknown }).runtime) {
+      const runtime = parent ? await parentModelRuntime(parent.modelRegistry) : await acquireCachedRuntime();
+      if (!parent) {
+        usingCachedRuntime = true;
+      } else if (runtime !== (parent.modelRegistry as unknown as { runtime?: unknown }).runtime) {
         ownedRuntime = runtime;
       }
 
@@ -1714,12 +1746,19 @@ export function createSubagentRuntime(options: {
     resumeDetached,
     listRuns: () => runs.map((r) => ({ ...r })),
     activeCount: () => active,
-    async dispose() {
-      const pending = modelRuntimePromise;
-      modelRuntimePromise = undefined;
-      if (!pending) return;
-      const runtime = await pending.catch(() => undefined);
-      await disposeModelRuntime(runtime);
+    dispose() {
+      disposed = true;
+      disposePromise ??= (async () => {
+        if (cachedRuntimeUsers > 0) {
+          await new Promise<void>((resolve) => disposeWaiters.push(resolve));
+        }
+        const pending = modelRuntimePromise;
+        modelRuntimePromise = undefined;
+        if (!pending) return;
+        const runtime = await pending.catch(() => undefined);
+        await disposeModelRuntime(runtime);
+      })();
+      return disposePromise;
     },
   };
 }

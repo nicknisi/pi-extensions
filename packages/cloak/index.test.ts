@@ -226,6 +226,14 @@ describe('tool_result hook', () => {
     expect(savedRead?.content[0]!.text).toBe('pw: h******');
   });
 
+  it('preserves leading whitespace in directory names when resolving absolute globs', async () => {
+    writeConfig({ patterns: [{ filePattern: join(dir, ' secrets/**'), cloakPattern: 'hunter2' }] });
+    const onToolResult = await loadExtension();
+
+    const read = await onToolResult(result('read', 'pw: hunter2', { path: ' secrets/key' }), { cwd: dir });
+    expect(read?.content[0]!.text).toBe('pw: h******');
+  });
+
   it('fails closed when the config file exists but cannot be parsed', async () => {
     writeConfig('{ not json');
     const onToolResult = await loadExtension();

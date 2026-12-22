@@ -234,7 +234,7 @@ export function loadState(configPath: string = DEFAULT_CONFIG_PATH): RuntimeStat
 function getPathCandidates(rawPath: string, cwd: string): string[] {
   const input = normalizeHostInput(rawPath);
   const cleanPath = normalizePath(input);
-  const absolutePath = normalizePath(resolve(cwd, expandHome(input.trim())));
+  const absolutePath = normalizePath(resolve(cwd, expandHome(input)));
   // cwd-relative form, so `config/secrets.json` also matches `/abs/cwd/config/secrets.json` and `./config/secrets.json`.
   const relativePath = normalizeSlashes(relative(cwd, absolutePath));
   const candidates = [
@@ -487,7 +487,7 @@ export default function (pi: ExtensionAPI) {
   // selected rules for it, so a later read of that file is cloaked the same way. Keyed by absolute path.
   const fullOutputSources = new Map<string, PathSource[]>();
   const fullOutputSourcesFor = (paths: string[], cwd: string): PathSource[] =>
-    paths.flatMap((path) => fullOutputSources.get(resolve(cwd, expandHome(normalizeHostInput(path).trim()))) ?? []);
+    paths.flatMap((path) => fullOutputSources.get(resolve(cwd, expandHome(normalizeHostInput(path)))) ?? []);
 
   const reloadConfig = () => {
     state = loadState();

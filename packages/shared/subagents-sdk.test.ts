@@ -9,7 +9,14 @@ vi.mock('@earendil-works/pi-coding-agent', () => {
   throw new Error('pi not installed');
 });
 
-import { bindPiSdk, createSubagentRuntime, HOST_EXIT, readRunArtifacts, type PiSdk } from './subagents.js';
+import {
+  bindPiSdk,
+  createSubagentRuntime,
+  HOST_EXIT,
+  parentModelRuntime,
+  readRunArtifacts,
+  type PiSdk,
+} from './subagents.js';
 
 describe('pi SDK binding', () => {
   let artifactsDir: string;
@@ -172,5 +179,92 @@ describe('pi SDK binding', () => {
       fs.rmSync(repo, { recursive: true, force: true });
       fs.rmSync(subagentsRoot, { recursive: true, force: true });
     }
+  });
+
+  it('disposes the freshly created fallback runtime if provider replay throws', async () => {
+    const dispose = vi.fn(async () => {});
+    bindPiSdk({
+      ModelRuntime: {
+        create: async () => ({
+          registerNativeProvider: () => {
+            throw new Error('bad provider');
+          },
+          registerProvider: () => {},
+          dispose,
+        }),
+      },
+    } as unknown as PiSdk);
+
+    await expect(
+      parentModelRuntime({
+        getRegisteredProviderIds: () => ['broken'],
+        getRegisteredNativeProvider: () => ({ id: 'broken' }),
+        getRegisteredProviderConfig: () => undefined,
+      } as never),
+    ).rejects.toThrow('bad provider');
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it('waits for in-flight parentless spawns before disposing the cached ModelRuntime and rejects queued ones', async () => {
+    let releasePrompt!: () => void;
+    const promptStarted = new Promise<void>((resolve) => {
+      releasePrompt = resolve;
+    });
+    let finishPrompt!: () => void;
+    const promptGate = new Promise<void>((resolve) => {
+      finishPrompt = resolve;
+    });
+
+    const createRuntime = vi.fn(async () => ({ dispose }));
+    const dispose = vi.fn(async () => {});
+    bindPiSdk({
+      getAgentDir: () => artifactsDir,
+      SettingsManager: { inMemory: () => ({}) },
+      DefaultResourceLoader: class {
+        async reload() {}
+        getExtensions() {
+          return undefined;
+        }
+      },
+      SessionManager: { inMemory: () => ({ getSessionFile: () => undefined }) },
+      ModelRuntime: { create: createRuntime },
+      createAgentSession: async () => ({
+        session: {
+          agent: { state: {} },
+          messages: [{ role: 'assistant', content: [{ type: 'text', text: 'ok' }], stopReason: 'stop' }],
+          subscribe: () => () => {},
+          prompt: async () => {
+            releasePrompt();
+            await promptGate;
+          },
+          abort: async () => {},
+          dispose: () => {},
+        },
+      }),
+    } as unknown as PiSdk);
+
+    const rt = createSubagentRuntime({ namespace: 'sdk-dispose-race', maxConcurrent: 1, artifactsDir });
+    const first = rt.spawn({ prompt: 'first' });
+    const queued = rt.spawn({ prompt: 'queued' });
+    await promptStarted;
+
+    let disposedDone = false;
+    const disposing = rt.dispose!().then(() => {
+      disposedDone = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(dispose).not.toHaveBeenCalled();
+    expect(disposedDone).toBe(false);
+
+    finishPrompt();
+    const [firstResult, queuedResult] = await Promise.all([first, queued]);
+    await disposing;
+
+    expect(firstResult).toMatchObject({ ok: true, text: 'ok' });
+    expect(queuedResult).toMatchObject({ ok: false, kind: 'crashed', error: 'Subagent runtime is disposed' });
+    expect(createRuntime).toHaveBeenCalledOnce();
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(disposedDone).toBe(true);
   });
 });

@@ -32,7 +32,7 @@
 
 import { stripFrontmatter, VERSION, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { exec as execCb } from 'node:child_process';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -187,7 +187,7 @@ function piResolveReadPath(filePath: string, cwd: string, legacy = isLegacyPathH
     const p = piNormalizePath(filePath, true);
     const resolved = isAbsolute(p) ? resolve(p) : resolve(piNormalizePath(cwd), p);
     for (const candidate of variants(resolved)) {
-      if (entryExists(candidate)) return candidate;
+      if (existsSync(candidate)) return candidate;
     }
     return resolved;
   }
