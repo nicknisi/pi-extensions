@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { getAgentDir, VERSION } from '@earendil-works/pi-coding-agent';
+import { resolvePiReadPath } from '@nicknisi/pi-shared/read-path';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
@@ -89,22 +90,6 @@ function expandHome(value: string): string {
 
 function normalizePath(value: string): string {
   return normalizeSlashes(expandHome(value.trim()));
-}
-
-function isLegacyPathHost(version: string | undefined = VERSION): boolean {
-  const match = /^(\d+)\.(\d+)/.exec(version ?? '');
-  if (!match) return false;
-  const major = Number(match[1]);
-  const minor = Number(match[2]);
-  return major < 1 || (major === 1 && minor < 11);
-}
-
-function stripLeadingAt(value: string): string {
-  return value.startsWith('@') ? value.slice(1) : value;
-}
-
-function normalizeHostInput(value: string, legacy = isLegacyPathHost()): string {
-  return legacy ? stripLeadingAt(value) : value;
 }
 
 function stripLeadingDotSlash(value: string): string {
@@ -232,9 +217,8 @@ export function loadState(configPath: string = DEFAULT_CONFIG_PATH): RuntimeStat
 }
 
 function getPathCandidates(rawPath: string, cwd: string): string[] {
-  const input = normalizeHostInput(rawPath);
-  const cleanPath = normalizePath(input);
-  const absolutePath = normalizePath(resolve(cwd, expandHome(input)));
+  const cleanPath = normalizePath(rawPath);
+  const absolutePath = normalizePath(resolve(cwd, expandHome(rawPath)));
   // cwd-relative form, so `config/secrets.json` also matches `/abs/cwd/config/secrets.json` and `./config/secrets.json`.
   const relativePath = normalizeSlashes(relative(cwd, absolutePath));
   const candidates = [
@@ -487,7 +471,7 @@ export default function (pi: ExtensionAPI) {
   // selected rules for it, so a later read of that file is cloaked the same way. Keyed by absolute path.
   const fullOutputSources = new Map<string, PathSource[]>();
   const fullOutputSourcesFor = (paths: string[], cwd: string): PathSource[] =>
-    paths.flatMap((path) => fullOutputSources.get(resolve(cwd, expandHome(normalizeHostInput(path)))) ?? []);
+    paths.flatMap((path) => fullOutputSources.get(resolve(cwd, expandHome(path))) ?? []);
 
   const reloadConfig = () => {
     state = loadState();
@@ -529,15 +513,26 @@ export default function (pi: ExtensionAPI) {
     const input = (event.input ?? {}) as Record<string, unknown>;
     const strings = (...values: unknown[]) => values.filter((v): v is string => typeof v === 'string' && v !== '');
     let rawPaths: string[];
+    let searchPath: string | undefined;
     if (event.toolName === 'read') {
-      rawPaths = strings(input.path);
-      if (rawPaths.length === 0) return undefined;
+      const readPaths = strings(input.path);
+      if (readPaths.length === 0) return undefined;
+      rawPaths = readPaths.flatMap((p) => {
+        const resolved = resolvePiReadPath(p, ctx.cwd, VERSION);
+        return resolved === resolve(ctx.cwd, expandHome(p)) ? [p, resolved] : [resolved];
+      });
     } else if (event.toolName === 'grep') {
-      rawPaths = strings(input.path, input.glob);
+      const resolvedPath =
+        typeof input.path === 'string' && input.path !== ''
+          ? resolvePiReadPath(input.path, ctx.cwd, VERSION)
+          : undefined;
+      searchPath = resolvedPath;
+      rawPaths = strings(resolvedPath, input.glob);
     } else {
       // shortcut: shell output is matched to rules by the file names its command mentions (`cat .env`); a secret
       // printed without naming its file (`env`, `rg KEY`) needs a `global` rule. Keep both literal tokens and
-      // `@`-stripped forms so CLI flags like `curl -w @.env` still match `.env` rules on Pi >= 1.11.
+      // `@`-stripped forms so CLI flags like `curl -w @.env` still match `.env` rules while literal `@secrets/key`
+      // tokens stay intact across Pi versions.
       const tokens = typeof input.command === 'string' ? input.command.split(/[\s;|&<>()'"`=]+/).filter(Boolean) : [];
       rawPaths = tokens.flatMap((token) =>
         token.startsWith('@') && token.length > 1 ? [token, token.slice(1)] : [token],
@@ -551,7 +546,6 @@ export default function (pi: ExtensionAPI) {
         fullOutputSources.set(resolve(ctx.cwd, fullOutputPath), [{ paths: rawPaths, cwd: ctx.cwd }, ...extraSources]);
       }
     }
-    const searchPath = event.toolName === 'grep' && typeof input.path === 'string' ? input.path : undefined;
 
     let changed = false;
     const content = event.content.map((part) => {

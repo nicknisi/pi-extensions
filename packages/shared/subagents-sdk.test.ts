@@ -307,7 +307,7 @@ describe('pi SDK binding', () => {
     expect(dispose).toHaveBeenCalledOnce();
   });
 
-  it('releases cached runtime ownership in finally even if session.dispose() throws', async () => {
+  it('settles session.dispose() errors as crashed, marks the run failed, and still releases cached runtime ownership', async () => {
     const dispose = vi.fn(async () => {});
     bindPiSdk({
       getAgentDir: () => artifactsDir,
@@ -335,7 +335,9 @@ describe('pi SDK binding', () => {
     } as unknown as PiSdk);
 
     const rt = createSubagentRuntime({ namespace: 'sdk-dispose-throw', artifactsDir });
-    await expect(rt.spawn({ prompt: 'boom' })).rejects.toThrow('dispose boom');
+    const res = await rt.spawn({ prompt: 'boom' });
+    expect(res).toMatchObject({ ok: false, kind: 'crashed', error: 'dispose boom' });
+    expect(rt.listRuns()[0]?.status).toBe('failed');
     await rt.dispose!();
     expect(dispose).toHaveBeenCalledOnce();
   });

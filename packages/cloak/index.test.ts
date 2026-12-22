@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
@@ -252,6 +252,58 @@ describe('tool_result hook', () => {
 
     const savedRead = await onToolResult(result('read', 'API_KEY=sk-abc123', { path: fullOutputPath }), { cwd: '/' });
     expect(savedRead?.content[0]!.text).toBe('API_KEY=*********');
+  });
+
+  it('resolves Unicode-space fallback spellings for read rules and saved output, while keeping existing lookalikes distinct', async () => {
+    const plainDir = join(dir, 'private keys');
+    const nbspDir = join(dir, 'private\u00A0keys');
+    const outPlainDir = join(dir, 'temp out');
+    const outNbspDir = join(dir, 'temp\u00A0out');
+    mkdirSync(plainDir, { recursive: true });
+    mkdirSync(outPlainDir, { recursive: true });
+    writeFileSync(join(plainDir, 'token'), 'SECRET=hunter2');
+    try {
+      writeConfig({ patterns: [envRule, { filePattern: 'private keys/**', cloakPattern: 'hunter2' }] });
+      const onToolResult = await loadExtension();
+
+      // Absent nbsp spelling falls back to existing plain-space file, so the rule masks it.
+      const fallback = await onToolResult(result('read', 'SECRET=hunter2', { path: 'private\u00A0keys/token' }), {
+        cwd: dir,
+      });
+      expect(fallback?.content[0]!.text).toBe('SECRET=h******');
+
+      // Saved output lookup also follows the fallback spelling (`out.log` only masks via saved `.env` provenance).
+      const savedPlain = join(outPlainDir, 'out.log');
+      writeFileSync(savedPlain, 'API_KEY=sk-abc123');
+      await onToolResult(result('bash', 'API_KEY=sk-abc123', { command: 'cat .env' }, { fullOutputPath: savedPlain }), {
+        cwd: dir,
+      });
+      const savedFallback = await onToolResult(
+        result('read', 'API_KEY=sk-abc123', { path: join(outNbspDir, 'out.log') }),
+        { cwd: '/' },
+      );
+      expect(savedFallback?.content[0]!.text).toBe('API_KEY=*********');
+
+      // When the literal nbsp file also exists on Pi 1.11+, Pi opens the literal file, not the plain-space one.
+      mkdirSync(nbspDir, { recursive: true });
+      writeFileSync(join(nbspDir, 'token'), 'SECRET=hunter2');
+      const literal = await onToolResult(result('read', 'SECRET=hunter2', { path: 'private\u00A0keys/token' }), {
+        cwd: dir,
+      });
+      expect(literal).toBeUndefined();
+    } finally {
+      rmSync(plainDir, { recursive: true, force: true });
+      rmSync(nbspDir, { recursive: true, force: true });
+      rmSync(outPlainDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves literal @-prefixed shell filenames even on legacy Pi < 1.11 hosts', async () => {
+    hostVersion = '1.8.0';
+    writeConfig({ patterns: [{ filePattern: '@secrets/**', cloakPattern: 'hunter2' }] });
+    const onToolResult = await loadExtension();
+    const bash = await onToolResult(result('bash', 'pw: hunter2', { command: 'cat @secrets/key' }), { cwd: dir });
+    expect(bash?.content[0]!.text).toBe('pw: h******');
   });
 
   it('fails closed when the config file exists but cannot be parsed', async () => {

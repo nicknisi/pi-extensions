@@ -6,3 +6,4 @@ export * from './subagents-dir.js';
 export * from './tools.js';
 export * from './classifier.js';
 export * from './side-model.js';
+export * from './read-path.js';

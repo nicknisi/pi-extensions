@@ -8,6 +8,7 @@ import {
   VERSION,
   withFileMutationQueue,
 } from '@earendil-works/pi-coding-agent';
+import { isLegacyPathHost } from '@nicknisi/pi-shared/read-path';
 import { declareUnlessSearchable } from '@nicknisi/pi-shared/tools';
 import { Type, type Static } from 'typebox';
 
@@ -82,9 +83,7 @@ export function resolveTargetPath(
   version: string | undefined = VERSION,
 ): string {
   const input = rawPath ?? '.';
-  const match = /^(\d+)\.(\d+)/.exec(version ?? '');
-  const legacy = match !== null && (Number(match[1]) < 1 || (Number(match[1]) === 1 && Number(match[2]) < 11));
-  return resolve(cwd, legacy ? input.replace(/^@/, '') : input);
+  return resolve(cwd, isLegacyPathHost(version) ? input.replace(/^@/, '') : input);
 }
 
 async function run(

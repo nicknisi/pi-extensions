@@ -129,11 +129,19 @@ importers:
         specifier: ^5.1.1
         version: 5.1.1(@types/node@24.13.3)(vite@8.3.8(@types/node@24.13.3)(jiti@2.7.0)(yaml@2.9.0))
 
-  packages/claude-compat: {}
+  packages/claude-compat:
+    dependencies:
+      '@nicknisi/pi-shared':
+        specifier: workspace:*
+        version: link:../shared
 
   packages/claude-design: {}
 
-  packages/cloak: {}
+  packages/cloak:
+    dependencies:
+      '@nicknisi/pi-shared':
+        specifier: workspace:*
+        version: link:../shared
 
   packages/codesearch:
     dependencies:

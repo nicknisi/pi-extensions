@@ -1627,8 +1627,16 @@ export function createSubagentRuntime(options: {
       const text = lastAssistantText(opts.fork ? ownMessages : messages);
       const usage = opts.fork ? { ...liveUsage } : sumUsage(messages);
       const stateError = childSessionError(session);
-      unsubscribe?.();
-      session.dispose();
+      try {
+        unsubscribe?.();
+      } catch {
+        // best-effort teardown
+      }
+      try {
+        session.dispose();
+      } catch (err) {
+        promptError ??= err;
+      }
       // If a forked child never prompted (e.g. aborted before prompt()), drop the
       // untouched fork file so neither cancels nor pre-prompt interrupts leave an
       // unused copy of the parent (an interrupted run restarts from opts.prompt instead).
