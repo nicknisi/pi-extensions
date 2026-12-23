@@ -7,7 +7,7 @@ const sound = vi.hoisted(() => ({
   clicks: [] as number[],
 }));
 
-vi.mock('./sound.js', () => ({
+vi.mock('./sound.ts', () => ({
   playTone: () => null,
   playNoise: () => null,
   playFanfare: () => null,
@@ -23,7 +23,7 @@ vi.mock('./sound.js', () => ({
   killProc: () => {},
 }));
 
-const { default: mg } = await import('./index.js');
+const { default: mg } = await import('./index.ts');
 
 interface Component {
   render(width: number): string[];

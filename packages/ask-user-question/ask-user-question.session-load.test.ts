@@ -1,6 +1,6 @@
-import { createMockCtx, createMockPi, mockStdout } from './test-utils/index.js';
+import { createMockCtx, createMockPi, mockStdout } from './test-utils/index.ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { QuestionnaireResult } from './tool/types.js';
+import type { QuestionnaireResult } from './tool/types.ts';
 
 // Issue #107: Pi's jiti loader registers a module in its graph cache BEFORE
 // evaluating the body and does not evict it on evaluation failure, so one
@@ -12,7 +12,7 @@ import type { QuestionnaireResult } from './tool/types.js';
 
 type CustomFn = (...args: unknown[]) => Promise<unknown>;
 
-const SESSION_SPECIFIER = './state/questionnaire-session.js';
+const SESSION_SPECIFIER = './state/questionnaire-session.ts';
 
 const BASE_PARAMS = {
   questions: [{ question: 'Which?', header: 'Pick', options: [{ label: 'A' }, { label: 'B' }] }],
@@ -20,7 +20,7 @@ const BASE_PARAMS = {
 
 /** Re-import the tool module AFTER vi.doMock so the mocked session graph is picked up. */
 async function registerFresh() {
-  const { registerAskUserQuestionTool } = await import('./ask-user-question.js');
+  const { registerAskUserQuestionTool } = await import('./ask-user-question.ts');
   const { pi, captured } = createMockPi();
   registerAskUserQuestionTool(pi);
   return captured.tools.get('ask_user_question')!;
@@ -99,7 +99,7 @@ describe('ask_user_question — session pre-warm (#107)', () => {
     vi.useFakeTimers();
     const factory = vi.fn(() => ({ QuestionnaireSession: class {} }));
     vi.doMock(SESSION_SPECIFIER, factory);
-    const { registerAskUserQuestionTool, PREWARM_DELAY_MS } = await import('./ask-user-question.js');
+    const { registerAskUserQuestionTool, PREWARM_DELAY_MS } = await import('./ask-user-question.ts');
     const { pi, captured } = createMockPi();
     registerAskUserQuestionTool(pi);
 
@@ -121,7 +121,7 @@ describe('ask_user_question — session pre-warm (#107)', () => {
     vi.useFakeTimers();
     const factory = vi.fn(() => ({ QuestionnaireSession: class {} }));
     vi.doMock(SESSION_SPECIFIER, factory);
-    const { registerAskUserQuestionTool, PREWARM_DELAY_MS } = await import('./ask-user-question.js');
+    const { registerAskUserQuestionTool, PREWARM_DELAY_MS } = await import('./ask-user-question.ts');
     const { pi, captured } = createMockPi();
     registerAskUserQuestionTool(pi);
     await fire(captured, 'session_start', ctx);
@@ -133,7 +133,7 @@ describe('ask_user_question — session pre-warm (#107)', () => {
     vi.useFakeTimers();
     const factory = vi.fn(() => ({ QuestionnaireSession: class {} }));
     vi.doMock(SESSION_SPECIFIER, factory);
-    const { registerAskUserQuestionTool, PREWARM_DELAY_MS } = await import('./ask-user-question.js');
+    const { registerAskUserQuestionTool, PREWARM_DELAY_MS } = await import('./ask-user-question.ts');
     const { pi, captured } = createMockPi();
     registerAskUserQuestionTool(pi);
     await fire(captured, 'session_start', TUI_CTX);
@@ -147,7 +147,7 @@ describe('ask_user_question — session pre-warm (#107)', () => {
     vi.doMock(SESSION_SPECIFIER, () => {
       throw new Error("Cannot find module '/replaced/store/pi-coding-agent/dist/index.js'");
     });
-    const { registerAskUserQuestionTool, PREWARM_DELAY_MS } = await import('./ask-user-question.js');
+    const { registerAskUserQuestionTool, PREWARM_DELAY_MS } = await import('./ask-user-question.ts');
     const { pi, captured } = createMockPi();
     registerAskUserQuestionTool(pi);
     await fire(captured, 'session_start', TUI_CTX);

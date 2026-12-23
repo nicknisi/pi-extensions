@@ -6,7 +6,7 @@
 
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import type { TUI } from '@earendil-works/pi-tui';
-import type { ComposerConfig, StateName } from './config.js';
+import type { ComposerConfig, StateName } from './config.ts';
 
 export type ContextColor = 'success' | 'accent' | 'warning' | 'error' | 'dim';
 

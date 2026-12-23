@@ -2,7 +2,7 @@ import type { UserMessage } from '@earendil-works/pi-ai';
 import { BorderedLoader, Theme, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { type Classifier, classifyBool, findClassifier } from '@nicknisi/pi-shared/classifier';
 import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared/side-model';
-import { loadAnswerConfig, parseModelPreference, type ModelPreference } from './config.js';
+import { loadAnswerConfig, parseModelPreference, type ModelPreference } from './config.ts';
 import {
   type Component,
   type Focusable,

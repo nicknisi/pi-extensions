@@ -4,9 +4,9 @@ import * as path from 'node:path';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { visibleWidth, type Component } from '@earendil-works/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { EngineSpawnFn } from './engine.js';
-import { startRun, type WorkflowRun, type WorkflowRuns } from './runs.js';
-import { phaseGroups, refreshProgressWidget, WorkflowsView, type ViewResult } from './view.js';
+import type { EngineSpawnFn } from './engine.ts';
+import { startRun, type WorkflowRun, type WorkflowRuns } from './runs.ts';
+import { phaseGroups, refreshProgressWidget, WorkflowsView, type ViewResult } from './view.ts';
 
 const roots: string[] = [];
 afterEach(() => {

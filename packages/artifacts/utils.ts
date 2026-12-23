@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { dirname, join, normalize, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 
-import { ARTIFACT_DIR } from './config.js';
+import { ARTIFACT_DIR } from './config.ts';
 
 /** Absolute path to the artifacts dir for the current project. */
 export function artifactDir(): string {

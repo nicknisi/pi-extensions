@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { SpawnUsage, SubagentRuntime } from '@nicknisi/pi-shared';
 import { Type, type Static } from 'typebox';
-import type { ResolvedCouncil } from './config.js';
-import { defaultReviewModels, parseModelId, sameModelReference } from './selection.js';
+import type { ResolvedCouncil } from './config.ts';
+import { defaultReviewModels, parseModelId, sameModelReference } from './selection.ts';
 
 export const reviewParameters = Type.Object({
   brief: Type.String({

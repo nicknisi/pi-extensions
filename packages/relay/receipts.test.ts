@@ -2,9 +2,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ackClaimedLetter, awaitReceipt, claimInbox, deposit, sweepAcknowledgements, type Letter } from './mailbox.js';
-import { deriveAddr, readRecord, sweep, SWEEP_MAIL_KEEP_MS, writeRecord } from './registry.js';
-import { openRelayRoot, RelayDirectoryHandle } from './filesystem.js';
+import { ackClaimedLetter, awaitReceipt, claimInbox, deposit, sweepAcknowledgements, type Letter } from './mailbox.ts';
+import { deriveAddr, readRecord, sweep, SWEEP_MAIL_KEEP_MS, writeRecord } from './registry.ts';
+import { openRelayRoot, RelayDirectoryHandle } from './filesystem.ts';
 
 const roots: string[] = [];
 afterEach(() => {

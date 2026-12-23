@@ -1,5 +1,5 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
-import type { ResolvedCouncil } from './config.js';
+import type { ResolvedCouncil } from './config.ts';
 
 export const SELECTION_ENTRY = 'llm-council-selection';
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];

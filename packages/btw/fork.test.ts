@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { openFork } from './index.js';
+import { openFork } from './index.ts';
 
 const calls = vi.hoisted(() => [] as { cmd: string; args: string[] }[]);
 let succeed: (cmd: string) => boolean = () => false;

@@ -14,9 +14,9 @@ import {
   withOutputLock,
   writeAtomic,
   type CachedSpeech,
-} from './cache.js';
-import { cuesFromWords, renderVtt, wordsFromAlignment, type CharacterAlignment, type WordStamp } from './captions.js';
-import { OUTPUT_FORMAT, loadVideoConfig, redactSecrets, type VideoConfig } from './config.js';
+} from './cache.ts';
+import { cuesFromWords, renderVtt, wordsFromAlignment, type CharacterAlignment, type WordStamp } from './captions.ts';
+import { OUTPUT_FORMAT, loadVideoConfig, redactSecrets, type VideoConfig } from './config.ts';
 
 const SPEECH_TIMEOUT_MS = 90_000;
 const SFX_TIMEOUT_MS = 60_000;

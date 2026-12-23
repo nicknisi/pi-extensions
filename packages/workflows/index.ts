@@ -46,7 +46,7 @@ import {
   HOST_EXIT,
 } from '@nicknisi/pi-shared';
 import { Type } from 'typebox';
-import type { EngineSpawnFn, EngineSpawnOptions, EngineSpawnResult } from './engine.js';
+import type { EngineSpawnFn, EngineSpawnOptions, EngineSpawnResult } from './engine.ts';
 import {
   findInterruptedRuns,
   formatRunLine,
@@ -57,15 +57,15 @@ import {
   sweepWorkflowRuns,
   type WorkflowRun,
   type WorkflowRuns,
-} from './runs.js';
+} from './runs.ts';
 import {
   hasUltracodeKeyword,
   ULTRACODE_GUIDANCE,
   ULTRACODE_KEYWORD_GUIDANCE,
   ULTRACODE_SECTION,
   ultracodeDefault,
-} from './ultracode.js';
-import { refreshProgressWidget, WorkflowsView, type ViewResult } from './view.js';
+} from './ultracode.ts';
+import { refreshProgressWidget, WorkflowsView, type ViewResult } from './view.ts';
 
 // Resolved at use: PI_SUBAGENTS_DIR (see @nicknisi/pi-shared) relocates every runtime write.
 const artifactsRoot = () => subagentsDir('runs') ?? path.join(getAgentDir(), 'subagent-runs');

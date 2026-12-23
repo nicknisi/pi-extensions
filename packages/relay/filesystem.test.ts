@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { openRelayRoot } from './filesystem.js';
+import { openRelayRoot } from './filesystem.ts';
 
 const fixtures: string[] = [];
 afterEach(() => {

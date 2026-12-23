@@ -17,7 +17,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { subagentsDir } from './subagents-dir.js';
+import { subagentsDir } from './subagents-dir.ts';
 
 const GIT_TIMEOUT_MS = 30_000;
 

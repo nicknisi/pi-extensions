@@ -18,7 +18,7 @@ vi.mock('node:child_process', () => ({
   },
 }));
 
-const { playClick, speak } = await import('./sound.js');
+const { playClick, speak } = await import('./sound.ts');
 
 afterAll(() => Object.defineProperty(process, 'platform', { value: realPlatform }));
 beforeEach(() => {

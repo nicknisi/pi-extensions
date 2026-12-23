@@ -1,6 +1,6 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it, vi } from 'vitest';
-import { recordUsage, selectSideModel, withSessionFallback } from './side-model.js';
+import { recordUsage, selectSideModel, withSessionFallback } from './side-model.ts';
 
 describe('recordUsage', () => {
   const usage = { input: 3, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 5, cost: { total: 0.01 } } as any;

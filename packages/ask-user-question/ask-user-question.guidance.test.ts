@@ -1,11 +1,11 @@
-import { createMockPi, useTempAgentDir } from './test-utils/index.js';
+import { createMockPi, useTempAgentDir } from './test-utils/index.ts';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_PROMPT_GUIDELINES,
   DEFAULT_PROMPT_SNIPPET,
   DEFAULT_TOOL_DESCRIPTION,
   registerAskUserQuestionTool,
-} from './ask-user-question.js';
+} from './ask-user-question.ts';
 
 const TOOL_NAME = 'ask_user_question';
 const DEFAULT_GUIDELINES_LENGTH = DEFAULT_PROMPT_GUIDELINES.length;

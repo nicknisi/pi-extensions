@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { findAdrDir, listAdrs } from './index.js';
+import { findAdrDir, listAdrs } from './index.ts';
 
 describe('findAdrDir', () => {
   it('finds docs/decisions in an ancestor of cwd', () => {
@@ -78,7 +78,7 @@ describe('listAdrs errors', () => {
 
 describe('before_agent_start', () => {
   it('sets and clears the decision_records prompt section', async () => {
-    const { default: extension } = await import('./index.js');
+    const { default: extension } = await import('./index.ts');
     let handler!: (event: any, ctx: any) => unknown;
     extension({ on: (_name: string, fn: typeof handler) => (handler = fn) } as never);
     const root = mkdtempSync(join(tmpdir(), 'adr-'));
@@ -92,7 +92,7 @@ describe('before_agent_start', () => {
   });
 
   it('lists paths relative to cwd when pi runs in a subdirectory', async () => {
-    const { default: extension } = await import('./index.js');
+    const { default: extension } = await import('./index.ts');
     let handler!: (event: any, ctx: any) => unknown;
     extension({ on: (_name: string, fn: typeof handler) => (handler = fn) } as never);
     const root = mkdtempSync(join(tmpdir(), 'adr-'));

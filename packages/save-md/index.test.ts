@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import saveMarkdownExtension from './index.js';
+import saveMarkdownExtension from './index.ts';
 
 type Handler = (args: string, ctx: unknown) => Promise<void>;
 

@@ -2,7 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadVideoConfig, redactSecrets, resolveVideoConfig } from './config.js';
+import { loadVideoConfig, redactSecrets, resolveVideoConfig } from './config.ts';
 
 const home = '/home/tester';
 const path = join(home, '.pi/agent/configs/video.json');

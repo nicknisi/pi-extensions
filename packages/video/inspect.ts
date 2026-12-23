@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, parse, resolve } from 'node:path';
 import type { AgentToolResult } from '@earendil-works/pi-coding-agent';
-import { runChecked, type Runner } from './command.js';
+import { runChecked, type Runner } from './command.ts';
 
 /** PNGs at or under this size are returned as image content the model can see. */
 export const INLINE_PNG_LIMIT = 1_200_000;

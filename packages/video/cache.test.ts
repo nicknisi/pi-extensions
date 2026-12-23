@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { captionsPathFor, contentHash, stableStringify, timestampsPathFor } from './cache.js';
+import { captionsPathFor, contentHash, stableStringify, timestampsPathFor } from './cache.ts';
 
 describe('cache keys', () => {
   it('stringifies objects with stable key order', () => {

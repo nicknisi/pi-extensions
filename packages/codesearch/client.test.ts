@@ -9,7 +9,7 @@ import {
   resolveTarget,
   search,
   sliceLines,
-} from './client.js';
+} from './client.ts';
 
 const match =
   'Repository: facebook/react\nPath: src/index.js\nURL: https://github.com/facebook/react/blob/main/src/index.js\nLicense: MIT\n--- Snippet 1 (Line 1) ---\nconst x = 1;';

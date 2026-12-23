@@ -4,8 +4,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import * as core from './core.js';
-import { deposit as mailboxDeposit } from './mailbox.js';
+import * as core from './core.ts';
+import { deposit as mailboxDeposit } from './mailbox.ts';
 
 interface RelayPackage {
   name: string;
@@ -396,7 +396,7 @@ it('drains rather than discards a letter whose wake flag is not boolean', () => 
 });
 
 it('keeps the Pi extension entry importable', async () => {
-  const entry = await import('./index.js');
+  const entry = await import('./index.ts');
   expect(typeof entry.default).toBe('function');
 });
 

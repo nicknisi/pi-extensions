@@ -12,7 +12,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import beDelusional from './index.js';
+import beDelusional from './index.ts';
 
 const answer = {
   target: 'Cut startup from 500 ms to 50 ms.',

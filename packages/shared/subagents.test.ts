@@ -9,8 +9,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ARTIFACT_RETENTION_MS, createSharedSlots, sweepRunArtifacts, type RunArtifact } from './subagents.js';
-import { addWorktree, captureHandoff, findRepoRoot, removeWorktree } from './worktree.js';
+import { ARTIFACT_RETENTION_MS, createSharedSlots, sweepRunArtifacts, type RunArtifact } from './subagents.ts';
+import { addWorktree, captureHandoff, findRepoRoot, removeWorktree } from './worktree.ts';
 
 const tmpdirs: string[] = [];
 

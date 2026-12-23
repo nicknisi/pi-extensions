@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isLegacyPathHost, resolvePiReadPath } from './read-path.js';
+import { isLegacyPathHost, resolvePiReadPath } from './read-path.ts';
 
 const tempDirs: string[] = [];
 function tempDir(): string {

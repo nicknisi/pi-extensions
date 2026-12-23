@@ -5,9 +5,9 @@ import { parse as diffParse, html as diffHtml } from 'diff2html';
 import hljs from 'highlight.js';
 import { render as renderDiagram } from 'pele';
 
-import { EVENT_HUB_JS } from './events.js';
-import { BASE_CSS, getD2hCss, HLJS_CSS } from './styles.js';
-import { READER_FONT, readerBody, READER_ATTRIBUTES, READER_SCRIPT, READER_STYLES } from './reader.js';
+import { EVENT_HUB_JS } from './events.ts';
+import { BASE_CSS, getD2hCss, HLJS_CSS } from './styles.ts';
+import { READER_FONT, readerBody, READER_ATTRIBUTES, READER_SCRIPT, READER_STYLES } from './reader.ts';
 
 export interface RenderFlags {
   hasDiff: boolean;

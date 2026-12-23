@@ -6,9 +6,9 @@ import {
   loadModelSwitchConfig,
   loadModelSwitchKeybindings,
   modelCycleConfigPath,
-} from './config.js';
-import { findActiveSection, resolveAvailableModels, selectCycleTarget, type CycleDirection } from './cycle.js';
-import { SectionPicker, type PickerSection } from './section-picker.js';
+} from './config.ts';
+import { findActiveSection, resolveAvailableModels, selectCycleTarget, type CycleDirection } from './cycle.ts';
+import { SectionPicker, type PickerSection } from './section-picker.ts';
 
 async function resolveSectionModels(references: readonly string[], ctx: ExtensionContext): Promise<Model<Api>[]> {
   return resolveAvailableModels(references, ctx.modelRegistry);

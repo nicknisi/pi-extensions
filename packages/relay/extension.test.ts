@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, expect, it, vi } from 'vitest';
-import relay, { createResumableSessionChecker } from './index.js';
+import relay, { createResumableSessionChecker } from './index.ts';
 import {
   ackClaimedLetter,
   appendAudit,
@@ -15,9 +15,9 @@ import {
   trackIncomingAsk,
   unreadCount,
   type Letter,
-} from './mailbox.js';
-import { deriveAddr, readRecord, writeRecord, type SessionRecord } from './registry.js';
-import { RelayDirectoryHandle } from './filesystem.js';
+} from './mailbox.ts';
+import { deriveAddr, readRecord, writeRecord, type SessionRecord } from './registry.ts';
+import { RelayDirectoryHandle } from './filesystem.ts';
 
 vi.mock('@earendil-works/pi-coding-agent', () => ({
   getAgentDir: () => process.env.PI_RELAY_DIR!,
@@ -299,7 +299,7 @@ it('restores an offline queued letter and emits an exact durable receipt', async
   };
   deposit(root, self, l);
   start();
-  const { awaitReceipt } = await import('./mailbox.js');
+  const { awaitReceipt } = await import('./mailbox.ts');
   expect(await awaitReceipt(root, self, l, 1800)).toBe('delivered');
 });
 
@@ -318,7 +318,7 @@ it('delivers wake:false mail without triggering a turn, waking mail with one, an
   deposit(root, self, loud);
   deposit(root, self, quietAsk);
   const host = start();
-  const { awaitReceipt } = await import('./mailbox.js');
+  const { awaitReceipt } = await import('./mailbox.ts');
   // All three letters are acked, so all landed in the session's context.
   expect(await awaitReceipt(root, self, quiet, 3000)).toBe('delivered');
   expect(await awaitReceipt(root, self, loud, 3000)).toBe('delivered');
@@ -387,7 +387,7 @@ it('discards a letter with an invalid replyTo without writing delivery proof', a
   deposit(root, self, bad);
   deposit(root, self, good);
   const host = start();
-  const { awaitReceipt } = await import('./mailbox.js');
+  const { awaitReceipt } = await import('./mailbox.ts');
   expect(await awaitReceipt(root, self, good, 3000)).toBe('delivered');
   expect(unreadCount(root, self)).toBe(0);
   expect(recoverInboxClaims(root, self).flatMap((claim) => claim.fileTokens)).toEqual([]);

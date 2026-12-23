@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { buildSideThread, BtwWindow, dropUnansweredToolCalls, forkSessionWithThread, shellQuote } from './index.js';
+import { buildSideThread, BtwWindow, dropUnansweredToolCalls, forkSessionWithThread, shellQuote } from './index.ts';
 
 const assistant = (content: any[]): Message =>
   ({ role: 'assistant', content, stopReason: 'toolUse', timestamp: 0 }) as unknown as Message;

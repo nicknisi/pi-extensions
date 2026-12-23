@@ -40,9 +40,9 @@ import {
   pushFront,
   readStore,
   updateStore,
-} from './config.js';
-import { card, innerWidth } from './card.js';
-import { type Note, parse, type Tag } from './parse.js';
+} from './config.ts';
+import { card, innerWidth } from './card.ts';
+import { type Note, parse, type Tag } from './parse.ts';
 import {
   chatPrompt,
   checkPrompt,
@@ -53,7 +53,7 @@ import {
   type Variant,
   variantPrompt,
   variantSystem,
-} from './prompt.js';
+} from './prompt.ts';
 
 const WIDGET_KEY = 'heads-up';
 const INSIGHT_KEY = 'heads-up-insight';

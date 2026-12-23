@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { parseAmpDispatch, parseUnifiedDiff } from './index.js';
+import { parseAmpDispatch, parseUnifiedDiff } from './index.ts';
 
 const SIMPLE = `diff --git a/src/a.ts b/src/a.ts
 index 1111111..2222222 100644

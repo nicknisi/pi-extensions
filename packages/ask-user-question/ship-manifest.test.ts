@@ -1,4 +1,4 @@
-import { verifyShipManifest } from './test-utils/index.js';
+import { verifyShipManifest } from './test-utils/index.ts';
 import { describe, expect, it } from 'vitest';
 
 describe('publish manifest', () => {

@@ -1,6 +1,6 @@
-import { TIMEOUT_MESSAGE } from '../afk-timeout.js';
-import { formatAnswerScalar } from './format-answer.js';
-import type { QuestionAnswer, QuestionnaireResult, QuestionParams } from './types.js';
+import { TIMEOUT_MESSAGE } from '../afk-timeout.ts';
+import { formatAnswerScalar } from './format-answer.ts';
+import type { QuestionAnswer, QuestionnaireResult, QuestionParams } from './types.ts';
 
 export const DECLINE_MESSAGE = 'User declined to answer questions';
 export const ENVELOPE_PREFIX = 'User has answered your questions:';

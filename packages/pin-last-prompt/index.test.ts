@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it, vi } from 'vitest';
-import pinLastPrompt, { collectPrompts, stickyEntry, type PromptEntry } from './index.js';
+import pinLastPrompt, { collectPrompts, stickyEntry, type PromptEntry } from './index.ts';
 
 // Fakes named like pi's transcript classes: collectPrompts matches on constructor.name.
 class Container {

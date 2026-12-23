@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Theme } from '@earendil-works/pi-coding-agent';
-import { SectionPicker, type PickerSection } from './section-picker.js';
+import { SectionPicker, type PickerSection } from './section-picker.ts';
 
 const theme = {
   fg: (_color: string, text: string) => text,

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { declareUnlessSearchable } from './tools.js';
+import { declareUnlessSearchable } from './tools.ts';
 
 function api(active: string[], registered = ['read', 'tool_search', 'a', 'b']) {
   return {

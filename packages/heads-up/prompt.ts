@@ -1,4 +1,4 @@
-import type { Note } from './parse.js';
+import type { Note } from './parse.ts';
 
 const SYSTEM = `You are a side agent watching this coding session. The main agent keeps working; you never interrupt it and you have no tools. You see the session as a transcript digest: tool calls and results are shortened. Your one job: decide whether the person should see a short note about something with real consequences that they will plausibly miss.
 

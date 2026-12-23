@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, vi } from 'vitest';
-import { configFilePath } from '../config.js';
+import { configFilePath } from '../config.ts';
 
 /**
  * Point PI_CODING_AGENT_DIR at a fresh temp dir for every test in the calling file, so config
