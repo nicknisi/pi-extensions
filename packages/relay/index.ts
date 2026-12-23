@@ -166,18 +166,34 @@ function candidateSessionSlugs(cwd: string): string[] {
   return [...slugs];
 }
 
-function readSessionIdsInDir(
-  dirPath: string,
-  out: Set<string>,
-  readDir: (p: string) => string[] = (p) => fs.readdirSync(p),
-): void {
+function isMissing(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/** Session ids saved in a directory, or undefined when it can't be read. */
+function readSessionIds(dirPath: string, readDir: (p: string) => string[]): Set<string> | undefined {
+  const ids = new Set<string>();
   try {
     for (const file of readDir(dirPath)) {
       const match = /_([0-9a-f-]{36})\.jsonl$/.exec(file);
-      if (match) out.add(match[1]!);
+      if (match) ids.add(match[1]!);
     }
-  } catch {
-    // skip unreadable or missing dir
+  } catch (error) {
+    if (!isMissing(error)) return undefined;
+  }
+  return ids;
+}
+
+/** Whether a session file still belongs to this session: `pi --session <path>` can start a new one at an old path. */
+function fileHoldsSession(file: string, sessionId: string): boolean {
+  const fd = fs.openSync(file, 'r');
+  try {
+    // The id is near the start of pi's header, which is the first line.
+    const head = Buffer.alloc(1024);
+    return head.toString('utf8', 0, fs.readSync(fd, head)).includes(sessionId);
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -186,49 +202,37 @@ function readSessionIdsInDir(
  * so the check is one lookup. Records from older versions don't: try pi's default
  * directory for their cwd first, then scan every session directory once, since
  * `--session-dir` can put a session anywhere under `<agentDir>/sessions`.
+ *
+ * A false answer deletes the session's address, so only a missing file or
+ * directory counts as gone. Any other failure keeps the session.
  */
 export function createResumableSessionChecker(
   sessionsRoot = path.join(getAgentDir(), 'sessions'),
   readDir: (p: string) => string[] = (p) => fs.readdirSync(p),
 ): (sessionId: string, record: Pick<SessionRecord, 'cwd' | 'sessionFile'>) => boolean {
-  const slugCache = new Map<string, Set<string>>();
-  let allIds: Set<string> | undefined;
+  const readable = new Map<string, Set<string>>();
+  const readIds = (dir: string): Set<string> | undefined => {
+    const ids = readable.get(dir) ?? readSessionIds(path.join(sessionsRoot, dir), readDir);
+    if (ids) readable.set(dir, ids);
+    return ids;
+  };
+  let scan: { ids: Set<string>; complete: boolean } | undefined;
 
   return (sessionId, { cwd, sessionFile }) => {
     if (sessionFile === null) return false;
-    if (typeof sessionFile === 'string') return fs.existsSync(sessionFile);
-    if (allIds) return allIds.has(sessionId);
-
-    if (typeof cwd === 'string' && cwd.length > 0) {
-      for (const slug of candidateSessionSlugs(cwd)) {
-        let ids = slugCache.get(slug);
-        if (!ids) {
-          ids = new Set<string>();
-          readSessionIdsInDir(path.join(sessionsRoot, slug), ids, readDir);
-          slugCache.set(slug, ids);
-        }
-        if (ids.has(sessionId)) return true;
-      }
-    }
-
-    let dirs: string[];
     try {
-      dirs = readDir(sessionsRoot);
-    } catch (error) {
-      // No sessions directory means nothing to resume. Any other failure proves nothing, so keep the address.
-      return (error as NodeJS.ErrnoException).code !== 'ENOENT';
-    }
-    const found = new Set<string>();
-    for (const dir of dirs) {
-      let ids = slugCache.get(dir);
-      if (!ids) {
-        ids = new Set<string>();
-        readSessionIdsInDir(path.join(sessionsRoot, dir), ids, readDir);
+      if (typeof sessionFile === 'string') return fileHoldsSession(sessionFile, sessionId);
+      if (!scan) {
+        if (typeof cwd === 'string' && cwd.length > 0) {
+          if (candidateSessionSlugs(cwd).some((slug) => readIds(slug)?.has(sessionId))) return true;
+        }
+        const found = readDir(sessionsRoot).map(readIds);
+        scan = { ids: new Set(found.flatMap((ids) => [...(ids ?? [])])), complete: !found.includes(undefined) };
       }
-      for (const id of ids) found.add(id);
+      return scan.ids.has(sessionId) || !scan.complete;
+    } catch (error) {
+      return !isMissing(error);
     }
-    allIds = found;
-    return found.has(sessionId);
   };
 }
 

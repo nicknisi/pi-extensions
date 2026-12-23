@@ -505,14 +505,25 @@ function sessionFixture() {
   return { root, sessionsRoot, work, custom, reads, failing, check };
 }
 
+const header = (id: string) => `${JSON.stringify({ type: 'session', version: 3, id, cwd: '/work' })}\n`;
+
 it('checks the recorded session file without reading any session directory', () => {
   const { root, reads, check } = sessionFixture();
   const sessionFile = path.join(root, 'outside.jsonl');
-  fs.writeFileSync(sessionFile, '');
-  expect(check(DEAD, { cwd: '/work', sessionFile })).toBe(true);
+  fs.writeFileSync(sessionFile, header(KEEP));
+  expect(check(KEEP, { cwd: '/work', sessionFile })).toBe(true);
+  // `pi --session <path>` started a new session where DEAD used to be.
+  expect(check(DEAD, { cwd: '/work', sessionFile })).toBe(false);
   expect(check(KEEP, { cwd: '/work', sessionFile: path.join(root, 'never-written.jsonl') })).toBe(false);
   expect(check(KEEP, { cwd: '/work', sessionFile: null })).toBe(false);
   expect(reads).toEqual([]);
+});
+
+it('keeps a session whose recorded file exists but cannot be read', () => {
+  const { root, check } = sessionFixture();
+  const sessionFile = path.join(root, 'outside.jsonl');
+  fs.symlinkSync(sessionFile, sessionFile); // ELOOP
+  expect(check(KEEP, { cwd: '/work', sessionFile })).toBe(true);
 });
 
 it('finds an older record by cwd first, then by one scan of every session directory', () => {
@@ -531,7 +542,7 @@ it('finds an older record by cwd first, then by one scan of every session direct
   expect(reads).toEqual([work, sessionsRoot, custom]);
 });
 
-it('keeps addresses it cannot rule out when the session directories are unreadable', () => {
+it('keeps addresses it cannot rule out when the sessions root is unreadable', () => {
   const { sessionsRoot, work, reads, failing, check } = sessionFixture();
   failing.set(sessionsRoot, 'EACCES');
   expect(check(DEAD, { cwd: 42 as unknown as string })).toBe(true);
@@ -546,10 +557,28 @@ it('keeps addresses it cannot rule out when the session directories are unreadab
   expect(createResumableSessionChecker(path.join(sessionsRoot, 'absent'))(DEAD, { cwd: '/work' })).toBe(false);
 });
 
+it('keeps addresses it cannot rule out when one session directory is unreadable', () => {
+  const { work, failing, check } = sessionFixture();
+  failing.set(work, 'EMFILE');
+  expect(check(KEEP, { cwd: '/work' })).toBe(true);
+  expect(check(DEAD, { cwd: '/work' })).toBe(true);
+
+  // A lookup that fails once is retried by the scan instead of counting as empty.
+  const reads: string[] = [];
+  const retried = createResumableSessionChecker(path.dirname(work), (dir) => {
+    reads.push(dir);
+    if (dir === work && reads.length === 1) throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' });
+    return fs.readdirSync(dir);
+  });
+  expect(retried(KEEP, { cwd: '/work' })).toBe(true);
+  expect(retried(DEAD, { cwd: '/work' })).toBe(false);
+  expect(reads.filter((dir) => dir === work)).toHaveLength(2);
+});
+
 it('sweeps dead sessions at startup and keeps every resumable one', async () => {
   const { root } = sessionFixture();
   const sessionFile = path.join(root, 'outside.jsonl');
-  fs.writeFileSync(sessionFile, '');
+  fs.writeFileSync(sessionFile, header('custom-dir'));
   const kept = [
     peer(KEEP),
     peer(ELSEWHERE),
