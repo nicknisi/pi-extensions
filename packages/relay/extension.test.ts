@@ -474,3 +474,30 @@ it('/relay log falls back to 50 entries for a non-numeric count', async () => {
   const counts = host.entries.map((e) => (e.data as { entries: unknown[] }).entries.length);
   expect(counts).toEqual([50, 5]);
 });
+
+it('defers dead-session sweep off session_start and checks the recorded cwd slug before scanning other dirs', async () => {
+  const root = fixture();
+  const sessionsRoot = path.join(root, 'sessions');
+  const keepId = '11111111-1111-1111-1111-111111111111';
+  const deadId = '22222222-2222-2222-2222-222222222222';
+  fs.mkdirSync(path.join(sessionsRoot, '--work--'), { recursive: true });
+  fs.writeFileSync(path.join(sessionsRoot, '--work--', `2026-01-01T00-00-00-000Z_${keepId}.jsonl`), '');
+  const keepPeer = peer(keepId);
+  const deadPeer = peer(deadId);
+  writeRecord(root, keepPeer);
+  writeRecord(root, deadPeer);
+
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const host = start();
+    // Sweep has not blocked session_start synchronously.
+    expect(readRecord(root, deadPeer.addr)).not.toBeNull();
+    // Once the deferred timer runs, deadPeer is reaped while resumable keepPeer stays.
+    vi.advanceTimersByTime(10);
+    expect(readRecord(root, deadPeer.addr)).toBeNull();
+    expect(readRecord(root, keepPeer.addr)).not.toBeNull();
+    await host.emit('session_shutdown');
+  } finally {
+    vi.useRealTimers();
+  }
+});

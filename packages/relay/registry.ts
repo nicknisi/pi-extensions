@@ -420,7 +420,11 @@ function removeClaims(directory: RelayDirectoryHandle, addr: string): void {
  * session (its session file is present). When omitted, every offline
  * session is treated as resumable (the conservative choice).
  */
-export function sweep(root: string, now: number = Date.now(), sessionExists?: (sessionId: string) => boolean): void {
+export function sweep(
+  root: string,
+  now: number = Date.now(),
+  sessionExists?: (sessionId: string, cwd?: string) => boolean,
+): void {
   for (const record of listRecords(root)) {
     const retainedAcknowledgements = sweepAcknowledgements(root, record.addr, now, SWEEP_MAIL_KEEP_MS);
     if (presenceOf(record, now) !== 'offline') continue;
@@ -433,7 +437,7 @@ export function sweep(root: string, now: number = Date.now(), sessionExists?: (s
     // otherwise one unreadable ack would pin a dead session (and its alias) forever.
     if (retainedAcknowledgements > 0 && !expired) continue;
     if (hasMail && !expired) continue;
-    if (!expired && (sessionExists?.(record.sessionId) ?? true)) continue;
+    if (!expired && (sessionExists?.(record.sessionId, record.cwd) ?? true)) continue;
     const relay = openRelayRoot(root);
     if (relay !== null) {
       try {

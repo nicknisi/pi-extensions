@@ -188,3 +188,22 @@ it('uses the platform directory-removal flag for descriptor-relative cleanup', (
     handle.close();
   }
 });
+
+it('skips fsync in sweepAcknowledgements when no acknowledgement files were unlinked', () => {
+  const root = fixture();
+  const now = Date.now();
+  const msg = letter('proof', now);
+  deposit(root, addr, msg);
+  const claim = claimInbox(root, addr)!;
+  expect(claim.fileTokens).toHaveLength(1);
+  ackClaimedLetter(root, addr, claim.claimToken, claim.fileTokens[0]!);
+
+  const syncSpy = vi.spyOn(RelayDirectoryHandle.prototype, 'sync');
+  expect(sweepAcknowledgements(root, addr, now + 1_000, SWEEP_MAIL_KEEP_MS)).toBe(1);
+  expect(syncSpy).not.toHaveBeenCalled();
+
+  // Once the acknowledgement expires and is unlinked, sync runs (acks dir + parent removal) and the empty dir is removed.
+  expect(sweepAcknowledgements(root, addr, now + SWEEP_MAIL_KEEP_MS + 60_000, SWEEP_MAIL_KEEP_MS)).toBe(0);
+  expect(syncSpy).toHaveBeenCalledTimes(2);
+  expect(fs.existsSync(path.join(root, `${addr}.acks`))).toBe(false);
+});

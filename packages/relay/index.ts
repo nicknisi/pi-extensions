@@ -148,25 +148,63 @@ function relativeTime(ts: number, now: number = Date.now()): string {
 // Collected once per sweep; a session whose file exists can be resumed and
 // must keep its mailbox address.
 
-function collectResumableSessionIds(): Set<string> {
-  const ids = new Set<string>();
-  let dirs: string[];
+function sessionSlug(cwd: string): string {
+  return `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
+}
+
+function readSessionIdsInDir(dirPath: string, out: Set<string>): void {
   try {
-    dirs = fs.readdirSync(path.join(getAgentDir(), 'sessions'));
-  } catch {
-    return ids;
-  }
-  for (const dir of dirs) {
-    try {
-      for (const file of fs.readdirSync(path.join(getAgentDir(), 'sessions', dir))) {
-        const match = /_([0-9a-f-]{36})\.jsonl$/.exec(file);
-        if (match) ids.add(match[1]!);
-      }
-    } catch {
-      // skip unreadable dir
+    for (const file of fs.readdirSync(dirPath)) {
+      const match = /_([0-9a-f-]{36})\.jsonl$/.exec(file);
+      if (match) out.add(match[1]!);
     }
+  } catch {
+    // skip unreadable or missing dir
   }
-  return ids;
+}
+
+/**
+ * Lazily check whether a session still has a resumable `.jsonl` file under
+ * `<agentDir>/sessions`. Checks the session's own cwd-slug directory first so
+ * common resumable lookups do one readdir instead of scanning thousands of
+ * unrelated session folders; only falls back to a full scan (cached once per
+ * sweep) when not found under the recorded cwd.
+ */
+function createResumableSessionChecker(): (sessionId: string, cwd?: string) => boolean {
+  const sessionsRoot = path.join(getAgentDir(), 'sessions');
+  const slugCache = new Map<string, Set<string>>();
+  let allIds: Set<string> | undefined;
+
+  return (sessionId: string, cwd?: string): boolean => {
+    if (cwd) {
+      const slug = sessionSlug(cwd);
+      let ids = slugCache.get(slug);
+      if (!ids) {
+        ids = new Set<string>();
+        readSessionIdsInDir(path.join(sessionsRoot, slug), ids);
+        slugCache.set(slug, ids);
+      }
+      if (ids.has(sessionId)) return true;
+    }
+    if (!allIds) {
+      allIds = new Set<string>();
+      let dirs: string[];
+      try {
+        dirs = fs.readdirSync(sessionsRoot);
+      } catch {
+        return false;
+      }
+      for (const dir of dirs) {
+        const cached = slugCache.get(dir);
+        if (cached) {
+          for (const id of cached) allIds.add(id);
+          continue;
+        }
+        readSessionIdsInDir(path.join(sessionsRoot, dir), allIds);
+      }
+    }
+    return allIds.has(sessionId);
+  };
 }
 
 export default function relay(pi: ExtensionAPI) {
@@ -186,6 +224,7 @@ export default function relay(pi: ExtensionAPI) {
   let unwatch: (() => void) | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let initialDrain: ReturnType<typeof setTimeout> | undefined;
+  let initialSweep: ReturnType<typeof setTimeout> | undefined;
   let sessionGeneration = 0;
   const askWaiters = new Map<string, (outcome: AskOutcome) => void>();
   // Backoff while the session can't accept mail: a requeued letter
@@ -556,8 +595,20 @@ export default function relay(pi: ExtensionAPI) {
         status: 'idle',
       };
       writeRecord(root, self);
-      const resumable = collectResumableSessionIds();
-      sweep(root, Date.now(), (id) => resumable.has(id));
+      if (initialSweep) clearTimeout(initialSweep);
+      const sweepGeneration = sessionGeneration;
+      // Defer dead-session sweep off the synchronous session_start critical path
+      // so interactive startup does not block scanning thousands of session dirs.
+      initialSweep = setTimeout(() => {
+        initialSweep = undefined;
+        if (sessionGeneration !== sweepGeneration) return;
+        try {
+          sweep(root, Date.now(), createResumableSessionChecker());
+        } catch {
+          // sweep is best-effort background GC
+        }
+      }, 0);
+      initialSweep.unref();
       // Seed redelivery dedupe from the transcript: a letter delivered by a
       // previous process but never acked (crash between delivery and ack)
       // will be recovered below and must not be handed to the model twice.
@@ -609,6 +660,7 @@ export default function relay(pi: ExtensionAPI) {
     if (watchPoller) clearInterval(watchPoller);
     unwatch?.();
     if (initialDrain) clearTimeout(initialDrain);
+    if (initialSweep) clearTimeout(initialSweep);
     for (const settle of askWaiters.values()) settle({ replied: false, reason: 'session shutdown' });
     askWaiters.clear();
     watched.clear();
@@ -616,6 +668,7 @@ export default function relay(pi: ExtensionAPI) {
     heartbeat = undefined;
     watchPoller = undefined;
     initialDrain = undefined;
+    initialSweep = undefined;
     unwatch = undefined;
     self = undefined;
     return pendingPresence;
