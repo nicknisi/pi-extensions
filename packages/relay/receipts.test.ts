@@ -214,6 +214,60 @@ it('never deletes mail deposited concurrently during sweep resumability lookup',
   expect(claim?.fileTokens).toHaveLength(1);
 });
 
+it('never reaps a session that resumed while an earlier lookup was running', () => {
+  const root = fixture();
+  const now = Date.now();
+  const offline = { name: 'peer', cwd: '/peer', pid: process.pid, status: 'idle', offline: true } as const;
+  const slow = { ...offline, addr: deriveAddr('/peer', 'slow'), sessionId: 'slow', startedAt: 1, lastSeenAt: now - 1 };
+  const expiredAt = now - SWEEP_MAIL_KEEP_MS - 1;
+  const expired = { ...offline, addr, sessionId: 'receiver', startedAt: 2, lastSeenAt: expiredAt };
+  writeRecord(root, slow);
+  writeRecord(root, expired);
+  const mail = letter('waiting', now);
+  deposit(root, addr, mail);
+
+  // The expired session comes back while the sweep is still looking up the first record.
+  sweep(root, now, () => {
+    writeRecord(root, { ...expired, lastSeenAt: now, offline: false });
+    return false;
+  });
+
+  expect(readRecord(root, slow.addr)).toBeNull();
+  expect(readRecord(root, addr)).toMatchObject({ lastSeenAt: now, offline: false });
+  expect(claimInbox(root, addr)?.fileTokens).toHaveLength(1);
+});
+
+it('reaps a dead mailbox holding only abandoned temporaries, but not one being written', () => {
+  const root = fixture();
+  const now = Date.now();
+  writeRecord(root, {
+    addr,
+    sessionId: 'receiver',
+    name: 'receiver',
+    cwd: '/receiver',
+    pid: process.pid,
+    startedAt: now - 10_000,
+    lastSeenAt: now - 10_000,
+    status: 'idle',
+    offline: true,
+  });
+  const temporaries = [`${addr}.inbox`, `${addr}.asks`, `${addr}.claims/token`].map((dir) => {
+    fs.mkdirSync(path.join(root, dir), { recursive: true });
+    const file = path.join(root, dir, `1-crashed.json.${'0'.repeat(32)}.tmp`);
+    fs.writeFileSync(file, '{"id"');
+    return file;
+  });
+
+  sweep(root, now, () => false);
+  expect(readRecord(root, addr)).not.toBeNull();
+  expect(temporaries.every((file) => fs.existsSync(file))).toBe(true);
+
+  const longAgo = new Date(now - 2 * 60 * 60 * 1000);
+  for (const file of temporaries) fs.utimesSync(file, longAgo, longAgo);
+  sweep(root, now, () => false);
+  expect(fs.readdirSync(root)).toEqual([]);
+});
+
 it('skips fsync in sweepAcknowledgements when no acknowledgement files were unlinked', () => {
   const root = fixture();
   const now = Date.now();

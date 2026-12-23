@@ -182,22 +182,21 @@ function readSessionIdsInDir(
 }
 
 /**
- * Lazily check whether a session still has a resumable `.jsonl` file under
- * `<agentDir>/sessions`. Pi stores sessions deterministically under their cwd
- * slug (`--<resolved-cwd>--`), so records with a valid string `cwd` check only
- * their own slug directory(ies) without enumerating thousands of unrelated
- * session folders. Only records with a missing or malformed `cwd` fall back to
- * a cached full scan, which is consulted first once populated so no directory
- * is ever read twice.
+ * Check whether pi can still resume a session. Records name their session file,
+ * so the check is one lookup. Records from older versions don't: try pi's default
+ * directory for their cwd first, then scan every session directory once, since
+ * `--session-dir` can put a session anywhere under `<agentDir>/sessions`.
  */
 export function createResumableSessionChecker(
   sessionsRoot = path.join(getAgentDir(), 'sessions'),
   readDir: (p: string) => string[] = (p) => fs.readdirSync(p),
-): (sessionId: string, cwd?: unknown) => boolean {
+): (sessionId: string, record: Pick<SessionRecord, 'cwd' | 'sessionFile'>) => boolean {
   const slugCache = new Map<string, Set<string>>();
   let allIds: Set<string> | undefined;
 
-  return (sessionId: string, cwd?: unknown): boolean => {
+  return (sessionId, { cwd, sessionFile }) => {
+    if (sessionFile === null) return false;
+    if (typeof sessionFile === 'string') return fs.existsSync(sessionFile);
     if (allIds) return allIds.has(sessionId);
 
     if (typeof cwd === 'string' && cwd.length > 0) {
@@ -210,28 +209,26 @@ export function createResumableSessionChecker(
         }
         if (ids.has(sessionId)) return true;
       }
-      return false;
     }
 
-    allIds = new Set<string>();
     let dirs: string[];
     try {
       dirs = readDir(sessionsRoot);
-    } catch {
-      return false;
+    } catch (error) {
+      // No sessions directory means nothing to resume. Any other failure proves nothing, so keep the address.
+      return (error as NodeJS.ErrnoException).code !== 'ENOENT';
     }
+    const found = new Set<string>();
     for (const dir of dirs) {
-      const cached = slugCache.get(dir);
-      if (cached) {
-        for (const id of cached) allIds.add(id);
-        continue;
+      let ids = slugCache.get(dir);
+      if (!ids) {
+        ids = new Set<string>();
+        readSessionIdsInDir(path.join(sessionsRoot, dir), ids, readDir);
       }
-      const ids = new Set<string>();
-      readSessionIdsInDir(path.join(sessionsRoot, dir), ids, readDir);
-      slugCache.set(dir, ids);
-      for (const id of ids) allIds.add(id);
+      for (const id of ids) found.add(id);
     }
-    return allIds.has(sessionId);
+    allIds = found;
+    return found.has(sessionId);
   };
 }
 
@@ -620,6 +617,7 @@ export default function relay(pi: ExtensionAPI) {
         startedAt: now,
         lastSeenAt: now,
         status: 'idle',
+        sessionFile: ctx.sessionManager.getSessionFile() ?? null,
       };
       writeRecord(root, self);
       sweep(root, Date.now(), createResumableSessionChecker());

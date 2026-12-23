@@ -74,7 +74,12 @@ function start() {
   const commands = new Map<string, CommandHandler>();
   const ctx = {
     cwd: '/work',
-    sessionManager: { getSessionId: () => 'self', getCwd: () => '/work', getBranch: () => branch },
+    sessionManager: {
+      getSessionId: () => 'self',
+      getSessionFile: () => '/work/self.jsonl',
+      getCwd: () => '/work',
+      getBranch: () => branch,
+    },
   } as unknown as ExtensionContext;
   const api = {
     on: (name: string, handler: Handler) => {
@@ -475,75 +480,92 @@ it('/relay log falls back to 50 entries for a non-numeric count', async () => {
   expect(counts).toEqual([50, 5]);
 });
 
-it('reaps dead peers via cwd slug without enumerating the sessions root', async () => {
+const KEEP = '11111111-1111-1111-1111-111111111111';
+const ELSEWHERE = '33333333-3333-3333-3333-333333333333';
+const DEAD = '22222222-2222-2222-2222-222222222222';
+
+/** Two session directories: KEEP under its cwd's default one, ELSEWHERE under a custom one. */
+function sessionFixture() {
   const root = fixture();
   const sessionsRoot = path.join(root, 'sessions');
-  const keepId = '11111111-1111-1111-1111-111111111111';
-  const deadId = '22222222-2222-2222-2222-222222222222';
-  fs.mkdirSync(path.join(sessionsRoot, '--work--'), { recursive: true });
-  fs.mkdirSync(path.join(sessionsRoot, '--unrelated-noise--'), { recursive: true });
-  fs.writeFileSync(path.join(sessionsRoot, '--work--', `2026-01-01T00-00-00-000Z_${keepId}.jsonl`), '');
-  const keepPeer = peer(keepId);
-  const deadPeer = peer(deadId);
-  writeRecord(root, keepPeer);
-  writeRecord(root, deadPeer);
-
-  // Verify the checker reads only --work-- and never enumerates sessionsRoot or unrelated dirs.
+  const work = path.join(sessionsRoot, '--work--');
+  const custom = path.join(sessionsRoot, 'custom');
+  fs.mkdirSync(work, { recursive: true });
+  fs.mkdirSync(custom);
+  fs.writeFileSync(path.join(work, `2026-01-01T00-00-00-000Z_${KEEP}.jsonl`), '');
+  fs.writeFileSync(path.join(custom, `2026-01-01T00-00-00-000Z_${ELSEWHERE}.jsonl`), '');
   const reads: string[] = [];
-  const check = createResumableSessionChecker(sessionsRoot, (p) => {
-    reads.push(p);
-    return fs.readdirSync(p);
+  const failing = new Map<string, string>();
+  const check = createResumableSessionChecker(sessionsRoot, (dir) => {
+    reads.push(dir);
+    const code = failing.get(dir);
+    if (code) throw Object.assign(new Error(code), { code });
+    return fs.readdirSync(dir);
   });
-  expect(check(keepId, '/work')).toBe(true);
-  expect(check(deadId, '/work')).toBe(false);
-  expect(reads).toEqual([path.join(sessionsRoot, '--work--')]);
+  return { root, sessionsRoot, work, custom, reads, failing, check };
+}
 
-  // Verify end-to-end session_start sweep: traverse-only sessionsRoot (0o111) prevents
-  // enumerating sessionsRoot while still letting --work-- be read.
-  fs.chmodSync(sessionsRoot, 0o111);
-  try {
-    const host = start();
-    expect(readRecord(root, deadPeer.addr)).toBeNull();
-    expect(readRecord(root, keepPeer.addr)).not.toBeNull();
-    await host.emit('session_shutdown');
-  } finally {
-    fs.chmodSync(sessionsRoot, 0o755);
-  }
+it('checks the recorded session file without reading any session directory', () => {
+  const { root, reads, check } = sessionFixture();
+  const sessionFile = path.join(root, 'outside.jsonl');
+  fs.writeFileSync(sessionFile, '');
+  expect(check(DEAD, { cwd: '/work', sessionFile })).toBe(true);
+  expect(check(KEEP, { cwd: '/work', sessionFile: path.join(root, 'never-written.jsonl') })).toBe(false);
+  expect(check(KEEP, { cwd: '/work', sessionFile: null })).toBe(false);
+  expect(reads).toEqual([]);
 });
 
-it('handles malformed non-string cwd records via cached full-scan fallback without double-reading', async () => {
-  const root = fixture();
-  const sessionsRoot = path.join(root, 'sessions');
-  const resumableId = '33333333-3333-3333-3333-333333333333';
-  const deadBadCwdId = '44444444-4444-4444-4444-444444444444';
-  const secondDeadId = '55555555-5555-5555-5555-555555555555';
-  const otherDir = path.join(sessionsRoot, '--other-project--');
-  fs.mkdirSync(otherDir, { recursive: true });
-  fs.writeFileSync(path.join(otherDir, `2026-01-01T00-00-00-000Z_${resumableId}.jsonl`), '');
+it('finds an older record by cwd first, then by one scan of every session directory', () => {
+  const { sessionsRoot, work, custom, reads, check } = sessionFixture();
+  expect(check(KEEP, { cwd: '/work' })).toBe(true);
+  expect(reads).toEqual([work]);
 
-  // Verify checker fallback handles malformed non-string cwds and reads each subdir at most once.
-  const reads: string[] = [];
-  const check = createResumableSessionChecker(sessionsRoot, (p) => {
-    reads.push(p);
-    return fs.readdirSync(p);
-  });
-  expect(check(resumableId, 42)).toBe(true);
-  expect(check(deadBadCwdId, { bad: true })).toBe(false);
-  expect(check(secondDeadId, '/other-project')).toBe(false);
-  expect(reads.filter((p) => p === sessionsRoot)).toHaveLength(1);
-  expect(reads.filter((p) => p === otherDir)).toHaveLength(1);
+  // Same cwd, but the session lives in another directory (`--session-dir`).
+  expect(check(ELSEWHERE, { cwd: '/work' })).toBe(true);
+  expect(reads).toEqual([work, sessionsRoot, custom]);
 
-  // Verify end-to-end session_start sweep survives malformed cwd records and reaps subsequent records.
-  const malformedKeep = { ...peer(resumableId), cwd: 42 as unknown as string };
-  const malformedDead = { ...peer(deadBadCwdId), cwd: { bad: true } as unknown as string };
-  const normalDead = { ...peer(secondDeadId), cwd: '/other-project' };
-  writeRecord(root, malformedKeep);
-  writeRecord(root, malformedDead);
-  writeRecord(root, normalDead);
+  // The scan now answers everything, including a cwd whose own directory was never read.
+  expect(check(KEEP, { cwd: '/unread' })).toBe(true);
+  expect(check(DEAD, { cwd: '/unread' })).toBe(false);
+  expect(check(DEAD, { cwd: 42 as unknown as string })).toBe(false);
+  expect(reads).toEqual([work, sessionsRoot, custom]);
+});
+
+it('keeps addresses it cannot rule out when the session directories are unreadable', () => {
+  const { sessionsRoot, work, reads, failing, check } = sessionFixture();
+  failing.set(sessionsRoot, 'EACCES');
+  expect(check(DEAD, { cwd: 42 as unknown as string })).toBe(true);
+  // A failed scan must not hide sessions the cwd lookup can still find.
+  reads.length = 0;
+  expect(check(KEEP, { cwd: '/work' })).toBe(true);
+  expect(reads).toEqual([work]);
+
+  // The failure is not remembered as an answer, and a missing root means there is nothing to resume.
+  failing.clear();
+  expect(check(DEAD, { cwd: '/work' })).toBe(false);
+  expect(createResumableSessionChecker(path.join(sessionsRoot, 'absent'))(DEAD, { cwd: '/work' })).toBe(false);
+});
+
+it('sweeps dead sessions at startup and keeps every resumable one', async () => {
+  const { root } = sessionFixture();
+  const sessionFile = path.join(root, 'outside.jsonl');
+  fs.writeFileSync(sessionFile, '');
+  const kept = [
+    peer(KEEP),
+    peer(ELSEWHERE),
+    { ...peer('custom-dir'), sessionFile },
+    { ...peer(`${KEEP}-bad-cwd`), sessionId: KEEP, cwd: 42 as unknown as string },
+  ];
+  const reaped = [
+    peer(DEAD),
+    { ...peer('never-saved'), sessionFile: null },
+    { ...peer(`${DEAD}-bad-cwd`), sessionId: DEAD, cwd: { bad: true } as unknown as string },
+  ];
+  for (const record of [...kept, ...reaped]) writeRecord(root, record);
 
   const host = start();
-  expect(readRecord(root, malformedKeep.addr)).not.toBeNull();
-  expect(readRecord(root, malformedDead.addr)).toBeNull();
-  expect(readRecord(root, normalDead.addr)).toBeNull();
+  expect(kept.map((record) => readRecord(root, record.addr)?.addr)).toEqual(kept.map((record) => record.addr));
+  expect(reaped.map((record) => readRecord(root, record.addr))).toEqual(reaped.map(() => null));
+  expect(readRecord(root, deriveAddr('/work', 'self'))?.sessionFile).toBe('/work/self.jsonl');
   await host.emit('session_shutdown');
 });

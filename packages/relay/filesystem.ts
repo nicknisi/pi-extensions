@@ -609,6 +609,22 @@ export class RelayDirectoryHandle {
     fs.fsyncSync(this.#fd);
   }
 
+  /** Delete `.tmp` files last modified before `cutoff` (epoch ms). */
+  removeTemporariesBefore(cutoff: number): void {
+    for (const entry of this.readDirectory()) {
+      if (!entry.isFile() || !entry.name.endsWith('.tmp')) continue;
+      const fd = openRegularFileAt(this.#fd, entry.name, fs.constants.O_RDONLY);
+      if (fd === null) continue;
+      let modified: number;
+      try {
+        modified = fs.fstatSync(fd).mtimeMs;
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (modified < cutoff) this.unlinkFile(entry.name);
+    }
+  }
+
   removeDirectory(name: string): void {
     this.#assertOpen();
     const directory = this.openDirectory(name);
