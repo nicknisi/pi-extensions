@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ackClaimedLetter, awaitReceipt, claimInbox, deposit, sweepAcknowledgements, type Letter } from './mailbox.js';
-import { deriveAddr, sweep, SWEEP_MAIL_KEEP_MS, writeRecord } from './registry.js';
+import { deriveAddr, readRecord, sweep, SWEEP_MAIL_KEEP_MS, writeRecord } from './registry.js';
 import { openRelayRoot, RelayDirectoryHandle } from './filesystem.js';
 
 const roots: string[] = [];
@@ -187,6 +187,31 @@ it('uses the platform directory-removal flag for descriptor-relative cleanup', (
   } finally {
     handle.close();
   }
+});
+
+it('never deletes mail deposited concurrently during sweep resumability lookup', () => {
+  const root = fixture();
+  const now = Date.now();
+  writeRecord(root, {
+    addr,
+    sessionId: 'receiver',
+    name: 'receiver',
+    cwd: '/receiver',
+    pid: process.pid,
+    startedAt: now - 10_000,
+    lastSeenAt: now - 10_000,
+    status: 'idle',
+    offline: true,
+  });
+  const concurrent = letter('race-msg', now);
+  // Simulate another process depositing mail while sessionExists() is running.
+  sweep(root, now, () => {
+    deposit(root, addr, concurrent);
+    return false;
+  });
+  expect(readRecord(root, addr)).not.toBeNull();
+  const claim = claimInbox(root, addr);
+  expect(claim?.fileTokens).toHaveLength(1);
 });
 
 it('skips fsync in sweepAcknowledgements when no acknowledgement files were unlinked', () => {

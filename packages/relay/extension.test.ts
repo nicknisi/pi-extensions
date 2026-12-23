@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, expect, it, vi } from 'vitest';
-import relay from './index.js';
+import relay, { createResumableSessionChecker } from './index.js';
 import {
   ackClaimedLetter,
   appendAudit,
@@ -475,29 +475,75 @@ it('/relay log falls back to 50 entries for a non-numeric count', async () => {
   expect(counts).toEqual([50, 5]);
 });
 
-it('defers dead-session sweep off session_start and checks the recorded cwd slug before scanning other dirs', async () => {
+it('reaps dead peers via cwd slug without enumerating the sessions root', async () => {
   const root = fixture();
   const sessionsRoot = path.join(root, 'sessions');
   const keepId = '11111111-1111-1111-1111-111111111111';
   const deadId = '22222222-2222-2222-2222-222222222222';
   fs.mkdirSync(path.join(sessionsRoot, '--work--'), { recursive: true });
+  fs.mkdirSync(path.join(sessionsRoot, '--unrelated-noise--'), { recursive: true });
   fs.writeFileSync(path.join(sessionsRoot, '--work--', `2026-01-01T00-00-00-000Z_${keepId}.jsonl`), '');
   const keepPeer = peer(keepId);
   const deadPeer = peer(deadId);
   writeRecord(root, keepPeer);
   writeRecord(root, deadPeer);
 
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  // Verify the checker reads only --work-- and never enumerates sessionsRoot or unrelated dirs.
+  const reads: string[] = [];
+  const check = createResumableSessionChecker(sessionsRoot, (p) => {
+    reads.push(p);
+    return fs.readdirSync(p);
+  });
+  expect(check(keepId, '/work')).toBe(true);
+  expect(check(deadId, '/work')).toBe(false);
+  expect(reads).toEqual([path.join(sessionsRoot, '--work--')]);
+
+  // Verify end-to-end session_start sweep: traverse-only sessionsRoot (0o111) prevents
+  // enumerating sessionsRoot while still letting --work-- be read.
+  fs.chmodSync(sessionsRoot, 0o111);
   try {
     const host = start();
-    // Sweep has not blocked session_start synchronously.
-    expect(readRecord(root, deadPeer.addr)).not.toBeNull();
-    // Once the deferred timer runs, deadPeer is reaped while resumable keepPeer stays.
-    vi.advanceTimersByTime(10);
     expect(readRecord(root, deadPeer.addr)).toBeNull();
     expect(readRecord(root, keepPeer.addr)).not.toBeNull();
     await host.emit('session_shutdown');
   } finally {
-    vi.useRealTimers();
+    fs.chmodSync(sessionsRoot, 0o755);
   }
+});
+
+it('handles malformed non-string cwd records via cached full-scan fallback without double-reading', async () => {
+  const root = fixture();
+  const sessionsRoot = path.join(root, 'sessions');
+  const resumableId = '33333333-3333-3333-3333-333333333333';
+  const deadBadCwdId = '44444444-4444-4444-4444-444444444444';
+  const secondDeadId = '55555555-5555-5555-5555-555555555555';
+  const otherDir = path.join(sessionsRoot, '--other-project--');
+  fs.mkdirSync(otherDir, { recursive: true });
+  fs.writeFileSync(path.join(otherDir, `2026-01-01T00-00-00-000Z_${resumableId}.jsonl`), '');
+
+  // Verify checker fallback handles malformed non-string cwds and reads each subdir at most once.
+  const reads: string[] = [];
+  const check = createResumableSessionChecker(sessionsRoot, (p) => {
+    reads.push(p);
+    return fs.readdirSync(p);
+  });
+  expect(check(resumableId, 42)).toBe(true);
+  expect(check(deadBadCwdId, { bad: true })).toBe(false);
+  expect(check(secondDeadId, '/other-project')).toBe(false);
+  expect(reads.filter((p) => p === sessionsRoot)).toHaveLength(1);
+  expect(reads.filter((p) => p === otherDir)).toHaveLength(1);
+
+  // Verify end-to-end session_start sweep survives malformed cwd records and reaps subsequent records.
+  const malformedKeep = { ...peer(resumableId), cwd: 42 as unknown as string };
+  const malformedDead = { ...peer(deadBadCwdId), cwd: { bad: true } as unknown as string };
+  const normalDead = { ...peer(secondDeadId), cwd: '/other-project' };
+  writeRecord(root, malformedKeep);
+  writeRecord(root, malformedDead);
+  writeRecord(root, normalDead);
+
+  const host = start();
+  expect(readRecord(root, malformedKeep.addr)).not.toBeNull();
+  expect(readRecord(root, malformedDead.addr)).toBeNull();
+  expect(readRecord(root, normalDead.addr)).toBeNull();
+  await host.emit('session_shutdown');
 });

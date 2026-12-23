@@ -152,9 +152,27 @@ function sessionSlug(cwd: string): string {
   return `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
 }
 
-function readSessionIdsInDir(dirPath: string, out: Set<string>): void {
+function candidateSessionSlugs(cwd: string): string[] {
+  const slugs = new Set<string>();
+  const resolved = path.resolve(cwd);
+  slugs.add(sessionSlug(resolved));
+  if (cwd !== resolved) slugs.add(sessionSlug(cwd));
   try {
-    for (const file of fs.readdirSync(dirPath)) {
+    const real = fs.realpathSync.native(resolved);
+    if (real !== resolved) slugs.add(sessionSlug(real));
+  } catch {
+    // cwd may no longer exist on disk; resolved slug still covers its session dir
+  }
+  return [...slugs];
+}
+
+function readSessionIdsInDir(
+  dirPath: string,
+  out: Set<string>,
+  readDir: (p: string) => string[] = (p) => fs.readdirSync(p),
+): void {
+  try {
+    for (const file of readDir(dirPath)) {
       const match = /_([0-9a-f-]{36})\.jsonl$/.exec(file);
       if (match) out.add(match[1]!);
     }
@@ -165,43 +183,53 @@ function readSessionIdsInDir(dirPath: string, out: Set<string>): void {
 
 /**
  * Lazily check whether a session still has a resumable `.jsonl` file under
- * `<agentDir>/sessions`. Checks the session's own cwd-slug directory first so
- * common resumable lookups do one readdir instead of scanning thousands of
- * unrelated session folders; only falls back to a full scan (cached once per
- * sweep) when not found under the recorded cwd.
+ * `<agentDir>/sessions`. Pi stores sessions deterministically under their cwd
+ * slug (`--<resolved-cwd>--`), so records with a valid string `cwd` check only
+ * their own slug directory(ies) without enumerating thousands of unrelated
+ * session folders. Only records with a missing or malformed `cwd` fall back to
+ * a cached full scan, which is consulted first once populated so no directory
+ * is ever read twice.
  */
-function createResumableSessionChecker(): (sessionId: string, cwd?: string) => boolean {
-  const sessionsRoot = path.join(getAgentDir(), 'sessions');
+export function createResumableSessionChecker(
+  sessionsRoot = path.join(getAgentDir(), 'sessions'),
+  readDir: (p: string) => string[] = (p) => fs.readdirSync(p),
+): (sessionId: string, cwd?: unknown) => boolean {
   const slugCache = new Map<string, Set<string>>();
   let allIds: Set<string> | undefined;
 
-  return (sessionId: string, cwd?: string): boolean => {
-    if (cwd) {
-      const slug = sessionSlug(cwd);
-      let ids = slugCache.get(slug);
-      if (!ids) {
-        ids = new Set<string>();
-        readSessionIdsInDir(path.join(sessionsRoot, slug), ids);
-        slugCache.set(slug, ids);
-      }
-      if (ids.has(sessionId)) return true;
-    }
-    if (!allIds) {
-      allIds = new Set<string>();
-      let dirs: string[];
-      try {
-        dirs = fs.readdirSync(sessionsRoot);
-      } catch {
-        return false;
-      }
-      for (const dir of dirs) {
-        const cached = slugCache.get(dir);
-        if (cached) {
-          for (const id of cached) allIds.add(id);
-          continue;
+  return (sessionId: string, cwd?: unknown): boolean => {
+    if (allIds) return allIds.has(sessionId);
+
+    if (typeof cwd === 'string' && cwd.length > 0) {
+      for (const slug of candidateSessionSlugs(cwd)) {
+        let ids = slugCache.get(slug);
+        if (!ids) {
+          ids = new Set<string>();
+          readSessionIdsInDir(path.join(sessionsRoot, slug), ids, readDir);
+          slugCache.set(slug, ids);
         }
-        readSessionIdsInDir(path.join(sessionsRoot, dir), allIds);
+        if (ids.has(sessionId)) return true;
       }
+      return false;
+    }
+
+    allIds = new Set<string>();
+    let dirs: string[];
+    try {
+      dirs = readDir(sessionsRoot);
+    } catch {
+      return false;
+    }
+    for (const dir of dirs) {
+      const cached = slugCache.get(dir);
+      if (cached) {
+        for (const id of cached) allIds.add(id);
+        continue;
+      }
+      const ids = new Set<string>();
+      readSessionIdsInDir(path.join(sessionsRoot, dir), ids, readDir);
+      slugCache.set(dir, ids);
+      for (const id of ids) allIds.add(id);
     }
     return allIds.has(sessionId);
   };
@@ -224,7 +252,6 @@ export default function relay(pi: ExtensionAPI) {
   let unwatch: (() => void) | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let initialDrain: ReturnType<typeof setTimeout> | undefined;
-  let initialSweep: ReturnType<typeof setTimeout> | undefined;
   let sessionGeneration = 0;
   const askWaiters = new Map<string, (outcome: AskOutcome) => void>();
   // Backoff while the session can't accept mail: a requeued letter
@@ -595,20 +622,7 @@ export default function relay(pi: ExtensionAPI) {
         status: 'idle',
       };
       writeRecord(root, self);
-      if (initialSweep) clearTimeout(initialSweep);
-      const sweepGeneration = sessionGeneration;
-      // Defer dead-session sweep off the synchronous session_start critical path
-      // so interactive startup does not block scanning thousands of session dirs.
-      initialSweep = setTimeout(() => {
-        initialSweep = undefined;
-        if (sessionGeneration !== sweepGeneration) return;
-        try {
-          sweep(root, Date.now(), createResumableSessionChecker());
-        } catch {
-          // sweep is best-effort background GC
-        }
-      }, 0);
-      initialSweep.unref();
+      sweep(root, Date.now(), createResumableSessionChecker());
       // Seed redelivery dedupe from the transcript: a letter delivered by a
       // previous process but never acked (crash between delivery and ack)
       // will be recovered below and must not be handed to the model twice.
@@ -660,7 +674,6 @@ export default function relay(pi: ExtensionAPI) {
     if (watchPoller) clearInterval(watchPoller);
     unwatch?.();
     if (initialDrain) clearTimeout(initialDrain);
-    if (initialSweep) clearTimeout(initialSweep);
     for (const settle of askWaiters.values()) settle({ replied: false, reason: 'session shutdown' });
     askWaiters.clear();
     watched.clear();
@@ -668,7 +681,6 @@ export default function relay(pi: ExtensionAPI) {
     heartbeat = undefined;
     watchPoller = undefined;
     initialDrain = undefined;
-    initialSweep = undefined;
     unwatch = undefined;
     self = undefined;
     return pendingPresence;

@@ -391,6 +391,35 @@ function claimsHaveJson(root: string, addr: string): boolean {
   }
 }
 
+function removeDirectoryIfEmpty(directory: RelayDirectoryHandle, name: string): boolean {
+  if (directory.removeEmptyDirectory(name)) return true;
+  // Absent already is clean; if it still exists, a concurrent write landed inside it.
+  const existing = directory.openDirectory(name);
+  if (existing === null) return true;
+  existing.close();
+  return false;
+}
+
+function removeClaimsIfEmpty(directory: RelayDirectoryHandle, addr: string): boolean {
+  const claimsName = `${addr}.claims`;
+  const claims = directory.openDirectory(claimsName);
+  if (claims === null) return true;
+  let allEmpty = true;
+  try {
+    for (const entry of claims.readDirectory()) {
+      if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay claim: ${entry.name}`);
+      if (!entry.isDirectory()) {
+        allEmpty = false;
+        continue;
+      }
+      if (!removeDirectoryIfEmpty(claims, entry.name)) allEmpty = false;
+    }
+  } finally {
+    claims.close();
+  }
+  return allEmpty && removeDirectoryIfEmpty(directory, claimsName);
+}
+
 function removeClaims(directory: RelayDirectoryHandle, addr: string): void {
   const claimsName = `${addr}.claims`;
   const claims = directory.openDirectory(claimsName);
@@ -416,7 +445,7 @@ function removeClaims(directory: RelayDirectoryHandle, addr: string): void {
  * - only an empty mailbox of a session that can no longer be resumed is
  *   discarded promptly.
  *
- * `sessionExists(sessionId)` reports whether pi can still resume the
+ * `sessionExists(sessionId, cwd)` reports whether pi can still resume the
  * session (its session file is present). When omitted, every offline
  * session is treated as resumable (the conservative choice).
  */
@@ -428,23 +457,40 @@ export function sweep(
   for (const record of listRecords(root)) {
     const retainedAcknowledgements = sweepAcknowledgements(root, record.addr, now, SWEEP_MAIL_KEEP_MS);
     if (presenceOf(record, now) !== 'offline') continue;
-    const hasMail =
-      dirHasJson(root, `${record.addr}.inbox`) ||
-      dirHasJson(root, `${record.addr}.asks`) ||
-      claimsHaveJson(root, record.addr);
     const expired = now - record.lastSeenAt >= SWEEP_MAIL_KEEP_MS;
-    // Recent proof keeps a resumable record around, but never past expiry —
-    // otherwise one unreadable ack would pin a dead session (and its alias) forever.
-    if (retainedAcknowledgements > 0 && !expired) continue;
-    if (hasMail && !expired) continue;
-    if (!expired && (sessionExists?.(record.sessionId, record.cwd) ?? true)) continue;
+    if (!expired) {
+      // Fast pre-check before any potentially expensive resumability lookup.
+      if (retainedAcknowledgements > 0) continue;
+      if (
+        dirHasJson(root, `${record.addr}.inbox`) ||
+        dirHasJson(root, `${record.addr}.asks`) ||
+        claimsHaveJson(root, record.addr)
+      ) {
+        continue;
+      }
+      if (sessionExists?.(record.sessionId, record.cwd) ?? true) continue;
+    }
     const relay = openRelayRoot(root);
     if (relay !== null) {
       try {
-        relay.removeDirectory(`${record.addr}.inbox`);
-        relay.removeDirectory(`${record.addr}.asks`);
-        relay.removeDirectory(`${record.addr}.acks`);
-        removeClaims(relay, record.addr);
+        if (expired) {
+          relay.removeDirectory(`${record.addr}.inbox`);
+          relay.removeDirectory(`${record.addr}.asks`);
+          relay.removeDirectory(`${record.addr}.acks`);
+          removeClaims(relay, record.addr);
+        } else {
+          // Never recursively unlink an unexpired mailbox: if another process
+          // deposited mail while sessionExists() was running, keep the record
+          // and every non-empty directory intact.
+          if (
+            !removeDirectoryIfEmpty(relay, `${record.addr}.inbox`) ||
+            !removeDirectoryIfEmpty(relay, `${record.addr}.asks`) ||
+            !removeDirectoryIfEmpty(relay, `${record.addr}.acks`) ||
+            !removeClaimsIfEmpty(relay, record.addr)
+          ) {
+            continue;
+          }
+        }
         try {
           relay.unlinkFile(`${record.addr}.json`);
         } catch (error) {
