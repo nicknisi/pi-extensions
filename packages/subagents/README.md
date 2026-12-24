@@ -94,14 +94,14 @@ Instead of hunting for `.patch` files by hand, run `/patches`. It scans every co
 - `conflicts` — `--check` fails; the context no longer matches (inspect before applying).
 - `stale` — a modified (non-created) target file no longer exists in the working tree.
 
-Keys in the overlay: `↑↓` select, `Enter` applies the whole patch (`git apply --3way`), `e` expands the full diff with per-hunk navigation, `s` applies the focused hunk, `d` discards, `Esc` closes. Apply/discard decisions persist to `~/.pi/agent/subagent-patches/state.json`, so already-applied or discarded patches don't re-appear after restart.
+Keys in the overlay: `↑↓` select, `Enter` applies the whole patch (`git apply --3way`), `e` expands the full diff with per-hunk navigation, `s` applies the focused hunk, `d` discards, `Esc` closes. Apply/discard decisions in `~/.pi/agent/subagent-patches/state.json` match both the path and the patch bytes. Git checks and applies the bytes shown when you opened the overlay. A changed export from a resumed run appears again on the next `/patches`. For older path-only decisions, a newer file modification time indicates a replacement.
 
 Cuts (honest): `s` applies a **single focused hunk** (reconstructed as a sub-patch with its file header and `git apply --3way`-ed); multi-hunk selection is not implemented. The full-diff view is capped at 2000 lines (truncated with a marker) so an enormous patch can't swamp the overlay. The pre-flight stamp is a heuristic: `stale` vs `conflicts` is decided by whether a modified target file still exists, not by a true base-commit comparison (the run record doesn't store the base commit).
 
 #### Worktree cleanup policy
 
 - **Completed / failed / empty / schema-invalid runs** (the child finished): the worktree and its `.patch` are kept side-by-side under `~/.pi/agent/subagent-runs/subagents/` for a **7-day inspection window**, then removed together by the startup GC sweep (the `.json` artifact, the `.patch`, and the worktree itself). This is the "kept until artifact GC" window the fleet result view refers to.
-- **Cancelled runs** (Esc/interrupt or `fleet` `cancel`): the child did not complete, so no `.patch` is captured and the worktree is **removed immediately** — a cancel can never leak a detached worktree. The worktree path is dropped from the run record, so `/fleet` never advertises a path that no longer exists.
+- **Cancelled runs** (Esc/interrupt or `fleet` `cancel`): the runtime attempts a partial export. On failure, inspect the retained worktree. A superseded patch is kept as `.patch.previous` for recovery, not offered by `/patches`.
 - **Interrupted runs** (pi quits, reloads, switches session, or dies): the worktree is **kept** so the run can resume in it (see **Durable runs**). After a hard exit (SIGKILL, crash, power loss) the next host startup marks any `running`/`queued` record whose `hostPid` is no longer alive as interrupted. A ghost run with no resume record (another extension's run, or one from an in-memory session) is reaped as `aborted` and **its worktree is removed at reap time**. The 7-day age GC is the final backstop for both.
 - **Unclaimed `.patch` files**: a `.patch` only exists for a finished run that changed files, and is always a sibling of its `<runId>.json` artifact. It is removed exactly when its artifact is removed — either by the 7-day age GC, or never (if the artifact is still fresh). There is no code path that deletes an artifact but leaves its patch behind, and no code path that writes a patch without an artifact.
 
@@ -112,7 +112,7 @@ Esc/interrupt deterministically kills **all** running children — foreground an
 - **Foreground tasks** are aborted through the tool `signal` pi passes to `dispatch`'s `execute()`; the abort propagates to the child `AgentSession.abort()`.
 - **Background tasks** deliberately carry no tool signal (pi aborts tool signals once `execute()` returns, which would kill them prematurely), so they are tracked in a single live `runId → AbortController` registry. A `session_shutdown` handler (quit / reload / `/new` / `/resume` / `/fork`) walks that registry and stops every active run with the `HOST_EXIT` reason. That marks each one **interrupted** rather than cancelled, and the handler waits up to 5 s for them to record it. Quitting pi or replacing the session can't orphan a background run, and none of their work is lost.
 - The `fleet` tool's `cancel` action aborts a single run by runId prefix.
-- Worktree runs that are cancelled tear their worktree down immediately; interrupted runs keep theirs to resume in; completed runs keep theirs for the inspection window (see the cleanup policy above).
+- Cancelled runs keep their checkout if export fails; interrupted runs keep theirs to resume in; completed runs keep theirs for the inspection window (see the cleanup policy above).
 
 A hard `SIGKILL` of the host can't be intercepted from an extension: in-process children die instantly (they share the host's event loop), and their `running` records stay until the next host startup marks them interrupted.
 
@@ -123,7 +123,7 @@ Every dispatch run (tool, background, or inline `&`) owned by a saved pi session
 - **The transcript is written as the child runs.** The child's own session is a standard pi JSONL (see below), appended after every message, so a crash loses at most the reply in flight.
 - **Interruption is recorded, not treated as a cancel.** On quit/reload/session switch the run is marked `interrupted` (`/fleet all` shows `interrupted`); after a crash the next startup does the same. Its worktree is kept.
 - **Reopening the session resumes it.** On `session_start` the extension resumes every interrupted run that this session owns. Each one keeps its runId, model, tools, prompt, and worktree, and the child gets its transcript back plus _"You were interrupted… continue from where you left off"_. Pi fills in a placeholder result for any tool call that was in flight. Resumed runs show in the background widget and fleet like any background run. When one finishes, a `Resumed subagent <id> (<label>) completed` notice lands in the transcript with its answer, since the tool call that started it is gone. A run interrupted before its first reply starts over from its prompt.
-- **Cancel stays a cancel.** Esc and `fleet` `cancel` abort for good: no resume, worktree removed.
+- **Cancel stays a cancel.** Esc and `fleet` `cancel` abort for good, with no automatic resume.
 
 Caveats: runs resume only when you reopen the **same** session (a `/fork` or new session doesn't inherit them), and only in an interactive or RPC session. Print mode (`pi -p`) never resumes. Resuming happens automatically with no opt-out; cancel an unwanted one from the fleet radar. A resumed run's timeout and turn/tool budgets start fresh. If the session is open in two pi processes at once, both can resume the same run.
 

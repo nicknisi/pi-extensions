@@ -58,7 +58,10 @@ export function findRepoRoot(cwd: string): string | null {
  * from HEAD. Leftovers from a prior attempt with the same runId are removed
  * first; a failed add is retried once after pruning stale registrations.
  */
-export function addWorktree(repoRoot: string, runId: string): { path: string } | { error: string } {
+export function addWorktree(repoRoot: string, runId: string): { path: string; baseCommit: string } | { error: string } {
+  const head = git(['-C', repoRoot, 'rev-parse', '--verify', 'HEAD^{commit}']);
+  if (!head.ok) return { error: head.error };
+  const baseCommit = head.stdout.trim();
   const root = subagentsDir('worktrees') ?? path.join(agentDir(), 'subagent-worktrees');
   const wtPath = path.join(root, runId);
   try {
@@ -68,7 +71,8 @@ export function addWorktree(repoRoot: string, runId: string): { path: string } |
     return { error: errorMessage(err) };
   }
 
-  let res = git(['-C', repoRoot, 'worktree', 'add', '--detach', wtPath, 'HEAD']);
+  const add = () => git(['-C', repoRoot, 'worktree', 'add', '--detach', wtPath, baseCommit]);
+  let res = add();
   if (!res.ok) {
     // Clear whatever the failed attempt left behind and forget any stale
     // worktree registration for the path, then retry exactly once.
@@ -78,47 +82,79 @@ export function addWorktree(repoRoot: string, runId: string): { path: string } |
       // best-effort
     }
     git(['-C', repoRoot, 'worktree', 'prune']);
-    res = git(['-C', repoRoot, 'worktree', 'add', '--detach', wtPath, 'HEAD']);
+    res = add();
   }
-  return res.ok ? { path: wtPath } : { error: res.error };
+  return res.ok ? { path: wtPath, baseCommit } : { error: res.error };
 }
 
 /**
- * Snapshot the worktree's full delta against HEAD. Stages everything first
- * (`git add -A`) so UNTRACKED files are captured in the cached diff — the fix
- * for `git diff HEAD` missing newly created files. The patch is written
- * UNTRUNCATED to patchPath (git writes it directly via --output, so large
- * diffs never pass through a stdout buffer; --binary keeps binary edits
- * applyable); when nothing changed, no file is written and the returned
- * patchPath is null.
+ * Stage all edits and export the delta from the starting commit (HEAD for legacy runs).
+ * Only a successful empty diff retires a previous handoff. A missing count is not zero.
  */
-export function captureHandoff(
-  worktreePath: string,
-  patchPath: string,
-): { status: string; patchPath: string | null; changedFiles: number } {
-  git(['-C', worktreePath, 'add', '-A']);
-  const statusRes = git(['-C', worktreePath, 'status', '--porcelain']);
-  const status = statusRes.ok ? statusRes.stdout : '';
-  const changedFiles = status.split('\n').filter((line) => line.trim() !== '').length;
-  if (changedFiles === 0) return { status, patchPath: null, changedFiles };
-
+export function captureHandoff(worktreePath: string, patchPath: string, baseCommit?: string) {
+  const result: { status: string; patchPath: string | null; changedFiles?: number | undefined; preserved?: true } = {
+    status: '',
+    patchPath: null,
+  };
+  let tmp: string | undefined;
   try {
-    fs.mkdirSync(path.dirname(patchPath), { recursive: true });
-    const diff = git([
-      '-C',
-      worktreePath,
-      'diff',
-      '--cached',
-      '--binary',
-      `--output=${path.resolve(patchPath)}`,
-      'HEAD',
-    ]);
-    if (diff.ok && fs.statSync(patchPath).size > 0) return { status, patchPath, changedFiles };
-    fs.rmSync(patchPath, { force: true });
-    return { status, patchPath: null, changedFiles };
+    if (!git(['-C', worktreePath, 'add', '-A']).ok) return result;
+    const dir = path.dirname(path.resolve(patchPath));
+    fs.mkdirSync(dir, { recursive: true });
+    tmp = fs.mkdtempSync(path.join(dir, '.handoff-'));
+    const base = baseCommit ?? 'HEAD';
+    const diff = (format: string, output: string) =>
+      git(['-C', worktreePath, 'diff', '--cached', format, `--output=${output}`, '--end-of-options', base, '--']);
+
+    const patch = path.join(tmp, 'patch');
+    if (!diff('--binary', patch).ok) return result;
+    if (fs.statSync(patch).size === 0) {
+      // An empty legacy HEAD diff can mean the child committed its earlier edits.
+      if (baseCommit === undefined) {
+        if (fs.lstatSync(patchPath, { throwIfNoEntry: false })?.isFile()) {
+          result.patchPath = patchPath;
+          result.preserved = true;
+          return result;
+        }
+        // After a failed recapture moved .patch aside, keep recovery state instead of declaring zero changes.
+        if (fs.lstatSync(`${patchPath}.previous`, { throwIfNoEntry: false })?.isFile()) {
+          return result;
+        }
+      }
+      fs.rmSync(patchPath, { force: true });
+      result.changedFiles = 0;
+      return result;
+    }
+    fs.renameSync(patch, patchPath);
+    result.patchPath = patchPath;
+
+    // The filename list itself can exceed spawnSync's stdout limit.
+    const names = path.join(tmp, 'names');
+    if (diff('--name-status', names).ok) {
+      result.status = fs.readFileSync(names, 'utf8');
+      result.changedFiles = result.status.split('\n').filter(Boolean).length || undefined;
+    }
   } catch {
-    return { status, patchPath: null, changedFiles };
+    // Best effort: a failed count must not hide a published patch.
+  } finally {
+    try {
+      // /patches discovers files by suffix, independently of the run record.
+      if (
+        !result.patchPath &&
+        result.changedFiles === undefined &&
+        fs.lstatSync(patchPath, { throwIfNoEntry: false })?.isFile()
+      )
+        fs.renameSync(patchPath, `${patchPath}.previous`);
+    } catch {
+      // Keep the checkout for recovery even if the artifact directory is read-only.
+    }
+    try {
+      if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      // A cleanup error cannot invalidate an already published patch.
+    }
   }
+  return result;
 }
 
 /**
