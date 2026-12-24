@@ -118,7 +118,7 @@ questionnaire does not clear another pending question's status. The fixed messag
 the terminal status record.
 
 Older Pi versions still render questionnaires but ignore unsupported `blocked` metadata.
-`rpiv:ask-user:blocked` remains available for status integrations on all presentation paths.
+`ask-user-question:blocked` remains available for status integrations on all presentation paths.
 Beside it, `herdr:blocked` (`{ active, label }`, the same translated message) brackets the same
 wait, because Herdr's Pi integration reads only that event, not OSC 7501.
 Progress reporting is not exposed by Pi's `blocked` option.
@@ -129,7 +129,7 @@ Everything here imports from the `/events` subpath.
 
 ### Outbound
 
-`rpiv:ask-user:prompt` carries the questionnaire, emitted after validation passes and
+`ask-user-question:prompt` carries the questionnaire, emitted after validation passes and
 before the dialog is shown:
 
 ```ts
@@ -145,7 +145,7 @@ pi.events.on(ASK_USER_PROMPT_EVENT, (payload: AskUserPromptEventPayload) => {
 Preview _content_ is deliberately not shipped in the payload — only `hasPreview: boolean` —
 so listeners forwarding the event across a process or network boundary stay cheap.
 
-`rpiv:ask-user:blocked` brackets the wait for input: `{ active: true, toolCallId }` before the
+`ask-user-question:blocked` brackets the wait for input: `{ active: true, toolCallId }` before the
 dialog opens, `{ active: false, toolCallId }` in a `finally` when it closes for any reason, so
 a listener can tell blocked-on-human apart from working. Several questionnaires can be open
 at once (Pi runs tool calls in parallel), so match `active: false` to its prompt by
@@ -153,7 +153,7 @@ at once (Pi runs tool calls in parallel), so match `active: false` to its prompt
 
 ### Inbound
 
-`rpiv:ask-user:answer` answers or cancels one open questionnaire without synthesizing
+`ask-user-question:answer` answers or cancels one open questionnaire without synthesizing
 keystrokes — for programs driving Pi from outside: a pane supervisor, a phone or web
 bridge, a test harness. Name the questionnaire by the `toolCallId` from its prompt event:
 
@@ -195,7 +195,7 @@ Indexes are 0-based into the prompt's `questions` and each question's `options`.
   custom text not blank. Otherwise nothing is applied and the dialog stays open — a partly
   applied answer would reach the model indistinguishable from one the user gave. Unknown
   fields are ignored.
-- **One verdict per attempt** on `rpiv:ask-user:answer-result`. Branch on `code`; `reason`
+- **One verdict per attempt** on `ask-user-question:answer-result`. Branch on `code`; `reason`
   is for logs and its wording may change:
 
 | `code`             | Meaning                                                                                                                                                                                |
@@ -210,6 +210,6 @@ own bus, so an emitter on the parent session's bus cannot see or answer them.
 
 ### Stability
 
-Stability policy for the `rpiv:*` namespace: channel names are immutable, payload changes
+Stability policy for the `ask-user-question:*` namespace: channel names are immutable, payload changes
 are append-only and always optional, payloads stay JSON-safe, and any breaking change ships
-as a new channel (e.g. `rpiv:ask-user:prompt.v2`) rather than a version field.
+as a new channel (e.g. `ask-user-question:prompt.v2`) rather than a version field.

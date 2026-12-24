@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkPrompt, digest } from './prompt.js';
+import { checkPrompt, digest } from './prompt.ts';
 
 const msg = (message: unknown) => ({ type: 'message', message });
 

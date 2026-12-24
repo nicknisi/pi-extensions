@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { artifactKind, documentTitle, listArtifacts, run, writeArtifact } from './utils.js';
+import { artifactKind, documentTitle, listArtifacts, run, writeArtifact } from './utils.ts';
 
 const cwd = process.cwd();
 let temp: string;

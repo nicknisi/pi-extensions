@@ -31,7 +31,7 @@ const skill = (args?: string) =>
 
 describe('taskText', () => {
   it('names from the args after a skill block, else the skill name', async () => {
-    const { taskText } = await import('./index.js');
+    const { taskText } = await import('./index.ts');
     expect(taskText(skill('fix the flaky login test'))).toBe('fix the flaky login test');
     expect(taskText(skill())).toBe('fix-parser');
     expect(taskText(skill('ok'))).toBe('fix-parser');
@@ -41,7 +41,7 @@ describe('taskText', () => {
 });
 
 async function harness(entries: SessionEntry[] = []) {
-  const { default: extension } = await import('./index.js');
+  const { default: extension } = await import('./index.ts');
   const handlers = new Map<string, Handler>();
   const commands = new Map<string, Command>();
   let name = '';

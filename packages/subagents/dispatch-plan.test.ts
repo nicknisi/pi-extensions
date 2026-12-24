@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { findLastDispatch, MUTATION_REFUSAL, planDispatch, wantsTreeMutation } from './dispatch-plan.js';
+import { findLastDispatch, MUTATION_REFUSAL, planDispatch, wantsTreeMutation } from './dispatch-plan.ts';
 
 type Spec = { task: string; tools?: string[]; worktree?: boolean; allowTreeMutation?: boolean; background?: boolean };
 

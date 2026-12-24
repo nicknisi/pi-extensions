@@ -2,8 +2,8 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { timestampsPathFor } from './cache.js';
-import { executeSfx, executeSpeech } from './elevenlabs.js';
+import { timestampsPathFor } from './cache.ts';
+import { executeSfx, executeSpeech } from './elevenlabs.ts';
 
 const SECRET = 'speech-secret-key-value';
 const OTHER = 'config-override-key-value';

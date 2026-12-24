@@ -1,10 +1,10 @@
 import { createEventBus, initTheme } from '@earendil-works/pi-coding-agent';
 import { getKeybindings } from '@earendil-works/pi-tui';
 import { vi } from 'vitest';
-import { registerAskUserQuestionTool } from '../ask-user-question.js';
-import type { QuestionnaireSessionComponent } from '../state/questionnaire-session.js';
-import type { QuestionnaireResult } from '../tool/types.js';
-import { createMockCtx, createMockPi } from './pi.js';
+import { registerAskUserQuestionTool } from '../ask-user-question.ts';
+import type { QuestionnaireSessionComponent } from '../state/questionnaire-session.ts';
+import type { QuestionnaireResult } from '../tool/types.ts';
+import { createMockCtx, createMockPi } from './pi.ts';
 
 /** pi-tui's defaults plus the app-level Ctrl+G binding Pi adds (`app.editor.external`). */
 function withAppBindings() {

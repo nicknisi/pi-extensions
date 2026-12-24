@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { paneHasFocusedClient, parseFocusInput, parseLabelData, sanitize, truncateCells } from './utils.js';
+import { paneHasFocusedClient, parseFocusInput, parseLabelData, sanitize, truncateCells } from './utils.ts';
 
 describe('parseLabelData', () => {
   it('returns the text when it is a non-empty string', () => {

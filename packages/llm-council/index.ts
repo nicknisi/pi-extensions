@@ -34,9 +34,9 @@ import {
   declareUnlessSearchable,
 } from '@nicknisi/pi-shared';
 import { Type } from 'typebox';
-import { CONFIG, councilConfigPath, loadCouncil, saveCouncilDefaults } from './config.js';
-import { CouncilPicker, type PickerResult } from './picker.js';
-import { reviewHeading, reviewParameters, runReview, scoreText, type ReviewDetails } from './review.js';
+import { CONFIG, councilConfigPath, loadCouncil, saveCouncilDefaults } from './config.ts';
+import { CouncilPicker, type PickerResult } from './picker.ts';
+import { reviewHeading, reviewParameters, runReview, scoreText, type ReviewDetails } from './review.ts';
 import {
   applySelection,
   formatCandidateDisplay,
@@ -49,8 +49,8 @@ import {
   updateCouncilStatus,
   type ModelCandidate,
   type ResolvedLineup,
-} from './selection.js';
-import { applyColor, formatElapsed, getVisibleWidth } from './utils.js';
+} from './selection.ts';
+import { applyColor, formatElapsed, getVisibleWidth } from './utils.ts';
 
 // ── Derived constants (computed once from CONFIG) ────────────────────────
 

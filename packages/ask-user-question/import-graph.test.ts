@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 
 const PACKAGE_ROOT = dirname(fileURLToPath(import.meta.url));
 
-/** `import`/`export … from "./x.js"`, statement form only; `[^;]` spans multi-line specifier lists. */
+/** `import`/`export … from "./x.ts"`, statement form only; `[^;]` spans multi-line specifier lists. */
 const STATIC_IMPORT = /^(?:import|export)\s+([^;]*?)\sfrom\s+["'](\.[^"']+)["']/gms;
 
 function productionModules(dir: string): string[] {
@@ -43,7 +43,7 @@ function staticImportGraph(files: string[]): { graph: Map<string, string[]>; unr
     const deps: string[] = [];
     for (const [, clause, specifier] of readFileSync(file, 'utf8').matchAll(STATIC_IMPORT)) {
       if (!importsValues(clause!)) continue;
-      const target = resolve(dirname(file), specifier!.replace(/\.js$/, '.ts'));
+      const target = resolve(dirname(file), specifier!);
       if (existsSync(target)) deps.push(target);
       else unresolved.push(`${relative(PACKAGE_ROOT, file)}: ${specifier}`);
     }
@@ -81,8 +81,7 @@ describe('static import graph', () => {
       if (visited.has(file)) return;
       visited.add(file);
       for (const [, clause, specifier] of readFileSync(file, 'utf8').matchAll(STATIC_IMPORT)) {
-        // Fork: imports use the repo's .js convention, so check the .ts source each one names.
-        if (importsValues(clause!) && !existsSync(resolve(dirname(file), specifier!.replace(/\.js$/, '.ts')))) {
+        if (importsValues(clause!) && !existsSync(resolve(dirname(file), specifier!))) {
           missing.push(`${relative(PACKAGE_ROOT, file)}: ${specifier}`);
         }
       }

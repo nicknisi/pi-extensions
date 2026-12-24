@@ -23,7 +23,7 @@ import {
   type Letter,
   type OutAsk,
   type SendReceipt,
-} from './mailbox.js';
+} from './mailbox.ts';
 import {
   claimAlias as claimAliasInternal,
   clearAlias as clearAliasInternal,
@@ -40,7 +40,7 @@ import {
   type AliasRecord,
   type Presence,
   type SessionRecord,
-} from './registry.js';
+} from './registry.ts';
 
 export {
   MAX_BODY_CHARS,
@@ -51,7 +51,7 @@ export {
   type LetterKind,
   type OutAsk,
   type SendReceipt,
-} from './mailbox.js';
+} from './mailbox.ts';
 export {
   BACKLOG_CAP,
   DEDUPE_WINDOW_MS,
@@ -60,7 +60,7 @@ export {
   RATE_LIMIT_WINDOW_MS,
   inboundAccepts,
   type OutboundVerdict,
-} from './policy.js';
+} from './policy.ts';
 export {
   HEARTBEAT_STALE_MS,
   SWEEP_MAIL_KEEP_MS,
@@ -69,7 +69,7 @@ export {
   type AliasRecord,
   type Presence,
   type SessionRecord,
-} from './registry.js';
+} from './registry.ts';
 
 const ADDRESS_PATTERN = /^[a-f0-9]{12}$/;
 const ASK_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
@@ -274,7 +274,8 @@ export function sweep(root: string, now: number = Date.now(), sessionExists?: (s
   if (!listRecordsInternal(root).every(isSafeRecord) || !listAliasesInternal(root).every(isSafeAlias)) {
     throw new TypeError('Relay root contains an invalid address or alias');
   }
-  sweepInternal(root, now, sessionExists);
+  // The registry also passes the record, which this public callback does not promise.
+  sweepInternal(root, now, sessionExists && ((sessionId) => sessionExists(sessionId)));
 }
 
 export function deposit(root: string, toAddr: string, letter: Letter): void {

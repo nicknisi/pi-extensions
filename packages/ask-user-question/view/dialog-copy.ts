@@ -3,7 +3,7 @@ import {
   DEFAULT_NOTES_KEY,
   formatKeySpecForDisplay,
   formatNotesKeyForDisplay,
-} from '../config.js';
+} from '../config.ts';
 
 /** Leaf: imports nothing from `view/`, so `dialog-builder` and `tab-content-strategy` never form a runtime cycle (#208). */
 

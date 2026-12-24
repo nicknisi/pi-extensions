@@ -4,10 +4,10 @@
  * on first render rather than on every pi startup/reload/session switch.
  * One shared promise keeps concurrent first renders in invocation order.
  */
-type Templates = typeof import('./templates.js');
+type Templates = typeof import('./templates.ts');
 
 let templates: Promise<Templates> | undefined;
 
 export function loadTemplates(): Promise<Templates> {
-  return (templates ??= import('./templates.js'));
+  return (templates ??= import('./templates.ts'));
 }

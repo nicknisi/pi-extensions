@@ -28,15 +28,15 @@ import {
   type ComposerConfig,
   type LoadResult,
   type StateName,
-} from './config.js';
-import { setDataListener, usageHealth } from './data.js';
-import { Composer } from './editor.js';
-import { disableFocusTracking, enableFocusTracking, paneFocused } from './focus.js';
-import { promptWidth, renderAbove, renderFooter, sessionNameClicks, type Ctx } from './render.js';
-import { createRuntime, noteTokens, resetRun, type ContextColor, type Runtime } from './state.js';
-import { STYLES, type StyleName } from './styles.js';
-import { applyColor, parseLabelData } from './utils.js';
-import { randomVerb, shimmerFrame } from './verbs.js';
+} from './config.ts';
+import { setDataListener, usageHealth } from './data.ts';
+import { Composer } from './editor.ts';
+import { disableFocusTracking, enableFocusTracking, paneFocused } from './focus.ts';
+import { promptWidth, renderAbove, renderFooter, sessionNameClicks, type Ctx } from './render.ts';
+import { createRuntime, noteTokens, resetRun, type ContextColor, type Runtime } from './state.ts';
+import { STYLES, type StyleName } from './styles.ts';
+import { applyColor, parseLabelData } from './utils.ts';
+import { randomVerb, shimmerFrame } from './verbs.ts';
 
 const ABOVE_WIDGET = 'composer-above';
 

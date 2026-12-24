@@ -8,11 +8,11 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { getKeybindings, type EditorTheme, type TUI, type TuiMouseEvent } from '@earendil-works/pi-tui';
 import { expect, it, vi } from 'vitest';
-import * as config from './config.js';
-import { ansiTheme, runtimeFor, SCENARIOS } from './fixtures.js';
-import composer from './index.js';
-import { renderAbove, renderFooter, sessionNameClicks } from './render.js';
-import { plainText } from './utils.js';
+import * as config from './config.ts';
+import { ansiTheme, runtimeFor, SCENARIOS } from './fixtures.ts';
+import composer from './index.ts';
+import { renderAbove, renderFooter, sessionNameClicks } from './render.ts';
+import { plainText } from './utils.ts';
 
 vi.mock(import('@earendil-works/pi-coding-agent'), async (original) => ({
   ...(await original()),

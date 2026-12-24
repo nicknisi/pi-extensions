@@ -10,7 +10,7 @@ import type {
   ToolInfo,
 } from '@earendil-works/pi-coding-agent';
 import { vi } from 'vitest';
-import type { MockTheme } from './theme.js';
+import type { MockTheme } from './theme.ts';
 
 /** A captured `registerShortcut` registration (KeyId → handler). */
 export interface CapturedShortcut {

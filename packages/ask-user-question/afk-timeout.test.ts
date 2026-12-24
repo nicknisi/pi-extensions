@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { QUESTION_TIMEOUT_MS, startAfkTimer, TIMEOUT_MESSAGE } from './afk-timeout.js';
-import { ASK_USER_ANSWER_EVENT } from './events.js';
-import { askTool } from './test-utils/dialog.js';
-import { useTempAgentDir } from './test-utils/index.js';
+import { QUESTION_TIMEOUT_MS, startAfkTimer, TIMEOUT_MESSAGE } from './afk-timeout.ts';
+import { ASK_USER_ANSWER_EVENT } from './events.ts';
+import { askTool } from './test-utils/dialog.ts';
+import { useTempAgentDir } from './test-utils/index.ts';
 
 const { writeConfig } = useTempAgentDir();
 

@@ -10,7 +10,7 @@ import {
   findClassifier,
   loadClassifierConfig,
   resolveClassifierSpecs,
-} from './classifier.js';
+} from './classifier.ts';
 
 const model = (provider: string, id: string) => ({ provider, id }) as Classifier;
 const question = { instructions: 'q', criteria: { true: 'yes', false: 'no' } };

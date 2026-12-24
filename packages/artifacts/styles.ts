@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-import { CONFIG } from './config.js';
+import { CONFIG } from './config.ts';
 
 /**
  * diff2html base stylesheet, read from the installed package (stays in sync

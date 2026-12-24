@@ -10,7 +10,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import workflows, { type WorkflowsOptions } from './index.js';
+import workflows, { type WorkflowsOptions } from './index.ts';
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; details: Record<string, unknown> };

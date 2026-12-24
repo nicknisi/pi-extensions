@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionCommandContext, SessionEntry } from '@earen
 import { initTheme } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it, vi } from 'vitest';
 import type { Message } from '@earendil-works/pi-ai';
-import handoff, { buildSessionChain, entriesToMessages, fitConversation, recentRequests } from './index.js';
+import handoff, { buildSessionChain, entriesToMessages, fitConversation, recentRequests } from './index.ts';
 
 const user = (text: string): Message => ({ role: 'user', content: text, timestamp: 0 });
 

@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { declareUnlessSearchable } from '@nicknisi/pi-shared/tools';
 import { Type, type Static } from 'typebox';
-import { bounded, fetchAdvice, fetchFile, search } from './client.js';
+import { bounded, fetchAdvice, fetchFile, search } from './client.ts';
 
 const searchSchema = Type.Object({
   query: Type.String({ minLength: 1, description: 'Literal code pattern, not a natural-language question' }),

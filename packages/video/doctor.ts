@@ -1,8 +1,8 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { loadVideoConfig, peekConfigApiKey, redactSecrets, type VideoConfig } from './config.js';
-import type { Runner } from './command.js';
+import { loadVideoConfig, peekConfigApiKey, redactSecrets, type VideoConfig } from './config.ts';
+import type { Runner } from './command.ts';
 
 const PROBE_TIMEOUT_MS = 8_000;
 

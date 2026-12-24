@@ -3,8 +3,8 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { BASE_CSS } from './styles.js';
-import { artifactDir, artifactPath, isSafeSlug, sourcePath } from './utils.js';
+import { BASE_CSS } from './styles.ts';
+import { artifactDir, artifactPath, isSafeSlug, sourcePath } from './utils.ts';
 
 export interface ReviewDecision {
   id: string;

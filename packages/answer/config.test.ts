@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CLASSIFIER_PRESETS } from '@nicknisi/pi-shared';
-import { DEFAULT_ANSWER_CONFIG, loadAnswerConfig, parseModelPreference } from './config.js';
+import { DEFAULT_ANSWER_CONFIG, loadAnswerConfig, parseModelPreference } from './config.ts';
 
 const tempDirs: string[] = [];
 

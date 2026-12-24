@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Script } from 'node:vm';
-import { READER_SCRIPT, READER_STYLES, readerBody } from './reader.js';
-import { renderHtmlDocument, renderIndexPage, renderMarkdownDocument } from './templates.js';
+import { READER_SCRIPT, READER_STYLES, readerBody } from './reader.ts';
+import { renderHtmlDocument, renderIndexPage, renderMarkdownDocument } from './templates.ts';
 
 const script = READER_SCRIPT.replace(/^<script[^>]*>/, '').replace(/<\/script>$/, '');
 

@@ -1,8 +1,8 @@
 /** Markdown-only document chrome and progressive reader controls. */
 import { readFileSync } from 'node:fs';
-import { READER_CONFIG } from './config.js';
-import { READER_CSS } from './reader-styles.js';
-import { schemeTokens } from './styles.js';
+import { READER_CONFIG } from './config.ts';
+import { READER_CSS } from './reader-styles.ts';
+import { schemeTokens } from './styles.ts';
 
 function embeddedFont(): string {
   // Sources live beside assets, compiled modules one directory below them.

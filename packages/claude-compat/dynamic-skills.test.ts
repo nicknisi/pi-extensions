@@ -9,7 +9,7 @@ import dynamicSkills, {
   expandCommands,
   normalizeReadPath,
   registeredSkillPaths,
-} from './dynamic-skills.js';
+} from './dynamic-skills.ts';
 
 describe('placeholder matching', () => {
   it('detects inline and fenced forms but not KEY=!`x`', () => {

@@ -5,5 +5,5 @@
 // the emitted output through the imports reachable from this file. Keep this
 // re-export in place: it is what makes `dist/index.js` (the published
 // `exports["."].default`) resolve the nested factory and its helpers.
-export { default } from './extensions/self-compact/self-compact.js';
-export type { HandoffPhase, HandoffState } from './extensions/self-compact/self-compact.js';
+export { default } from './extensions/self-compact/self-compact.ts';
+export type { HandoffPhase, HandoffState } from './extensions/self-compact/self-compact.ts';

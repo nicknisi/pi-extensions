@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import turnTimer from './index.js';
+import turnTimer from './index.ts';
 
 afterEach(() => vi.useRealTimers());
 

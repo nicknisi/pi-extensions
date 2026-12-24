@@ -16,7 +16,7 @@
  * through JSON.stringify with `<` escaped. Vanilla JS, zero deps, tolerant of
  * arbitrary agent-authored DOM.
  */
-import { EVENT_HUB_JS } from './events.js';
+import { EVENT_HUB_JS } from './events.ts';
 
 const PANEL_CSS = `
 :root { --aa-bg: Canvas; --aa-fg: CanvasText; --aa-accent: #d67858; }

@@ -18,7 +18,7 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
   },
 }));
 
-const { cloakGrepText, cloakText, loadState, default: cloak } = await import('./index.js');
+const { cloakGrepText, cloakText, loadState, default: cloak } = await import('./index.ts');
 
 afterEach(() => {
   hostVersion = '1.11.0';

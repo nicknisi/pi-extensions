@@ -95,8 +95,8 @@ describe('i18n soft-peer shim — runtime fallback contract', () => {
     vi.doUnmock(SDK_SPECIFIER);
     vi.resetModules();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const { t, isMissingModule } = await import('./i18n-bridge.js');
-    await import('../index.js');
+    const { t, isMissingModule } = await import('./i18n-bridge.ts');
+    await import('../index.ts');
     expect(t('any.key', 'literal fallback')).toBe('literal fallback');
     expect(t('sentinel.next', 'Next')).toBe('Next');
     expect(warn).not.toHaveBeenCalled(); // absent is the normal case: no noise

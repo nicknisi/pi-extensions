@@ -6,9 +6,9 @@ import { Type } from 'typebox';
 import { readFileSync, rmSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-import { answerQuestion, shareBaked } from './feedback.js';
-import { provideArtifacts } from './service.js';
-import { renderReviewContent, savePreviousRevision } from './review.js';
+import { answerQuestion, shareBaked } from './feedback.ts';
+import { provideArtifacts } from './service.ts';
+import { renderReviewContent, savePreviousRevision } from './review.ts';
 
 import {
   artifactUrl,
@@ -18,8 +18,8 @@ import {
   notifyReload,
   runningPort,
   stopServer,
-} from './server.js';
-import type { FeedbackSender } from './server.js';
+} from './server.ts';
+import type { FeedbackSender } from './server.ts';
 import {
   slugify,
   isSafeSlug,
@@ -33,8 +33,8 @@ import {
   readArtifact,
   revealFile,
   sourcePath,
-} from './utils.js';
-import { loadTemplates } from './render.js';
+} from './utils.ts';
+import { loadTemplates } from './render.ts';
 
 interface ArtifactDetails {
   action: string;

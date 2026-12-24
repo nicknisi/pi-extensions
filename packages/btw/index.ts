@@ -36,7 +36,7 @@ import type { AssistantMessage, Message, ThinkingLevel } from '@earendil-works/p
 import type { ExtensionAPI, SessionEntry, SessionProjection, Theme } from '@earendil-works/pi-coding-agent';
 import { convertToLlm, CURRENT_SESSION_VERSION, getAgentDir, getMarkdownTheme } from '@earendil-works/pi-coding-agent';
 import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared/side-model';
-import { loadBtwConfig } from './config.js';
+import { loadBtwConfig } from './config.ts';
 import {
   Box,
   type Component,

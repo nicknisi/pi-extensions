@@ -1,7 +1,7 @@
 import { DynamicBorder, type Theme } from '@earendil-works/pi-coding-agent';
-import { makeTheme } from '../test-utils/index.js';
+import { makeTheme } from '../test-utils/index.ts';
 import { describe, expect, it } from 'vitest';
-import { TabBar } from './components/tab-bar.js';
+import { TabBar } from './components/tab-bar.ts';
 
 const theme = makeTheme() as unknown as Theme;
 

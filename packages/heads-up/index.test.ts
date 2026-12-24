@@ -13,13 +13,13 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { type Component, visibleWidth } from '@earendil-works/pi-tui';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readStore } from './config.js';
-import headsUp, { Panel, type View } from './index.js';
-import { parse } from './parse.js';
+import { readStore } from './config.ts';
+import headsUp, { Panel, type View } from './index.ts';
+import { parse } from './parse.ts';
 
 // Wrap readStore so tests can count store reads; behavior is unchanged.
-vi.mock('./config.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./config.js')>();
+vi.mock('./config.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./config.ts')>();
   return { ...actual, readStore: vi.fn(actual.readStore) };
 });
 

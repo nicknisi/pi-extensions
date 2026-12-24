@@ -9,7 +9,7 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it, vi } from 'vitest';
-import type { CompactionPreparation, StreamSimpleFn } from './extensions/self-compact/prompts.js';
+import type { CompactionPreparation, StreamSimpleFn } from './extensions/self-compact/prompts.ts';
 import extension, {
   INFO_COMMAND,
   CONTINUATION_MESSAGE_TYPE,
@@ -22,7 +22,7 @@ import extension, {
   readHandoffState,
   validateNote,
   type HandoffState,
-} from './extensions/self-compact/self-compact.js';
+} from './extensions/self-compact/self-compact.ts';
 
 type EventResult = unknown;
 type EventHandler = (event: unknown, ctx: ExtensionContext) => Promise<EventResult> | EventResult;

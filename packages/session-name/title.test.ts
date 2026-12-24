@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildTitle } from './index.js';
+import { buildTitle } from './index.ts';
 
 const original = process.env.PI_PACKAGE_DIR;
 

@@ -7,11 +7,11 @@
 
 import type { ContextUsage, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import { visibleWidth, type TuiMouseEvent } from '@earendil-works/pi-tui';
-import { spinnerFrames, type ComposerConfig, type SlotEntry, type StateName } from './config.js';
-import { pieces, SESSION_NAME_MARKER, type ItemEnv } from './items.js';
-import { exact, fitRow, spread, type FitOptions, type Piece } from './layout.js';
-import { activeStates, contextSnapshot, resolveColor, stateLook, type Runtime } from './state.js';
-import { applyColor, mixRgb, plainText, resolveRgb, rgbColor, type Rgb } from './utils.js';
+import { spinnerFrames, type ComposerConfig, type SlotEntry, type StateName } from './config.ts';
+import { pieces, SESSION_NAME_MARKER, type ItemEnv } from './items.ts';
+import { exact, fitRow, spread, type FitOptions, type Piece } from './layout.ts';
+import { activeStates, contextSnapshot, resolveColor, stateLook, type Runtime } from './state.ts';
+import { applyColor, mixRgb, plainText, resolveRgb, rgbColor, type Rgb } from './utils.ts';
 
 const FRAMES = {
   rounded: { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│' },

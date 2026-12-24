@@ -1,5 +1,5 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
-import type { GoogleTier } from './config.js';
+import type { GoogleTier } from './config.ts';
 
 export type { GoogleTier };
 
