@@ -1,5 +1,6 @@
 import { getAgentDir, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { declareUnlessSearchable, pidAlive, subagentsDir } from '@nicknisi/pi-shared';
+import { pidAlive, subagentsDir } from '@nicknisi/pi-shared/subagent-helpers';
+import { declareUnlessSearchable } from '@nicknisi/pi-shared/tools';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 

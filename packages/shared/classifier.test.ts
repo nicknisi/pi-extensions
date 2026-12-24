@@ -10,7 +10,7 @@ import {
   findClassifier,
   loadClassifierConfig,
   resolveClassifierSpecs,
-} from './classifier.js';
+} from './classifier.ts';
 
 const model = (provider: string, id: string) => ({ provider, id }) as Classifier;
 const question = { instructions: 'q', criteria: { true: 'yes', false: 'no' } };
@@ -35,6 +35,7 @@ afterEach(() => {
 
 describe('resolveClassifierSpecs', () => {
   it('expands preset names, explicit specs, and mixed arrays while deduplicating', () => {
+    expect(resolveClassifierSpecs('clef-2')).toEqual(['cloudflare-workers-ai/@cf/cloudflare/clef-2']);
     expect(resolveClassifierSpecs('clef')).toEqual([...CLASSIFIER_PRESETS.clef]);
     expect(resolveClassifierSpecs(' clef-flash ')).toEqual([...CLASSIFIER_PRESETS['clef-flash']]);
     expect(resolveClassifierSpecs(['clef', 'openrouter/cloudflare/clef', 'jev'])).toEqual([

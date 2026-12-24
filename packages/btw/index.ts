@@ -35,8 +35,8 @@ import { join, resolve } from 'node:path';
 import type { AssistantMessage, Message, ThinkingLevel } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, SessionEntry, SessionProjection, Theme } from '@earendil-works/pi-coding-agent';
 import { convertToLlm, CURRENT_SESSION_VERSION, getAgentDir, getMarkdownTheme } from '@earendil-works/pi-coding-agent';
-import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared';
-import { loadBtwConfig } from './config.js';
+import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared/side-model';
+import { loadBtwConfig } from './config.ts';
 import {
   Box,
   type Component,

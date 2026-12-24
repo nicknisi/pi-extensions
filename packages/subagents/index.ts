@@ -64,12 +64,12 @@ import {
   THINKING_LEVELS,
   type ThinkingLevel,
 } from '@nicknisi/pi-shared';
-import { SearchableSelectList } from './searchable-select-list.js';
+import { SearchableSelectList } from './searchable-select-list.ts';
 import { Type } from 'typebox';
-import { backgroundNotice, MAX_TASK_OUTPUT_CHARS } from './background.js';
-import { mergeFleet, scopeFleetRuns, type FleetScope } from './fleet.js';
-import { createCachedArtifactReader } from './artifact-cache.js';
-import { findLastDispatch, planDispatch } from './dispatch-plan.js';
+import { backgroundNotice, MAX_TASK_OUTPUT_CHARS } from './background.ts';
+import { mergeFleet, scopeFleetRuns, type FleetScope } from './fleet.ts';
+import { createCachedArtifactReader } from './artifact-cache.ts';
+import { findLastDispatch, planDispatch } from './dispatch-plan.ts';
 import {
   buildHunkPatch,
   loadPatchState,
@@ -78,7 +78,7 @@ import {
   selectPendingPatches,
   type PatchFileRef,
   type PatchState,
-} from './patch-staging.js';
+} from './patch-staging.ts';
 import {
   applyProfile,
   discoverProfiles,
@@ -86,9 +86,9 @@ import {
   resolveProfileSkills,
   type AgentProfile,
   type DiscoveredProfiles,
-} from './profiles.js';
+} from './profiles.ts';
 
-export type { AgentProfile } from './profiles.js';
+export type { AgentProfile } from './profiles.ts';
 
 export interface SubagentsOptions {
   /**

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
-import { TIMEOUT_MESSAGE } from './afk-timeout.js';
+import { TIMEOUT_MESSAGE } from './afk-timeout.ts';
 
 /** Model-facing text overrides (vendored from @juicesharp/rpiv-config). */
 export interface GuidanceFields {

@@ -43,8 +43,8 @@ import {
   resolveThresholdsWithDefaults,
   tokensToPercent,
   type ConfigResult,
-} from './config.js';
-import { contextBarLine, latestApplicableCacheRead } from './bar.js';
+} from './config.ts';
+import { contextBarLine, latestApplicableCacheRead } from './bar.ts';
 import {
   COMPACTION_MESSAGE_FILE,
   SOFT_SELF_COMPACT_FILE,
@@ -56,7 +56,7 @@ import {
   runSelfCompaction,
   type GuidanceLevel,
   type GuidanceValues,
-} from './prompts.js';
+} from './prompts.ts';
 
 export const TOOL_NAME = 'self_compact';
 export const STATE_ENTRY = 'self-compact:state';

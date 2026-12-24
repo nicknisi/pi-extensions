@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, expect, it, vi } from 'vitest';
-import relay from './index.js';
+import relay, { createResumableSessionChecker } from './index.ts';
 import {
   ackClaimedLetter,
   appendAudit,
@@ -18,8 +18,9 @@ import {
   trackIncomingAsk,
   unreadCount,
   type Letter,
-} from './mailbox.js';
-import { deriveAddr, removeRecord, writeRecord, type SessionRecord } from './registry.js';
+} from './mailbox.ts';
+import { deriveAddr, readRecord, removeRecord, writeRecord, type SessionRecord } from './registry.ts';
+import { RelayDirectoryHandle } from './filesystem.ts';
 
 vi.mock('@earendil-works/pi-coding-agent', () => ({
   getAgentDir: () => process.env.PI_RELAY_DIR!,
@@ -36,10 +37,11 @@ type Execute = (
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 type CommandHandler = (args: string, ctx: unknown) => Promise<void>;
 const fixtures: string[] = [];
-const shutdowns: Array<() => void> = [];
+const shutdowns: Array<() => unknown> = [];
 const originalRoot = process.env.PI_RELAY_DIR;
-afterEach(() => {
-  for (const shutdown of shutdowns.splice(0)) shutdown();
+afterEach(async () => {
+  for (const shutdown of shutdowns.splice(0)) await shutdown();
+  vi.restoreAllMocks();
   if (originalRoot === undefined) delete process.env.PI_RELAY_DIR;
   else process.env.PI_RELAY_DIR = originalRoot;
   for (const root of fixtures.splice(0)) fs.rmSync(root, { recursive: true, force: true });
@@ -75,7 +77,12 @@ function start() {
   const commands = new Map<string, CommandHandler>();
   const ctx = {
     cwd: '/work',
-    sessionManager: { getSessionId: () => 'self', getCwd: () => '/work', getBranch: () => branch },
+    sessionManager: {
+      getSessionId: () => 'self',
+      getSessionFile: () => '/work/self.jsonl',
+      getCwd: () => '/work',
+      getBranch: () => branch,
+    },
   } as unknown as ExtensionContext;
   const api = {
     on: (name: string, handler: Handler) => {
@@ -102,10 +109,9 @@ function start() {
   relay(api);
   const emit = (name: string) => handlers.get(name)?.({}, ctx);
   emit('session_start');
-  shutdowns.push(() => {
-    emit('session_shutdown');
-  });
+  shutdowns.push(() => emit('session_shutdown'));
   return {
+    api,
     run: (args: Record<string, unknown>, signal?: AbortSignal) => execute('fixture-call', args, signal, undefined, ctx),
     setBranch: (entries: unknown[]) => {
       branch = entries;
@@ -120,6 +126,89 @@ function start() {
 function delivery(l: Letter) {
   return { type: 'custom_message', customType: 'relay:delivery', details: l };
 }
+
+it('serializes live presence, skips duplicate events and drains before going offline', async () => {
+  const root = fixture();
+  const host = start();
+  const addr = deriveAddr('/work', 'self');
+  const writes = vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomicAsync');
+  vi.spyOn(host.api, 'getSessionName').mockReturnValue('Renamed');
+  const working = host.emit('agent_start');
+  host.emit('agent_start');
+  const renamed = host.emit('session_info_changed');
+  host.emit('session_info_changed');
+  await working;
+  await renamed;
+  expect(readRecord(root, addr)).toMatchObject({ status: 'working', name: 'Renamed' });
+  expect(writes).toHaveBeenCalledTimes(2);
+  expect(writes.mock.calls.map(([, data]) => JSON.parse(data).name)).toEqual(['Self', 'Renamed']);
+  host.emit('agent_settled');
+  host.emit('agent_start');
+  await host.emit('session_shutdown');
+  expect(writes.mock.calls.map(([, data]) => JSON.parse(data).status)).toEqual([
+    'working',
+    'working',
+    'idle',
+    'working',
+    'idle',
+  ]);
+  expect(readRecord(root, addr)).toMatchObject({ status: 'idle', offline: true, name: 'Renamed' });
+  await host.emit('session_start');
+  expect(readRecord(root, addr)?.offline).toBeUndefined();
+});
+
+it('lets the turn proceed after publication but waits for the flush before the next write', async () => {
+  fixture();
+  const host = start();
+  let finish!: () => void;
+  const flushing = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const writes = vi
+    .spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomicAsync')
+    .mockImplementationOnce(async (_file, _data, published) => {
+      published!();
+      await flushing;
+    });
+  try {
+    await host.emit('agent_start');
+    host.emit('agent_settled');
+    await Promise.resolve();
+    expect(writes).toHaveBeenCalledTimes(1);
+  } finally {
+    finish();
+  }
+  await host.emit('session_shutdown');
+  expect(writes).toHaveBeenCalledTimes(3);
+});
+
+it('retries a failed presence update and still refreshes unchanged heartbeats', async () => {
+  const root = fixture();
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const host = start();
+    const writes = vi
+      .spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomicAsync')
+      .mockRejectedValueOnce(new Error('I/O'));
+    await host.emit('agent_start');
+    await host.emit('agent_start');
+    expect(readRecord(root, deriveAddr('/work', 'self'))?.status).toBe('working');
+    vi.advanceTimersByTime(15_000);
+    await host.emit('agent_start');
+    expect(writes).toHaveBeenCalledTimes(3);
+    await host.emit('session_shutdown');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('retries a failed final flush before shutdown returns', async () => {
+  const root = fixture();
+  const host = start();
+  vi.spyOn(RelayDirectoryHandle.prototype, 'writeFileAtomicAsync').mockRejectedValueOnce(new Error('I/O'));
+  await host.emit('session_shutdown');
+  expect(readRecord(root, deriveAddr('/work', 'self'))?.offline).toBe(true);
+});
 
 it('keeps the tool schema free of keywords OpenAI strict mode rejects', () => {
   fixture();
@@ -157,8 +246,8 @@ it('replies to ordinary messages after reload, excludes sibling branches, and pr
   const ask: Letter = { ...l, id: 'unrelated-ask', kind: 'ask' };
   trackIncomingAsk(root, deriveAddr('/work', 'self'), ask);
   host.setBranch([delivery(l)]);
-  host.emit('session_shutdown');
-  host.emit('session_start');
+  await host.emit('session_shutdown');
+  await host.emit('session_start');
   writeRecord(root, p);
   const reply = await host.run({ action: 'reply', replyTo: l.id, message: 'answer' });
   expect(reply.details).toMatchObject({ replyTo: l.id, receipt: 'queued', target: p.addr });
@@ -213,7 +302,7 @@ it('restores an offline queued letter and emits an exact durable receipt', async
   };
   deposit(root, self, l);
   start();
-  const { awaitReceipt } = await import('./mailbox.js');
+  const { awaitReceipt } = await import('./mailbox.ts');
   expect(await awaitReceipt(root, self, l, 1800)).toBe('delivered');
 });
 
@@ -232,7 +321,7 @@ it('delivers wake:false mail without triggering a turn, waking mail with one, an
   deposit(root, self, loud);
   deposit(root, self, quietAsk);
   const host = start();
-  const { awaitReceipt } = await import('./mailbox.js');
+  const { awaitReceipt } = await import('./mailbox.ts');
   // All three letters are acked, so all landed in the session's context.
   expect(await awaitReceipt(root, self, quiet, 3000)).toBe('delivered');
   expect(await awaitReceipt(root, self, loud, 3000)).toBe('delivered');
@@ -301,7 +390,7 @@ it('discards a letter with an invalid replyTo without writing delivery proof', a
   deposit(root, self, bad);
   deposit(root, self, good);
   const host = start();
-  const { awaitReceipt } = await import('./mailbox.js');
+  const { awaitReceipt } = await import('./mailbox.ts');
   expect(await awaitReceipt(root, self, good, 3000)).toBe('delivered');
   expect(unreadCount(root, self)).toBe(0);
   expect(recoverInboxClaims(root, self).flatMap((claim) => claim.fileTokens)).toEqual([]);
@@ -477,4 +566,123 @@ it('/relay log falls back to 50 entries for a non-numeric count', async () => {
   await host.command('relay', 'log 5');
   const counts = host.entries.map((e) => (e.data as { entries: unknown[] }).entries.length);
   expect(counts).toEqual([50, 5]);
+});
+
+const KEEP = '11111111-1111-1111-1111-111111111111';
+const ELSEWHERE = '33333333-3333-3333-3333-333333333333';
+const DEAD = '22222222-2222-2222-2222-222222222222';
+
+/** Two session directories: KEEP under its cwd's default one, ELSEWHERE under a custom one. */
+function sessionFixture() {
+  const root = fixture();
+  const sessionsRoot = path.join(root, 'sessions');
+  const work = path.join(sessionsRoot, '--work--');
+  const custom = path.join(sessionsRoot, 'custom');
+  fs.mkdirSync(work, { recursive: true });
+  fs.mkdirSync(custom);
+  fs.writeFileSync(path.join(work, `2026-01-01T00-00-00-000Z_${KEEP}.jsonl`), '');
+  fs.writeFileSync(path.join(custom, `2026-01-01T00-00-00-000Z_${ELSEWHERE}.jsonl`), '');
+  const reads: string[] = [];
+  const failing = new Map<string, string>();
+  const check = createResumableSessionChecker(sessionsRoot, (dir) => {
+    reads.push(dir);
+    const code = failing.get(dir);
+    if (code) throw Object.assign(new Error(code), { code });
+    return fs.readdirSync(dir);
+  });
+  return { root, sessionsRoot, work, custom, reads, failing, check };
+}
+
+const header = (id: string) => `${JSON.stringify({ type: 'session', version: 3, id, cwd: '/work' })}\n`;
+
+it('checks the recorded session file without reading any session directory', () => {
+  const { root, reads, check } = sessionFixture();
+  const sessionFile = path.join(root, 'outside.jsonl');
+  fs.writeFileSync(sessionFile, header(KEEP));
+  expect(check(KEEP, { cwd: '/work', sessionFile })).toBe(true);
+  // `pi --session <path>` started a new session where DEAD used to be.
+  expect(check(DEAD, { cwd: '/work', sessionFile })).toBe(false);
+  expect(check(KEEP, { cwd: '/work', sessionFile: path.join(root, 'never-written.jsonl') })).toBe(false);
+  expect(check(KEEP, { cwd: '/work', sessionFile: null })).toBe(false);
+  expect(reads).toEqual([]);
+});
+
+it('keeps a session whose recorded file exists but cannot be read', () => {
+  const { root, check } = sessionFixture();
+  const sessionFile = path.join(root, 'outside.jsonl');
+  fs.symlinkSync(sessionFile, sessionFile); // ELOOP
+  expect(check(KEEP, { cwd: '/work', sessionFile })).toBe(true);
+});
+
+it('finds an older record by cwd first, then by one scan of every session directory', () => {
+  const { sessionsRoot, work, custom, reads, check } = sessionFixture();
+  expect(check(KEEP, { cwd: '/work' })).toBe(true);
+  expect(reads).toEqual([work]);
+
+  // Same cwd, but the session lives in another directory (`--session-dir`).
+  expect(check(ELSEWHERE, { cwd: '/work' })).toBe(true);
+  expect(reads).toEqual([work, sessionsRoot, custom]);
+
+  // The scan now answers everything, including a cwd whose own directory was never read.
+  expect(check(KEEP, { cwd: '/unread' })).toBe(true);
+  expect(check(DEAD, { cwd: '/unread' })).toBe(false);
+  expect(check(DEAD, { cwd: 42 as unknown as string })).toBe(false);
+  expect(reads).toEqual([work, sessionsRoot, custom]);
+});
+
+it('keeps addresses it cannot rule out when the sessions root is unreadable', () => {
+  const { sessionsRoot, work, reads, failing, check } = sessionFixture();
+  failing.set(sessionsRoot, 'EACCES');
+  expect(check(DEAD, { cwd: 42 as unknown as string })).toBe(true);
+  // A failed scan must not hide sessions the cwd lookup can still find.
+  reads.length = 0;
+  expect(check(KEEP, { cwd: '/work' })).toBe(true);
+  expect(reads).toEqual([work]);
+
+  // The failure is not remembered as an answer, and a missing root means there is nothing to resume.
+  failing.clear();
+  expect(check(DEAD, { cwd: '/work' })).toBe(false);
+  expect(createResumableSessionChecker(path.join(sessionsRoot, 'absent'))(DEAD, { cwd: '/work' })).toBe(false);
+});
+
+it('keeps addresses it cannot rule out when one session directory is unreadable', () => {
+  const { work, failing, check } = sessionFixture();
+  failing.set(work, 'EMFILE');
+  expect(check(KEEP, { cwd: '/work' })).toBe(true);
+  expect(check(DEAD, { cwd: '/work' })).toBe(true);
+
+  // A lookup that fails once is retried by the scan instead of counting as empty.
+  const reads: string[] = [];
+  const retried = createResumableSessionChecker(path.dirname(work), (dir) => {
+    reads.push(dir);
+    if (dir === work && reads.length === 1) throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' });
+    return fs.readdirSync(dir);
+  });
+  expect(retried(KEEP, { cwd: '/work' })).toBe(true);
+  expect(retried(DEAD, { cwd: '/work' })).toBe(false);
+  expect(reads.filter((dir) => dir === work)).toHaveLength(2);
+});
+
+it('sweeps dead sessions at startup and keeps every resumable one', async () => {
+  const { root } = sessionFixture();
+  const sessionFile = path.join(root, 'outside.jsonl');
+  fs.writeFileSync(sessionFile, header('custom-dir'));
+  const kept = [
+    peer(KEEP),
+    peer(ELSEWHERE),
+    { ...peer('custom-dir'), sessionFile },
+    { ...peer(`${KEEP}-bad-cwd`), sessionId: KEEP, cwd: 42 as unknown as string },
+  ];
+  const reaped = [
+    peer(DEAD),
+    { ...peer('never-saved'), sessionFile: null },
+    { ...peer(`${DEAD}-bad-cwd`), sessionId: DEAD, cwd: { bad: true } as unknown as string },
+  ];
+  for (const record of [...kept, ...reaped]) writeRecord(root, record);
+
+  const host = start();
+  expect(kept.map((record) => readRecord(root, record.addr)?.addr)).toEqual(kept.map((record) => record.addr));
+  expect(reaped.map((record) => readRecord(root, record.addr))).toEqual(reaped.map(() => null));
+  expect(readRecord(root, deriveAddr('/work', 'self'))?.sessionFile).toBe('/work/self.jsonl');
+  await host.emit('session_shutdown');
 });

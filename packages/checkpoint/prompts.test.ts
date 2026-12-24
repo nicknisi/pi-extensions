@@ -22,7 +22,7 @@ import {
   type CompactionPreparation,
   type GuidanceValues,
   type StreamSimpleFn,
-} from './extensions/self-compact/prompts.js';
+} from './extensions/self-compact/prompts.ts';
 
 function streamOf(message: AssistantMessage) {
   const stream = createAssistantMessageEventStream();

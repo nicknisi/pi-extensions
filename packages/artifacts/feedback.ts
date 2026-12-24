@@ -31,8 +31,8 @@ import {
   readArtifact,
   screenshotUrl,
   sourcePath,
-} from './utils.js';
-import { injectAnnotations } from './annotate.js';
+} from './utils.ts';
+import { injectAnnotations } from './annotate.ts';
 
 export interface TextQuoteAnchor {
   exact: string;

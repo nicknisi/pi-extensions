@@ -1,5 +1,5 @@
 import type { Api, Model } from '@earendil-works/pi-ai';
-import type { ModelSwitchSection } from './config.js';
+import type { ModelSwitchSection } from './config.ts';
 
 export type CycleDirection = 'forward' | 'backward';
 

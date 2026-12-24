@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import stash, { MAX_DRAFTS, preview, stashDir } from './index.js';
+import stash, { MAX_DRAFTS, preview, stashDir } from './index.ts';
 
 // Lets a test make the next directory listing fail, to simulate an I/O error after a commit.
 const failures = vi.hoisted(() => ({ skip: 0, readdir: 0 }));

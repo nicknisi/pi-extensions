@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { renderReviewContent, renderRevisionComparison, savePreviousRevision } from './review.js';
-import { listArtifacts } from './utils.js';
+import { renderReviewContent, renderRevisionComparison, savePreviousRevision } from './review.ts';
+import { listArtifacts } from './utils.ts';
 
 const originalCwd = process.cwd();
 const tempDirs: string[] = [];

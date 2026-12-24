@@ -20,9 +20,9 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { Box, Text } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
-import { discoverRelaySessions } from './discovery.js';
-import { resolveReplyTarget, resolveSessionTarget } from './routing.js';
-import { formatAudit, formatDelivery, formatListing, formatPendingAsk, shortAddr } from './format.js';
+import { discoverRelaySessions } from './discovery.ts';
+import { resolveReplyTarget, resolveSessionTarget } from './routing.ts';
+import { formatAudit, formatDelivery, formatListing, formatPendingAsk, shortAddr } from './format.ts';
 import {
   ackClaimedLetter,
   appendAudit,
@@ -44,12 +44,12 @@ import {
   watchInbox,
   type Letter,
   type SendReceipt,
-} from './mailbox.js';
+} from './mailbox.ts';
 // The validated core reader: a letter with a malformed sender/kind/ts is
 // rejected (and discarded) instead of throwing during delivery and being
 // requeued forever.
-import { readClaimedLetter } from './core.js';
-import { OutboundPolicy, inboundAccepts } from './policy.js';
+import { readClaimedLetter } from './core.ts';
+import { OutboundPolicy, inboundAccepts } from './policy.ts';
 import {
   claimAlias,
   deriveAddr,
@@ -62,10 +62,11 @@ import {
   readAlias,
   readRecord,
   sweep,
+  writePresence,
   writeRecord,
   type Presence,
   type SessionRecord,
-} from './registry.js';
+} from './registry.ts';
 
 type AskOutcome = { replied: true; body: string; from: string } | { replied: false; reason: string };
 
@@ -147,25 +148,92 @@ function relativeTime(ts: number, now: number = Date.now()): string {
 // Collected once per sweep; a session whose file exists can be resumed and
 // must keep its mailbox address.
 
-function collectResumableSessionIds(): Set<string> {
-  const ids = new Set<string>();
-  let dirs: string[];
+function sessionSlug(cwd: string): string {
+  return `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
+}
+
+function candidateSessionSlugs(cwd: string): string[] {
+  const slugs = new Set<string>();
+  const resolved = path.resolve(cwd);
+  slugs.add(sessionSlug(resolved));
+  if (cwd !== resolved) slugs.add(sessionSlug(cwd));
   try {
-    dirs = fs.readdirSync(path.join(getAgentDir(), 'sessions'));
+    const real = fs.realpathSync.native(resolved);
+    if (real !== resolved) slugs.add(sessionSlug(real));
   } catch {
-    return ids;
+    // cwd may no longer exist on disk; resolved slug still covers its session dir
   }
-  for (const dir of dirs) {
-    try {
-      for (const file of fs.readdirSync(path.join(getAgentDir(), 'sessions', dir))) {
-        const match = /_([0-9a-f-]{36})\.jsonl$/.exec(file);
-        if (match) ids.add(match[1]!);
-      }
-    } catch {
-      // skip unreadable dir
+  return [...slugs];
+}
+
+function isMissing(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/** Session ids saved in a directory, or undefined when it can't be read. */
+function readSessionIds(dirPath: string, readDir: (p: string) => string[]): Set<string> | undefined {
+  const ids = new Set<string>();
+  try {
+    for (const file of readDir(dirPath)) {
+      const match = /_([0-9a-f-]{36})\.jsonl$/.exec(file);
+      if (match) ids.add(match[1]!);
     }
+  } catch (error) {
+    if (!isMissing(error)) return undefined;
   }
   return ids;
+}
+
+/** Whether a session file still belongs to this session: `pi --session <path>` can start a new one at an old path. */
+function fileHoldsSession(file: string, sessionId: string): boolean {
+  const fd = fs.openSync(file, 'r');
+  try {
+    // The id is near the start of pi's header, which is the first line.
+    const head = Buffer.alloc(1024);
+    return head.toString('utf8', 0, fs.readSync(fd, head)).includes(sessionId);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Check whether pi can still resume a session. Records name their session file,
+ * so the check is one lookup. Records from older versions don't: try pi's default
+ * directory for their cwd first, then scan every session directory once, since
+ * `--session-dir` can put a session anywhere under `<agentDir>/sessions`.
+ *
+ * A false answer deletes the session's address, so only a missing file or
+ * directory counts as gone. Any other failure keeps the session.
+ */
+export function createResumableSessionChecker(
+  sessionsRoot = path.join(getAgentDir(), 'sessions'),
+  readDir: (p: string) => string[] = (p) => fs.readdirSync(p),
+): (sessionId: string, record: Pick<SessionRecord, 'cwd' | 'sessionFile'>) => boolean {
+  const readable = new Map<string, Set<string>>();
+  const readIds = (dir: string): Set<string> | undefined => {
+    const ids = readable.get(dir) ?? readSessionIds(path.join(sessionsRoot, dir), readDir);
+    if (ids) readable.set(dir, ids);
+    return ids;
+  };
+  let scan: { ids: Set<string>; complete: boolean } | undefined;
+
+  return (sessionId, { cwd, sessionFile }) => {
+    if (sessionFile === null) return false;
+    try {
+      if (typeof sessionFile === 'string') return fileHoldsSession(sessionFile, sessionId);
+      if (!scan) {
+        if (typeof cwd === 'string' && cwd.length > 0) {
+          if (candidateSessionSlugs(cwd).some((slug) => readIds(slug)?.has(sessionId))) return true;
+        }
+        const found = readDir(sessionsRoot).map(readIds);
+        scan = { ids: new Set(found.flatMap((ids) => [...(ids ?? [])])), complete: !found.includes(undefined) };
+      }
+      return scan.ids.has(sessionId) || !scan.complete;
+    } catch (error) {
+      return !isMissing(error);
+    }
+  };
 }
 
 export default function relay(pi: ExtensionAPI) {
@@ -213,14 +281,36 @@ export default function relay(pi: ExtensionAPI) {
   };
   let watchPoller: ReturnType<typeof setInterval> | undefined;
 
-  function writeSelf(patch: Partial<SessionRecord>): void {
+  // Name changes and heartbeat ticks can overlap the turn hooks. Serialize immutable snapshots.
+  let pendingPresence: Promise<void> | undefined;
+  let retryPresence = false;
+  function writeSelf(patch?: Partial<Pick<SessionRecord, 'name' | 'status' | 'offline'>>): Promise<void> | undefined {
     if (!self) return;
-    self = { ...self, ...patch, lastSeenAt: Date.now() };
-    try {
-      writeRecord(root, self);
-    } catch {
-      // heartbeat/registration failures never break the session
+    const record = { ...self, ...patch, lastSeenAt: Date.now() };
+    if (patch && !retryPresence && !patch.offline && record.name === self.name && record.status === self.status) {
+      return pendingPresence;
     }
+    self = record;
+    retryPresence = false;
+    // Turn hooks wait for atomic visibility. The next write and shutdown also wait for the directory flush.
+    return new Promise<void>((published) => {
+      const write = async () => {
+        try {
+          await writePresence(root, record, published);
+        } catch {
+          published();
+          // Shutdown has no later heartbeat to retry a failed flush.
+          if (record.offline) {
+            try {
+              writeRecord(root, record);
+            } catch {
+              // Presence failures must not prevent Pi from exiting.
+            }
+          } else if (self === record) retryPresence = true;
+        }
+      };
+      pendingPresence = pendingPresence ? pendingPresence.then(write) : write();
+    });
   }
 
   /** Hand a letter to pi (or to a waiting ask). Returns false if the session refused every delivery attempt. */
@@ -517,7 +607,10 @@ export default function relay(pi: ExtensionAPI) {
     });
   }
 
-  pi.on('session_start', (_event, ctx: ExtensionContext) => {
+  pi.on('session_start', async (_event, ctx: ExtensionContext) => {
+    if (pendingPresence) await pendingPresence;
+    pendingPresence = undefined;
+    retryPresence = false;
     sessionGeneration++;
     try {
       startupError = undefined;
@@ -534,10 +627,10 @@ export default function relay(pi: ExtensionAPI) {
         startedAt: now,
         lastSeenAt: now,
         status: 'idle',
+        sessionFile: ctx.sessionManager.getSessionFile() ?? null,
       };
       writeRecord(root, self);
-      const resumable = collectResumableSessionIds();
-      sweep(root, Date.now(), (id) => resumable.has(id));
+      sweep(root, Date.now(), createResumableSessionChecker());
       // Seed redelivery dedupe from the transcript: a letter delivered by a
       // previous process but never acked (crash between delivery and ack)
       // will be recovered below and must not be handed to the model twice.
@@ -561,7 +654,7 @@ export default function relay(pi: ExtensionAPI) {
       }
       unwatch?.();
       unwatch = watchInbox(root, self.addr, checkInbox);
-      heartbeat = setInterval(() => writeSelf({}), 15_000);
+      heartbeat = setInterval(() => writeSelf(), 15_000);
       heartbeat.unref();
       // Drain mail queued while offline — deferred: delivering during
       // session_start races the session's own first turn ("Agent is already
@@ -584,7 +677,7 @@ export default function relay(pi: ExtensionAPI) {
 
   pi.on('session_shutdown', () => {
     sessionGeneration++;
-    writeSelf({ status: 'idle', offline: true });
+    void writeSelf({ status: 'idle', offline: true });
     if (heartbeat) clearInterval(heartbeat);
     if (watchPoller) clearInterval(watchPoller);
     unwatch?.();
@@ -598,6 +691,7 @@ export default function relay(pi: ExtensionAPI) {
     initialDrain = undefined;
     unwatch = undefined;
     self = undefined;
+    return pendingPresence;
   });
 
   pi.registerTool({

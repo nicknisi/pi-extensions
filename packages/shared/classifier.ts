@@ -18,6 +18,7 @@ export const CLASSIFIER_PRESETS = {
     'opencode-go/jev-1.14',
     'opencode/jev-1.13',
   ],
+  'clef-2': ['cloudflare-workers-ai/@cf/cloudflare/clef-2'],
   clef: ['cloudflare-workers-ai/@cf/cloudflare/clef', 'openrouter/cloudflare/clef'],
   'clef-flash': ['cloudflare-workers-ai/@cf/cloudflare/clef-flash', 'openrouter/cloudflare/clef-flash'],
   'clef-omni': ['cloudflare-workers-ai/@cf/cloudflare/clef-omni', 'openrouter/cloudflare/clef-omni'],

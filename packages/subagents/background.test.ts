@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SpawnResult } from '@nicknisi/pi-shared';
-import { backgroundNotice } from './background.js';
+import { backgroundNotice } from './background.ts';
 
 const fresh = { resumed: false, stopped: false };
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };

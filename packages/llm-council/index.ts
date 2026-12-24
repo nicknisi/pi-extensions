@@ -12,6 +12,8 @@
  */
 
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import type { ExtensionAPI, ExtensionContext, KeybindingHints, Theme } from '@earendil-works/pi-coding-agent';
 import * as piSdk from '@earendil-works/pi-coding-agent';
 import {
@@ -32,11 +34,13 @@ import {
   declareUnlessSearchable,
 } from '@nicknisi/pi-shared';
 import { Type } from 'typebox';
-import { CONFIG, councilConfigPath, loadCouncil, saveCouncilDefaults } from './config.js';
-import { CouncilPicker, type PickerResult } from './picker.js';
+import { CONFIG, councilConfigPath, loadCouncil, saveCouncilDefaults } from './config.ts';
+import { CouncilPicker, type PickerResult } from './picker.ts';
+import { reviewHeading, reviewParameters, runReview, scoreText, type ReviewDetails } from './review.ts';
 import {
   applySelection,
   formatCandidateDisplay,
+  portableFamily,
   resolveCouncilLineup,
   resolveOverrides,
   restoreSelection,
@@ -45,8 +49,8 @@ import {
   updateCouncilStatus,
   type ModelCandidate,
   type ResolvedLineup,
-} from './selection.js';
-import { applyColor, formatElapsed, getVisibleWidth } from './utils.js';
+} from './selection.ts';
+import { applyColor, formatElapsed, getVisibleWidth } from './utils.ts';
 
 // ── Derived constants (computed once from CONFIG) ────────────────────────
 
@@ -686,7 +690,7 @@ export default function (pi: ExtensionAPI) {
     updateCouncilStatus(ctx, currentCouncil(ctx), !!restoreSelection(ctx));
   pi.on('session_start', (_event, ctx) => {
     parentCtx = ctx;
-    declareUnlessSearchable(pi, ['llm_council']);
+    declareUnlessSearchable(pi, ['llm_council', 'council_review']);
     refreshStatus(ctx);
   });
   pi.on('session_tree', (_event, ctx) => refreshStatus(ctx));
@@ -705,9 +709,10 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand('council', {
-    description: 'Ask the council with conversation context. Use settings to edit the lineup without running.',
+    description: 'Ask with context, review [1-10] [--fix] [--pr], or edit settings.',
     getArgumentCompletions: (prefix) => {
       const items = [
+        { value: 'review', label: 'review', description: 'Review [1-10] [--fix] [--pr]. Read-only by default.' },
         { value: 'settings', label: 'settings', description: 'Edit the lineup without running' },
         { value: 'reset', label: 'reset', description: 'Use configured defaults again' },
       ].filter((item) => item.value.startsWith(prefix));
@@ -732,10 +737,40 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       try {
+        const input = args.trim();
+        if (/^review(?:$|\s+(?=[\d-]))/.test(input) || /^\d+$/.test(input)) {
+          const options = input
+            .replace(/^review\s*/, '')
+            .split(/\s+/)
+            .filter(Boolean);
+          const target = /^(?:[1-9]|10)$/.test(options[0] ?? '') ? options.shift() : undefined;
+          if (options.some((flag) => flag !== '--fix' && flag !== '--pr')) {
+            ctx.ui.notify('Usage: /council review [1-10] [--fix] [--pr]', 'warning');
+            return;
+          }
+          const here = path.dirname(fileURLToPath(import.meta.url));
+          const skill = path.join(
+            path.basename(here) === 'dist' ? path.dirname(here) : here,
+            'skills/council/SKILL.md',
+          );
+          pi.sendUserMessage(
+            [
+              `Council review${target ? ` ${target}/10` : ''}. Read and follow ${skill}.`,
+              options.includes('--fix')
+                ? 'Fix verified in-scope issues and repeat within the round limit.'
+                : 'One round only. No code changes.',
+              options.includes('--pr')
+                ? 'Update the open PR description with the scorecard.'
+                : 'Report in chat only. Do not edit the PR.',
+            ].join(' '),
+          );
+          return;
+        }
         const configured = currentCouncil(ctx);
-        if (args.trim() === 'settings') {
+        if (input === 'settings') {
+          const initial = selectionFromCouncil(configured);
           const result = await ctx.ui.custom<PickerResult | null>((tui, theme, keybindings, done) => {
-            const picker = new CouncilPicker(ctx, theme, selectionFromCouncil(configured), done, keybindings);
+            const picker = new CouncilPicker(ctx, theme, initial, done, keybindings);
             return {
               get focused() {
                 return picker.focused;
@@ -752,7 +787,25 @@ export default function (pi: ExtensionAPI) {
             };
           });
           if (!result) return;
-          const selection = { ...result.selection, ...(await resolveModels(result.selection, ctx)) };
+          // An unavailable question lineup must not block a reviewer-only change (or vice versa).
+          const { models, chairman, reviewModels } = result.selection;
+          const changes = await resolveModels(
+            {
+              models: isDeepStrictEqual(models, initial.models) ? undefined : models,
+              chairman: chairman === initial.chairman ? undefined : chairman,
+            },
+            ctx,
+          );
+          // Validate resolved IDs, but don't pin portable names to this machine when saving.
+          const keepFamilies = (refs: string[], resolved: string[]) =>
+            refs.map((ref, i) => (portableFamily(ref) ? ref : resolved[i]!));
+          const selection = { ...result.selection };
+          if (changes.models) selection.models = keepFamilies(models, changes.models);
+          if (changes.chairman && !portableFamily(chairman)) selection.chairman = changes.chairman;
+          if (reviewModels?.length && !isDeepStrictEqual(reviewModels, initial.reviewModels)) {
+            const resolved = await resolveModels({ models: reviewModels }, ctx);
+            selection.reviewModels = keepFamilies(reviewModels, resolved.models!);
+          }
           if (result.saveDefault) {
             if (
               !(await ctx.ui.confirm(
@@ -880,14 +933,15 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: [
       'Use llm_council for complex questions that benefit from multiple LLM perspectives or cross-checking.',
       'Do NOT use llm_council for simple factual questions or routine tasks.',
-      'When the user names council models, pass them in llm_council models and optionally chairman. These override the session lineup for this call only. Prefer exact provider/model IDs. Omit these fields to use the session or configured lineup.',
+      'When the user names council models, pass them in llm_council models and optionally chairman. These override the session lineup for this call only. Use astra, fable or neon to auto-select the latest available version, or exact provider/model IDs for pins. Omit these fields to use the session or configured lineup.',
     ],
     parameters: Type.Object({
       question: Type.String({ description: 'The question to pose to the council' }),
       models: Type.Optional(
         Type.Array(Type.String({ minLength: 1 }), {
           minItems: 1,
-          description: 'Member models for this call only. Provider/model IDs or unambiguous names.',
+          description:
+            'Member models for this call only. Use astra, fable or neon for automatic latest, or provider/model IDs.',
         }),
       ),
       chairman: Type.Optional(
@@ -1034,6 +1088,70 @@ export default function (pi: ExtensionAPI) {
 
       // ── Complete: expanded ────────────────────────────────────────────
       return createExpandedView(details, theme, getMarkdownTheme());
+    },
+  });
+
+  pi.registerTool({
+    name: 'council_review',
+    label: 'Council review',
+    description:
+      'Run one parallel read-only code review round. Returns every delegate finding, a review ID and a scorecard. Follow the council skill for verification, fixes and reporting.',
+    promptGuidelines: [
+      'For council code reviews or “council N”, read the council skill and use council_review, not llm_council. Never edit during a round.',
+    ],
+    exposure: 'deferred',
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    executionMode: 'sequential',
+    parameters: reviewParameters,
+    async execute(toolCallId, args, signal, onUpdate, ctx) {
+      runningCalls.add(toolCallId);
+      try {
+        return await runReview(
+          args,
+          ctx,
+          currentCouncil(ctx),
+          subagents,
+          async (models) => (await resolveModels({ models }, ctx, signal)).models!,
+          signal,
+          (details) => onUpdate?.({ content: [{ type: 'text', text: reviewHeading(details) }], details }),
+        );
+      } finally {
+        runningCalls.delete(toolCallId);
+      }
+    },
+    renderCall(_args, theme, ctx) {
+      if (!ctx.isPartial) clearSpinner(ctx);
+      const dot = ctx.isPartial ? spinnerDot(theme, ensureSpinner(ctx)) : '';
+      return makeText(ctx.lastComponent, `${dot}${theme.bold('Council review')}`);
+    },
+    renderResult(result, options, theme, ctx) {
+      const details = result.details as ReviewDetails | undefined;
+      const content = result.content[0];
+      const text = content?.type === 'text' ? content.text : '';
+      if (!details || (options.expanded && details.complete)) return new Markdown(text, 0, 0, getMarkdownTheme());
+      const { history, members, complete } = details;
+      const lines = [reviewHeading(details), ...history.warnings.map((warning) => theme.fg('warning', warning))];
+      for (const [i, member] of members.entries()) {
+        const scores = history.rounds.map((round) => scoreText(round.scores[i]));
+        if (!complete && member.status !== 'working') scores.push(scoreText(member.verdict?.score));
+        const icon = statusIcon(member.status, theme, ctx.state.spinnerFrame ?? 0);
+        const count = member.verdict?.findings.length ?? 0;
+        const status =
+          member.status === 'working'
+            ? workingLine(theme, member.usage)
+            : member.status === 'error'
+              ? errorLine(theme, member)
+              : `${count} finding${count === 1 ? '' : 's'} · ${doneLine(theme, member)}`;
+        lines.push(indentLine(`${icon} ${member.model}  ${scores.join(' → ')}`), indentLine(branchLine(status, theme)));
+      }
+      if (complete)
+        lines.push(
+          theme.fg(
+            details.passed ? 'success' : 'warning',
+            details.passed ? 'Delegate criteria met' : 'Delegate criteria not met',
+          ) + expandHint(theme, ctx.keyText),
+        );
+      return makeText(ctx.lastComponent, lines.join('\n'));
     },
   });
 }

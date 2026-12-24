@@ -4,8 +4,8 @@ import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const seen: { path: string; existed: boolean; content: string }[] = [];
-vi.mock('./utils.js', async (original) => ({
-  ...(await original<typeof import('./utils.js')>()),
+vi.mock('./utils.ts', async (original) => ({
+  ...(await original<typeof import('./utils.ts')>()),
   copyToClipboard: vi.fn(async () => {}),
   createGist: vi.fn(async (path: string) => {
     seen.push({ path, existed: existsSync(path), content: readFileSync(path, 'utf-8') });
@@ -14,8 +14,8 @@ vi.mock('./utils.js', async (original) => ({
   }),
 }));
 
-const { shareBaked, writeAnnotations } = await import('./feedback.js');
-const { writeArtifact } = await import('./utils.js');
+const { shareBaked, writeAnnotations } = await import('./feedback.ts');
+const { writeArtifact } = await import('./utils.ts');
 
 const cwd = process.cwd();
 let temp: string;

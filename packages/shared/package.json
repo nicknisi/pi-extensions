@@ -1,6 +1,6 @@
 {
   "name": "@nicknisi/pi-shared",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Shared helpers for Nick's pi extensions (one-off LLM provider access, TUI utilities)",
   "keywords": [
     "pi",
@@ -19,19 +19,45 @@
     "index.ts",
     "subagents.ts",
     "subagents-dir.ts",
+    "subagent-helpers.ts",
     "worktree.ts",
     "patches.ts",
     "workflow.ts",
     "tools.ts",
     "tui-utils.ts",
     "classifier.ts",
-    "side-model.ts"
+    "side-model.ts",
+    "read-path.ts"
   ],
   "type": "module",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./classifier": {
+      "types": "./dist/classifier.d.ts",
+      "default": "./dist/classifier.js"
+    },
+    "./side-model": {
+      "types": "./dist/side-model.d.ts",
+      "default": "./dist/side-model.js"
+    },
+    "./read-path": {
+      "types": "./dist/read-path.d.ts",
+      "default": "./dist/read-path.js"
+    },
+    "./subagent-helpers": {
+      "types": "./dist/subagent-helpers.d.ts",
+      "default": "./dist/subagent-helpers.js"
+    },
+    "./tools": {
+      "types": "./dist/tools.d.ts",
+      "default": "./dist/tools.js"
+    },
+    "./tui-utils": {
+      "types": "./dist/tui-utils.d.ts",
+      "default": "./dist/tui-utils.js"
     }
   },
   "peerDependencies": {

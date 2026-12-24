@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { isViewportTUI, type TUI } from '@earendil-works/pi-tui';
-import { paneHasFocusedClient, parseFocusInput } from './utils.js';
+import { paneHasFocusedClient, parseFocusInput } from './utils.ts';
 
 // Terminal focus tracking — delineates the focused tmux pane. Fullscreen pi
 // owns DECSET 1004; other TUI modes need composer to enable it so tmux (with

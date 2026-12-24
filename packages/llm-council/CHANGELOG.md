@@ -1,5 +1,16 @@
 # @nicknisi/pi-llm-council
 
+## 0.7.0
+
+### Minor Changes
+
+- ed00b13: Default to the latest available Astra, Fable and Neon across Pi providers. Existing custom lineups still take precedence. Add read-only Council code reviews with configurable reviewers, per-delegate scores and bounded follow-up rounds. A bundled skill coordinates verification, opt-in fixes and PR scorecards.
+
+### Patch Changes
+
+- Updated dependencies [f977787]
+  - @nicknisi/pi-shared@0.17.0
+
 ## 0.6.3
 
 ### Patch Changes

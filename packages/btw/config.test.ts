@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_BTW_CONFIG, loadBtwConfig, parseModelSpec } from './config.js';
+import { DEFAULT_BTW_CONFIG, loadBtwConfig, parseModelSpec } from './config.ts';
 
 const tempDirs: string[] = [];
 

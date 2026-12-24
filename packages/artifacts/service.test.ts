@@ -3,16 +3,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import artifacts from './index.js';
-import { ARTIFACTS_SERVICE, isArtifactsAPI, isArtifactsOffer, type ArtifactsAPI } from './contract.js';
-import { provideArtifacts } from './service.js';
-import { annotationState, readAnnotations, writeAnnotations, type Annotation } from './feedback.js';
-import { isRunning, setFeedbackSender, stopServer } from './server.js';
-import { annotationsPath, openInBrowser, readArtifact, writeArtifact } from './utils.js';
-import { renderRevisionComparison } from './review.js';
+import artifacts from './index.ts';
+import { ARTIFACTS_SERVICE, isArtifactsAPI, isArtifactsOffer, type ArtifactsAPI } from './contract.ts';
+import { provideArtifacts } from './service.ts';
+import { annotationState, readAnnotations, writeAnnotations, type Annotation } from './feedback.ts';
+import { isRunning, setFeedbackSender, stopServer } from './server.ts';
+import { annotationsPath, openInBrowser, readArtifact, writeArtifact } from './utils.ts';
+import { renderRevisionComparison } from './review.ts';
 
-vi.mock('./utils.js', async (original) => ({
-  ...(await original<typeof import('./utils.js')>()),
+vi.mock('./utils.ts', async (original) => ({
+  ...(await original<typeof import('./utils.ts')>()),
   openInBrowser: vi.fn(),
 }));
 
@@ -133,7 +133,7 @@ async function firstEvent(url: string) {
 }
 
 it('one shared live stream per page, released while hidden, with missed changes replayed', async () => {
-  const { EVENT_HUB_JS } = await import('./events.js');
+  const { EVENT_HUB_JS } = await import('./events.ts');
   const { runInNewContext } = await import('node:vm');
   const streams: { url: string; closed: boolean; listeners: Record<string, (e: unknown) => void> }[] = [];
   const docListeners: Record<string, () => void> = {};

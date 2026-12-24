@@ -18,7 +18,7 @@ import {
   planContact,
   safeDrawtext,
   waveformFilter,
-} from './inspect.js';
+} from './inspect.ts';
 
 const exec = promisify(execFile);
 const ok: ExecResult = { stdout: '', stderr: '', code: 0, killed: false, truncated: false };

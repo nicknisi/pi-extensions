@@ -19,10 +19,10 @@ import * as path from 'node:path';
 import type { Api, Model, Provider } from '@earendil-works/pi-ai';
 import { ModelRegistry, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { subagentsDir } from './subagents-dir.js';
-import { createSubagentRuntime, HOST_EXIT, parentModelRuntime, readRunArtifacts } from './subagents.js';
-import { runWorkflow } from './workflow.js';
-import { addWorktree, removeWorktree } from './worktree.js';
+import { subagentsDir } from './subagents-dir.ts';
+import { createSubagentRuntime, HOST_EXIT, parentModelRuntime, readRunArtifacts } from './subagents.ts';
+import { runWorkflow } from './workflow.ts';
+import { addWorktree, removeWorktree } from './worktree.ts';
 
 const PROVIDER = 'stub-gateway';
 

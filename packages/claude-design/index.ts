@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
-import { completeLogin, logout, startLogin, statusText } from './auth.js';
+import { completeLogin, logout, startLogin, statusText } from './auth.ts';
 
 function openBrowser(url: string): void {
   const [cmd, args]: [string, string[]] =

@@ -8,7 +8,7 @@ import {
   renderBarCells,
   renderBarLine,
   type BarInput,
-} from './extensions/self-compact/bar.js';
+} from './extensions/self-compact/bar.ts';
 
 const markers = { softPercent: 20, warningPercent: 50, hardPercent: 60 };
 

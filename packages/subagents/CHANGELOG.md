@@ -1,5 +1,18 @@
 # @nicknisi/pi-subagents
 
+## 0.10.2
+
+### Patch Changes
+
+- Updated dependencies [f977787]
+  - @nicknisi/pi-shared@0.17.0
+
+## 0.10.1
+
+### Patch Changes
+
+- 0f60d26: Keep empty profile tool lists empty instead of granting the default readers, including when inherited bash is filtered out.
+
 ## 0.10.0
 
 ### Minor Changes

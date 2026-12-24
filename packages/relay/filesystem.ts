@@ -4,6 +4,9 @@ import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { promisify } from 'node:util';
+
+const fsync = promisify(fs.fsync);
 
 if (process.platform !== 'darwin' && process.platform !== 'linux') {
   throw new Error(`Relay filesystem operations are unsupported on ${process.platform}`);
@@ -383,6 +386,34 @@ export class RelayDirectoryHandle {
   }
 
   writeFileAtomic(fileName: string, contents: string): void {
+    const file = this.#temporaryFile(fileName);
+    try {
+      fs.writeFileSync(file.fd, contents, 'utf8');
+      fs.fsyncSync(file.fd);
+      file.publish();
+      this.sync();
+    } finally {
+      file.close();
+    }
+  }
+
+  /** Keep both descriptors pinned until the file and directory flushes finish. */
+  async writeFileAtomicAsync(fileName: string, contents: string, onPublished?: () => void): Promise<void> {
+    const file = this.#temporaryFile(fileName);
+    try {
+      fs.writeFileSync(file.fd, contents, 'utf8');
+      await fsync(file.fd);
+      // A directory entry can be replaced while the file flush is in flight.
+      this.verifyFile(file.temporary, file.fd);
+      file.publish();
+      onPublished?.();
+      await fsync(this.#fd);
+    } finally {
+      file.close();
+    }
+  }
+
+  #temporaryFile(fileName: string) {
     this.#assertOpen();
     assertPathSegment(fileName, 'relay file name');
 
@@ -404,24 +435,27 @@ export class RelayDirectoryHandle {
     }
     if (fd === null) throw new Error(`Could not create an exclusive relay temporary file for ${fileName}`);
 
+    const fileFd = fd;
     let renamed = false;
-    try {
-      fs.writeFileSync(fd, contents, 'utf8');
-      fs.fsyncSync(fd);
-      this.verifyFile(fileName);
-      renameAt(this.#fd, temporary, this.#fd, fileName);
-      this.sync();
-      renamed = true;
-    } finally {
-      fs.closeSync(fd);
-      if (!renamed) {
-        try {
-          unlinkAt(this.#fd, temporary);
-        } catch {
-          // best-effort cleanup of the random file created by this call
+    return {
+      fd: fileFd,
+      temporary,
+      publish: () => {
+        this.verifyFile(fileName);
+        renameAt(this.#fd, temporary, this.#fd, fileName);
+        renamed = true;
+      },
+      close: () => {
+        fs.closeSync(fileFd);
+        if (!renamed && !this.#closed) {
+          try {
+            unlinkAt(this.#fd, temporary);
+          } catch {
+            // Best-effort cleanup of our temporary name.
+          }
         }
-      }
-    }
+      },
+    };
   }
 
   unlinkFile(fileName: string): boolean {
@@ -446,10 +480,16 @@ export class RelayDirectoryHandle {
     return true;
   }
 
-  verifyFile(fileName: string): void {
+  verifyFile(fileName: string, expectedFd?: number): void {
     this.#assertOpen();
-    const fd = openRegularFileAt(this.#fd, fileName, fs.constants.O_RDONLY);
-    if (fd !== null) fs.closeSync(fd);
+    const fd = openRegularFileAt(this.#fd, fileName, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      if (expectedFd !== undefined && (fd === null || !sameFile(fs.fstatSync(expectedFd), fs.fstatSync(fd)))) {
+        unsafe('Relay temporary file changed');
+      }
+    } finally {
+      if (fd !== null) fs.closeSync(fd);
+    }
   }
 
   appendFile(fileName: string, contents: string): number {
@@ -567,6 +607,22 @@ export class RelayDirectoryHandle {
   sync(): void {
     this.#assertOpen();
     fs.fsyncSync(this.#fd);
+  }
+
+  /** Delete `.tmp` files last modified before `cutoff` (epoch ms). */
+  removeTemporariesBefore(cutoff: number): void {
+    for (const entry of this.readDirectory()) {
+      if (!entry.isFile() || !entry.name.endsWith('.tmp')) continue;
+      const fd = openRegularFileAt(this.#fd, entry.name, fs.constants.O_RDONLY);
+      if (fd === null) continue;
+      let modified: number;
+      try {
+        modified = fs.fstatSync(fd).mtimeMs;
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (modified < cutoff) this.unlinkFile(entry.name);
+    }
   }
 
   removeDirectory(name: string): void {

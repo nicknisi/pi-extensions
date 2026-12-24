@@ -12,7 +12,7 @@ import {
   retryAfterMs,
   withFastCost,
   type FastState,
-} from './fast.js';
+} from './fast.ts';
 
 type SelectedModel = NonNullable<ExtensionContext['model']>;
 

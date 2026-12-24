@@ -1,15 +1,15 @@
 import type { Theme } from '@earendil-works/pi-coding-agent';
 import { type Component, truncateToWidth, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
-import { TIMEOUT_MINUTES } from '../afk-timeout.js';
-import { t } from '../state/i18n-bridge.js';
-import { NO_INPUT_PLACEHOLDER } from '../tool/format-answer.js';
+import { TIMEOUT_MINUTES } from '../afk-timeout.ts';
+import { t } from '../state/i18n-bridge.ts';
+import { NO_INPUT_PLACEHOLDER } from '../tool/format-answer.ts';
 import {
   isQuestionnaireResult,
   type QuestionAnswer,
   type QuestionnaireResult,
   type QuestionParams,
-} from '../tool/types.js';
-import { stripFenceMarkers } from './components/preview/preview-box-renderer.js';
+} from '../tool/types.ts';
+import { stripFenceMarkers } from './components/preview/preview-box-renderer.ts';
 
 const INDENT = '  ';
 const COLUMN_GAP = '  ';

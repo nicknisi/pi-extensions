@@ -5,7 +5,7 @@
  */
 
 import type { Theme } from '@earendil-works/pi-coding-agent';
-import { applyColor, mixRgb, resolveRgb } from './utils.js';
+import { applyColor, mixRgb, resolveRgb } from './utils.ts';
 
 export const VERBS = [
   '1-up collecting',

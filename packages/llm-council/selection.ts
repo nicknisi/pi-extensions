@@ -1,11 +1,12 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
-import type { ResolvedCouncil } from './config.js';
+import type { ResolvedCouncil } from './config.ts';
 
 export const SELECTION_ENTRY = 'llm-council-selection';
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 export interface CouncilSelection {
   models: string[];
+  reviewModels?: string[];
   chairman: string;
   memberThinking: string | null;
   chairmanThinking: string | null;
@@ -239,6 +240,84 @@ function filterLatestAliases(
   return concrete.length > 0 ? concrete : entries;
 }
 
+// Short names are portable. Only automatic reviews use the alternatives in each row.
+const reviewFamilies = {
+  astra: ['gpt-astra', 'gpt-sol', 'gpt-pro', 'gpt'],
+  fable: ['claude-fable', 'claude-opus'],
+  neon: ['gemini-neon', 'gemini-pro', 'gemini-pro-preview'],
+};
+
+export function portableFamily(reference: string): string | undefined {
+  const key = reference.trim().toLowerCase();
+  return Object.hasOwn(reviewFamilies, key) ? reviewFamilies[key as keyof typeof reviewFamilies][0] : undefined;
+}
+
+/** Keep the newest version of each preferred family, spreading ties across providers. */
+export function defaultReviewModels(ctx: ExtensionContext, council: ResolvedCouncil): string[] {
+  const rank = makeProviderRank(ctx, new Set());
+  const available = ctx.modelRegistry.getAvailable();
+  const choices = available.flatMap((model) => {
+    const parsed = parseModelId(model.id);
+    return !parsed || parsed.dated || parsed.tag ? [] : [{ model, parsed }];
+  });
+  choices.sort(
+    (a, b) =>
+      compareVersions(b.parsed.version, a.parsed.version) ||
+      rank(a.model.provider) - rank(b.model.provider) ||
+      a.model.provider.localeCompare(b.model.provider),
+  );
+  const groups = Object.values(reviewFamilies)
+    .map((families) => {
+      const best = families.map((family) => choices.find((c) => c.parsed.family === family)).find(Boolean);
+      const models = best
+        ? choices
+            .filter(
+              ({ parsed }) =>
+                parsed.family === best.parsed.family && compareVersions(parsed.version, best.parsed.version) === 0,
+            )
+            .map((c) => c.model)
+        : [];
+      return models;
+    })
+    .filter((models) => models.length);
+
+  // Try ranked routes for the three families together: a greedy choice can force a duplicate.
+  let picked: AvailableModel[] = [];
+  let bestCount = 0;
+  function choose(route: AvailableModel[]): boolean {
+    const group = groups[route.length];
+    if (group) return group.some((model) => choose([...route, model]));
+    const count = new Set(route.map((model) => model.provider)).size;
+    if (count > bestCount) {
+      bestCount = count;
+      picked = route;
+    }
+    return count === groups.length;
+  }
+  choose([]);
+  const providers = new Set(picked.map((model) => model.provider));
+  const selected = picked.map(modelKey);
+  if (selected.length < 3) {
+    const configured = council.member.council.flatMap((m) => [m.model, ...m.fallbacks]);
+    const extras = [
+      ...configured,
+      ...ctx.scopedModels.map(({ model }) => modelKey(model)),
+      ...(ctx.model ? [modelKey(ctx.model)] : []),
+    ];
+    for (const distinct of [true, false]) {
+      for (const ref of extras) {
+        if (selected.length === 3) return selected;
+        const model = available.find((a) => sameModelReference(ref, modelKey(a)));
+        if (!model || (distinct && providers.has(model.provider))) continue;
+        if (selected.some((id) => parseModelId(id)?.family === parseModelId(model.id)?.family)) continue;
+        selected.push(modelKey(model));
+        providers.add(model.provider);
+      }
+    }
+  }
+  return selected;
+}
+
 function requestedTag(reference: string): string {
   const trimmed = reference.trim().toLowerCase();
   const colon = trimmed.lastIndexOf(':');
@@ -291,7 +370,8 @@ function buildCandidatesForReference(
   if (!/[a-z0-9]/i.test(trimmed)) return [];
 
   const { provider, modelId } = splitProvider(trimmed, available);
-  const parsed = parseModelId(modelId);
+  const family = portableFamily(trimmed);
+  const parsed = parseModelId(family ?? modelId);
   const out: ModelCandidate[] = [];
   const seen = new Set<string>();
 
@@ -410,7 +490,7 @@ function buildCandidatesForReference(
     });
   }
 
-  if (out.length === 0) {
+  if (!family && out.length === 0) {
     const normalize = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
     const normQuery = normalize(trimmed);
     const reqTag = requestedTag(trimmed);
@@ -481,13 +561,14 @@ export function formatCandidateDisplay(
   const providerChanged =
     !!configuredProvider && !!actualProvider && configuredProvider !== actualProvider.toLowerCase();
 
-  const displayName = providerChanged
-    ? candidate.name
-      ? candidate.name.endsWith(` · ${actualProvider}`)
-        ? candidate.name
-        : `${candidate.name} · ${actualProvider}`
-      : candidate.model
-    : (candidate.name ?? candidate.model);
+  const displayName =
+    providerChanged || portableFamily(configuredModel)
+      ? candidate.name
+        ? candidate.name.endsWith(` · ${actualProvider}`)
+          ? candidate.name
+          : `${candidate.name} · ${actualProvider}`
+        : candidate.model
+      : (candidate.name ?? candidate.model);
 
   const origin = shortModelRef(configuredModel);
   let note: string;
@@ -648,6 +729,7 @@ export function resolveCouncilLineup(
 export function selectionFromCouncil(council: ResolvedCouncil): CouncilSelection {
   return {
     models: council.member.council.map((member) => member.model),
+    reviewModels: council.review.models,
     chairman: council.chairman.model,
     memberThinking: council.member.thinking,
     chairmanThinking: council.chairman.thinking,
@@ -665,6 +747,9 @@ export function restoreSelection(ctx: ExtensionContext): CouncilSelection | unde
       Array.isArray(data.models) &&
       data.models.length > 0 &&
       data.models.every((model) => typeof model === 'string' && model.trim()) &&
+      (data.reviewModels === undefined ||
+        (Array.isArray(data.reviewModels) &&
+          data.reviewModels.every((model) => typeof model === 'string' && model.trim()))) &&
       typeof data.chairman === 'string' &&
       data.chairman.trim() &&
       [data.memberThinking, data.chairmanThinking].every((level) => level === null || THINKING_LEVELS.includes(level))
@@ -681,6 +766,7 @@ export function sameModelReference(configured: string, selected: string): boolea
 
 export function applySelection(council: ResolvedCouncil, selection: Partial<CouncilSelection>): ResolvedCouncil {
   return {
+    review: { ...council.review, models: selection.reviewModels ?? council.review.models },
     member: {
       ...council.member,
       thinking: selection.memberThinking !== undefined ? selection.memberThinking : council.member.thinking,
@@ -754,6 +840,12 @@ export async function resolveCouncilModel(
   const query = reference.trim().toLowerCase();
   if (!/[a-z0-9]/.test(query))
     throw new Error('Council model must contain a model name. Use /council settings to choose a model.');
+
+  if (portableFamily(query)) {
+    const [latest] = buildCandidatesForReference(query, models, makeProviderRank(ctx, new Set()), true, false);
+    if (latest) return latest.model;
+    throw new Error(`No available council model matches "${reference}". Use /council settings or /login.`);
+  }
 
   const exactKey = models.filter((model) => modelKey(model).toLowerCase() === query);
   if (exactKey.length === 1) return modelKey(exactKey[0]!);
@@ -846,10 +938,11 @@ export function updateCouncilStatus(ctx: ExtensionContext, council: ResolvedCoun
   const available = ctx.modelRegistry.getAvailable();
   const name = (reference: string) => available.find((model) => modelKey(model) === reference)?.name ?? reference;
   const names = council.member.council.map((member) => member.displayName ?? name(member.model));
+  const reviewers = council.review.models.length ? ` · review: ${council.review.models.map(name).join(' + ')}` : '';
   ctx.ui.setStatus(
     'llm-council',
     selected
-      ? `Council: ${names.join(' + ')} · chair: ${council.chairman.displayName ?? name(council.chairman.model)}`
+      ? `Council: ${names.join(' + ')} · chair: ${council.chairman.displayName ?? name(council.chairman.model)}${reviewers}`
       : undefined,
   );
 }

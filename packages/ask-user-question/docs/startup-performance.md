@@ -6,8 +6,8 @@ Jiti perform fallback resolution even when its transform cache is warm. Naming t
 real `.ts` file avoids that fallback.
 
 This note comes from upstream (`@juicesharp/rpiv-ask-user-question`), which switched
-its eager import graph to `.ts` specifiers. This fork currently keeps `.js`
-specifiers, and no repository script enforces either form. The questionnaire UI is
+its eager import graph to `.ts` specifiers. This repository now uses `.ts` specifiers
+everywhere, and `scripts/import-specifiers.test.ts` enforces it. The questionnaire UI is
 still loaded lazily and pre-warmed, as described in [hosts.md](./hosts.md).
 
 ## How the upstream numbers were measured

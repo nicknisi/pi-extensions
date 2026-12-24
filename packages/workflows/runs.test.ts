@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { HOST_EXIT } from '@nicknisi/pi-shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createReplay, type EngineSpawnFn, type EngineSpawnResult } from './engine.js';
+import { createReplay, type EngineSpawnFn, type EngineSpawnResult } from './engine.ts';
 import {
   findInterruptedRuns,
   formatRunResult,
@@ -12,7 +12,7 @@ import {
   startRun,
   sweepWorkflowRuns,
   type WorkflowRuns,
-} from './runs.js';
+} from './runs.ts';
 
 const roots: string[] = [];
 function tmpRoot(): string {

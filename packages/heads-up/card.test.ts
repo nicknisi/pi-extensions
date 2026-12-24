@@ -1,6 +1,6 @@
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { describe, expect, it } from 'vitest';
-import { card } from './card.js';
+import { card } from './card.ts';
 
 const spec = {
   title: '⚑ Heads up',

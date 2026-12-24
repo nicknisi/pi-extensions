@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RunArtifact } from '@nicknisi/pi-shared';
-import { createCachedArtifactReader } from './artifact-cache.js';
+import { createCachedArtifactReader } from './artifact-cache.ts';
 
 const tempDirs: string[] = [];
 afterEach(() => {

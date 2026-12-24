@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { childExtensions } from '@nicknisi/pi-shared';
-import fastExtension from './index.js';
+import fastExtension from './index.ts';
 
 type Handler = (event: any, ctx: any) => any;
 

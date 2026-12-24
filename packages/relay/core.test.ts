@@ -4,8 +4,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import * as core from './core.js';
-import { deposit as mailboxDeposit } from './mailbox.js';
+import * as core from './core.ts';
+import { deposit as mailboxDeposit } from './mailbox.ts';
 
 interface RelayPackage {
   name: string;
@@ -357,6 +357,22 @@ describe('/core filesystem boundary', () => {
   });
 });
 
+it('calls a public sweep callback with only the session id', () => {
+  const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-core-sweep-')), 'relay');
+  try {
+    const record = core.register(root, { sessionId: 'gone', name: 'gone', cwd: '/gone', pid: 2_000_000_000 });
+    const calls: unknown[][] = [];
+    core.sweep(root, Date.now(), (...args) => {
+      calls.push(args);
+      return false;
+    });
+    expect(calls).toEqual([['gone']]);
+    expect(core.readRecord(root, record.addr)).toBeNull();
+  } finally {
+    fs.rmSync(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
 it('threads wake through core deposit and rejects a non-boolean flag and a quiet ask', () => {
   const root = path.join(fixture(), 'relay');
   const addr = core.deriveAddr('/receiver', 'session');
@@ -380,7 +396,7 @@ it('drains rather than discards a letter whose wake flag is not boolean', () => 
 });
 
 it('keeps the Pi extension entry importable', async () => {
-  const entry = await import('./index.js');
+  const entry = await import('./index.ts');
   expect(typeof entry.default).toBe('function');
 });
 

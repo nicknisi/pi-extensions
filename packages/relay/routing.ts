@@ -1,5 +1,5 @@
-import type { Letter } from './mailbox.js';
-import type { SessionRecord } from './registry.js';
+import type { Letter } from './mailbox.ts';
+import type { SessionRecord } from './registry.ts';
 
 /** Exact session IDs share the target namespace with names and addresses. Never guess collisions. */
 export function resolveSessionTarget(

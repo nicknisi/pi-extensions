@@ -1,7 +1,7 @@
 import { createEventBus } from '@earendil-works/pi-coding-agent';
-import { createMockCtx, createMockPi, makeTheme } from './test-utils/index.js';
+import { createMockCtx, createMockPi, makeTheme } from './test-utils/index.ts';
 import { describe, expect, it, vi } from 'vitest';
-import { registerAskUserQuestionTool } from './ask-user-question.js';
+import { registerAskUserQuestionTool } from './ask-user-question.ts';
 import {
   ASK_USER_ANSWER_EVENT,
   ASK_USER_ANSWER_RESULT_EVENT,
@@ -9,10 +9,10 @@ import {
   ASK_USER_PROMPT_EVENT,
   type AskUserAnswerResultEventPayload,
   type AskUserPromptEventPayload,
-} from './events.js';
+} from './events.ts';
 
 /**
- * The inbound `rpiv:ask-user:answer` event end to end, on Pi's real event bus
+ * The inbound `ask-user-question:answer` event end to end, on Pi's real event bus
  * (`createEventBus`: listeners run synchronously inside `emit`, and a throwing
  * listener is logged, not propagated). `ui.custom` mirrors interactive mode's
  * `showExtensionCustom`: the factory runs synchronously inside `custom()`, and
@@ -102,7 +102,7 @@ const pick = (toolCallId: string, index: number, extra: Record<string, unknown> 
   ...extra,
 });
 
-describe('rpiv:ask-user:answer — targeting by toolCallId', () => {
+describe('ask-user-question:answer — targeting by toolCallId', () => {
   it('prompt and blocked events carry the tool call id the answer names', async () => {
     const h = harness();
     const done = h.run('call-1', [question('One')]);
@@ -159,7 +159,7 @@ describe('rpiv:ask-user:answer — targeting by toolCallId', () => {
   });
 });
 
-describe('rpiv:ask-user:answer — when an answer counts', () => {
+describe('ask-user-question:answer — when an answer counts', () => {
   it('accepts an answer sent from the prompt listener, before the dialog mounts — no dialog is shown', async () => {
     const h = harness();
     h.bus.on(ASK_USER_PROMPT_EVENT, (p: unknown) => {
@@ -210,7 +210,7 @@ describe('rpiv:ask-user:answer — when an answer counts', () => {
   });
 });
 
-describe('rpiv:ask-user:answer — payloads', () => {
+describe('ask-user-question:answer — payloads', () => {
   it('every malformed payload still gets a verdict, and the dialog stays open', async () => {
     const err = vi.spyOn(console, 'error');
     const h = harness();
@@ -263,7 +263,7 @@ describe('rpiv:ask-user:answer — payloads', () => {
   });
 });
 
-describe('rpiv:ask-user:answer — hosts', () => {
+describe('ask-user-question:answer — hosts', () => {
   it("an RPC host's own dialogs cannot be answered: unsupported_host", async () => {
     let resolveSelect: (v: string | undefined) => void = () => {};
     const h = harness({

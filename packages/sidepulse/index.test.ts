@@ -9,7 +9,7 @@ vi.mock('node:child_process', () => ({
   },
 }));
 
-const { default: sidepulse, SHUTDOWN_WAIT_MS } = await import('./index.js');
+const { default: sidepulse, SHUTDOWN_WAIT_MS } = await import('./index.ts');
 
 function harness(hasUI = true) {
   calls.length = 0;

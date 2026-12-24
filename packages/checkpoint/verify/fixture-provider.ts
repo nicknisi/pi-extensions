@@ -28,7 +28,7 @@ export type { SessionManager, SessionEntry };
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import selfCompactExtension from '../extensions/self-compact/self-compact.js';
+import selfCompactExtension from '../extensions/self-compact/self-compact.ts';
 
 export { fauxAssistantMessage, fauxToolCall };
 export type { AssistantMessage, FauxResponseStep };

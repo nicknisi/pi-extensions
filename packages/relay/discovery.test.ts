@@ -2,9 +2,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { discoverRelaySessions, type RelayDiscoveryInput } from './discovery.js';
-import { deriveAddr, writeRecord, type SessionRecord } from './registry.js';
-import { resolveReplyTarget, resolveSessionTarget } from './routing.js';
+import { discoverRelaySessions, type RelayDiscoveryInput } from './discovery.ts';
+import { deriveAddr, writeRecord, type SessionRecord } from './registry.ts';
+import { resolveReplyTarget, resolveSessionTarget } from './routing.ts';
 
 const fixtures: string[] = [];
 afterEach(() => {

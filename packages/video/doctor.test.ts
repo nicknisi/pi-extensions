@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExecResult, ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { collectDoctor, formatDoctor, registerDoctor, type DoctorCheck } from './doctor.js';
+import { collectDoctor, formatDoctor, registerDoctor, type DoctorCheck } from './doctor.ts';
 
 const ok: ExecResult = { stdout: '', stderr: '', code: 0, killed: false, truncated: false };
 const SECRET = 'doctor-secret-key-value';

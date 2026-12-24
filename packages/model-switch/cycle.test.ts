@@ -6,8 +6,8 @@ import {
   resolveAvailableModels,
   selectCycleTarget,
   type ModelRegistryLike,
-} from './cycle.js';
-import type { ModelSwitchSection } from './config.js';
+} from './cycle.ts';
+import type { ModelSwitchSection } from './config.ts';
 
 function model(provider: string, id: string): Model<Api> {
   return { provider, id } as Model<Api>;
