@@ -2,7 +2,35 @@ import { describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { findAdrDir, listAdrs } from './index.js';
+import { findAdrDir, listAdrs, readAdrDir } from './index.js';
+
+type Handler = (event: any, ctx: any) => unknown;
+
+async function loadHook(settings?: unknown): Promise<Handler> {
+  const { default: extension } = await import('./index.js');
+  let handler!: Handler;
+  const pi: Record<string, unknown> = { on: (_name: string, fn: Handler) => (handler = fn) };
+  if (settings !== undefined) pi.getSettings = () => settings;
+  extension(pi as never);
+  return handler;
+}
+
+describe('readAdrDir', () => {
+  it('defaults to docs/decisions when the setting is absent or unusable', () => {
+    expect(readAdrDir(undefined)).toBe(join('docs', 'decisions'));
+    expect(readAdrDir({})).toBe(join('docs', 'decisions'));
+    expect(readAdrDir({ adr: {} })).toBe(join('docs', 'decisions'));
+    expect(readAdrDir({ adr: { dir: '' } })).toBe(join('docs', 'decisions'));
+    expect(readAdrDir({ adr: { dir: '   ' } })).toBe(join('docs', 'decisions'));
+    expect(readAdrDir({ adr: { dir: 42 } })).toBe(join('docs', 'decisions'));
+    expect(readAdrDir({ adr: null })).toBe(join('docs', 'decisions'));
+  });
+
+  it('returns a configured directory unchanged', () => {
+    expect(readAdrDir({ adr: { dir: 'docs/adr' } })).toBe('docs/adr');
+    expect(readAdrDir({ adr: { dir: 'decisions' } })).toBe('decisions');
+  });
+});
 
 describe('findAdrDir', () => {
   it('finds docs/decisions in an ancestor of cwd', () => {
@@ -11,6 +39,15 @@ describe('findAdrDir', () => {
     const nested = join(root, 'src', 'deep');
     mkdirSync(nested, { recursive: true });
     expect(findAdrDir(nested)).toBe(join(root, 'docs', 'decisions'));
+  });
+
+  it('finds a custom directory in an ancestor of cwd', () => {
+    const root = mkdtempSync(join(tmpdir(), 'adr-'));
+    mkdirSync(join(root, 'docs', 'adr'), { recursive: true });
+    const nested = join(root, 'src', 'deep');
+    mkdirSync(nested, { recursive: true });
+    expect(findAdrDir(nested, 'docs/adr')).toBe(join(root, 'docs', 'adr'));
+    expect(findAdrDir(nested)).toBeNull();
   });
 
   it('stops at the repo root', () => {
@@ -78,9 +115,7 @@ describe('listAdrs errors', () => {
 
 describe('before_agent_start', () => {
   it('sets and clears the decision_records prompt section', async () => {
-    const { default: extension } = await import('./index.js');
-    let handler!: (event: any, ctx: any) => unknown;
-    extension({ on: (_name: string, fn: typeof handler) => (handler = fn) } as never);
+    const handler = await loadHook();
     const root = mkdtempSync(join(tmpdir(), 'adr-'));
     mkdirSync(join(root, 'docs', 'decisions'), { recursive: true });
     writeFileSync(join(root, 'docs', 'decisions', '0001-first.md'), '');
@@ -92,9 +127,7 @@ describe('before_agent_start', () => {
   });
 
   it('lists paths relative to cwd when pi runs in a subdirectory', async () => {
-    const { default: extension } = await import('./index.js');
-    let handler!: (event: any, ctx: any) => unknown;
-    extension({ on: (_name: string, fn: typeof handler) => (handler = fn) } as never);
+    const handler = await loadHook();
     const root = mkdtempSync(join(tmpdir(), 'adr-'));
     mkdirSync(join(root, 'docs', 'decisions'), { recursive: true });
     writeFileSync(join(root, 'docs', 'decisions', '0001-first.md'), '');
@@ -103,5 +136,37 @@ describe('before_agent_start', () => {
     const sections: Record<string, string> = {};
     handler({ systemPromptOptions: { sections } }, { cwd: nested });
     expect(sections.decision_records).toContain('- ../../docs/decisions/0001-first.md');
+  });
+
+  it('uses adr.dir from settings and names it in the framing', async () => {
+    const handler = await loadHook({ adr: { dir: 'docs/adr' } });
+    const root = mkdtempSync(join(tmpdir(), 'adr-'));
+    mkdirSync(join(root, 'docs', 'adr'), { recursive: true });
+    writeFileSync(join(root, 'docs', 'adr', '0001-first.md'), '');
+    const sections: Record<string, string> = {};
+    handler({ systemPromptOptions: { sections } }, { cwd: root });
+    expect(sections.decision_records).toContain('docs/adr/0001-first.md');
+    expect(sections.decision_records).toContain('ADRs in docs/adr/');
+    expect(sections.decision_records).not.toContain('docs/decisions');
+  });
+
+  it('ignores the default directory when adr.dir points elsewhere', async () => {
+    const handler = await loadHook({ adr: { dir: 'docs/adr' } });
+    const root = mkdtempSync(join(tmpdir(), 'adr-'));
+    mkdirSync(join(root, 'docs', 'decisions'), { recursive: true });
+    writeFileSync(join(root, 'docs', 'decisions', '0001-first.md'), '');
+    const sections: Record<string, string> = {};
+    handler({ systemPromptOptions: { sections } }, { cwd: root });
+    expect(sections.decision_records).toBeUndefined();
+  });
+
+  it('works on a pi without getSettings', async () => {
+    const handler = await loadHook();
+    const root = mkdtempSync(join(tmpdir(), 'adr-'));
+    mkdirSync(join(root, 'docs', 'decisions'), { recursive: true });
+    writeFileSync(join(root, 'docs', 'decisions', '0001-first.md'), '');
+    const sections: Record<string, string> = {};
+    handler({ systemPromptOptions: { sections } }, { cwd: root });
+    expect(sections.decision_records).toContain('docs/decisions/0001-first.md');
   });
 });
