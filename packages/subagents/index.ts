@@ -1570,11 +1570,8 @@ export default function subagents(pi: ExtensionAPI, options: SubagentsOptions = 
         .join(' '),
       promptSnippet: 'Fan out parallel child agents for independent subtasks',
       promptGuidelines: [
-        `Use dispatch for independent parallel subtasks (max ${MAX_TASKS}); never for sequential work or trivial questions.`,
-        'Children default to read-only tools (read, grep, find, ls). Pass tools explicitly for builders.',
-        'Prefer profile: "<name>" when a defined profile matches the work — it attaches the persona\'s skills, tools, and prompt.',
-        'Set background: true for long-running tasks; the result arrives as a message when the child finishes (starting a turn if idle), so do other work or end the turn instead of polling fleet.',
-        'Tasks with edit/write/bash tools need allowTreeMutation: true and serialize after the parallel batch — or set worktree: true to isolate them and keep them parallel.',
+        `Use dispatch only for independent parallel subtasks (max ${MAX_TASKS}); prefer worktree: true for builders and profile: "<name>" when a profile matches.`,
+        'With background: true, do other work or end the turn instead of polling fleet; results arrive as a message when children finish.',
       ],
       parameters: Type.Object({
         tasks: Type.Array(

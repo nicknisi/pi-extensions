@@ -56,7 +56,7 @@ type are likewise dropped back to their default without a warning.
 | `timeoutMessage`            | Message returned to the model when the 5-minute AFK timeout fires.                                     | built-in timeout message |
 | `guidance.description`      | Full text of the tool description the model sees. Replaces the built-in default entirely — no merging. | built-in description     |
 | `guidance.promptSnippet`    | One-line snippet describing the tool in the system prompt.                                             | built-in snippet         |
-| `guidance.promptGuidelines` | List of usage guidelines given to the model.                                                           | 4 built-in guidelines    |
+| `guidance.promptGuidelines` | List of usage guidelines given to the model.                                                           | 2 built-in guidelines    |
 
 ### `collapseKey`
 
