@@ -1,5 +1,15 @@
 # @nicknisi/pi-ask-user-question
 
+## 0.3.0
+
+### Minor Changes
+
+- 0f22c1d: **Breaking:** the event channels now use the package's own namespace: `ask-user-question:prompt`, `ask-user-question:blocked`, `ask-user-question:answer` and `ask-user-question:answer-result` (previously `rpiv:ask-user:*`). There is no deprecation window: the old channels are no longer emitted or listened to. Payloads are unchanged. Code that uses the exported `ASK_USER_*_EVENT` constants needs no changes; update any hardcoded channel strings.
+
+### Patch Changes
+
+- 33c39b3: Load faster in pi: relative imports now name the real `.ts` files, so pi's extension loader no longer probes about 150 missing paths for each import. The compiled `dist/` output still uses `.js`.
+
 ## 0.2.0
 
 ### Minor Changes

@@ -1,5 +1,11 @@
 # @nicknisi/pi-claude-design
 
+## 0.1.5
+
+### Patch Changes
+
+- 33c39b3: Load faster in pi: relative imports now name the real `.ts` files, so pi's extension loader no longer probes about 150 missing paths for each import. The compiled `dist/` output still uses `.js`.
+
 ## 0.1.4
 
 ### Patch Changes

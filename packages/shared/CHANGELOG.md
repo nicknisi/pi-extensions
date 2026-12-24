@@ -1,5 +1,19 @@
 # @nicknisi/pi-shared
 
+## 0.18.0
+
+### Minor Changes
+
+- 75eec04: - **pi-ast-grep, pi-cloak, pi-claude-compat:** Align path handling with the active Pi host: on Pi ≥ 1.11 keep leading `@` literal and (in `pi-claude-compat`) try paths as written before macOS/plain-space fallbacks, while retaining legacy `@`-stripping and Unicode-space normalization on Pi < 1.11.
+  - **pi-compact-tools:** Cache expanded `Frame.render()` output across unchanged renders so Pi 1.11's unchanged-component and `ToolExecutionComponent.selfLines` caches apply to expanded tool rows too.
+  - **pi-shared:** Add the `clef-2` preset (`cloudflare-workers-ai/@cf/cloudflare/clef-2`) to `CLASSIFIER_PRESETS`, and dispose self-created fallback `ModelRuntime` instances via `ModelRuntime.dispose()` (leaving borrowed parent runtimes untouched).
+
+### Patch Changes
+
+- 37fab68: - **pi-fast:** Replace static Anthropic/Codex model ID allowlists with rule-based family/version matching (covering Claude 5+ including Opus/Sonnet 5.6 and GPT-5.4+/6+ including GPT-6.3 Astra automatically), add Cloudflare AI Gateway OpenAI priority support (`gpt-*`, `o3`, `o4-mini`), handle `service_tier_not_allowed` refusals, suppress Fast/tier propagation to subagent children by default (`subagents: false` config option), and add `/google-tier [standard|flex|priority|status]` for `google` and `cloudflare-google`.
+  - **pi-shared:** Default ephemeral subagent child sessions to `cacheRetention: 'short'` (preventing host `PI_CACHE_RETENTION=long` from levying extended-cache write surcharges on short-lived child runs while preserving explicit overrides like compaction's `'none'`) and disable background `cacheWarming` on children.
+- 33c39b3: Load faster in pi: relative imports now name the real `.ts` files, so pi's extension loader no longer probes about 150 missing paths for each import. The compiled `dist/` output still uses `.js`.
+
 ## 0.17.0
 
 ### Minor Changes

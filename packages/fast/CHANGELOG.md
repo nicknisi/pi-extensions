@@ -1,5 +1,20 @@
 # @nicknisi/pi-fast
 
+## 0.6.0
+
+### Minor Changes
+
+- 37fab68: - **pi-fast:** Replace static Anthropic/Codex model ID allowlists with rule-based family/version matching (covering Claude 5+ including Opus/Sonnet 5.6 and GPT-5.4+/6+ including GPT-6.3 Astra automatically), add Cloudflare AI Gateway OpenAI priority support (`gpt-*`, `o3`, `o4-mini`), handle `service_tier_not_allowed` refusals, suppress Fast/tier propagation to subagent children by default (`subagents: false` config option), and add `/google-tier [standard|flex|priority|status]` for `google` and `cloudflare-google`.
+  - **pi-shared:** Default ephemeral subagent child sessions to `cacheRetention: 'short'` (preventing host `PI_CACHE_RETENTION=long` from levying extended-cache write surcharges on short-lived child runs while preserving explicit overrides like compaction's `'none'`) and disable background `cacheWarming` on children.
+
+### Patch Changes
+
+- 33c39b3: Load faster in pi: relative imports now name the real `.ts` files, so pi's extension loader no longer probes about 150 missing paths for each import. The compiled `dist/` output still uses `.js`.
+- Updated dependencies [37fab68]
+- Updated dependencies [75eec04]
+- Updated dependencies [33c39b3]
+  - @nicknisi/pi-shared@0.18.0
+
 ## 0.5.5
 
 ### Patch Changes
