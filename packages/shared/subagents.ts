@@ -747,6 +747,31 @@ async function disposeModelRuntime(runtime: ModelRuntime | undefined): Promise<v
   }
 }
 
+const SHORT_CACHE_METHODS = new Set<PropertyKey>(['stream', 'complete', 'streamSimple', 'completeSimple']);
+
+/**
+ * Default ephemeral subagent calls to `cacheRetention: 'short'` so a host-level
+ * `PI_CACHE_RETENTION=long` never charges extended-cache writes for short-lived
+ * child sessions, while preserving explicit overrides such as compaction's `'none'`.
+ */
+export function withShortCacheRetention(runtime: ModelRuntime): ModelRuntime {
+  return new Proxy(runtime, {
+    get(target, prop) {
+      if (SHORT_CACHE_METHODS.has(prop)) {
+        const fn = Reflect.get(target, prop, target) as (
+          model: unknown,
+          context: unknown,
+          options?: { cacheRetention?: string },
+        ) => unknown;
+        return (model: unknown, context: unknown, options?: { cacheRetention?: string }) =>
+          fn.call(target, model, context, { ...options, cacheRetention: options?.cacheRetention ?? 'short' });
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 function mergeExtensionPaths(hostPaths: readonly string[], spawnPaths?: readonly string[]): string[] {
   if (!spawnPaths?.length) return [...hostPaths];
   if (hostPaths.length === 0) return [...spawnPaths];
@@ -1343,7 +1368,8 @@ export function createSubagentRuntime(options: {
         }
 
         const agentDir = sdk.getAgentDir();
-        const settingsManager = sdk.SettingsManager.inMemory();
+        // Ephemeral children do not need background cache-warming timers.
+        const settingsManager = sdk.SettingsManager.inMemory({ cacheWarming: 'off' });
         inExtensionSetup = true;
         const hostResolved = await resolveExtensionSpecs(sdk, hostExtensionPaths, hostCwd, agentDir, settingsManager);
         if (hostResolved.error) {
@@ -1471,7 +1497,7 @@ export function createSubagentRuntime(options: {
         ({ session } = await sdk.createAgentSession({
           cwd,
           agentDir,
-          modelRuntime: runtime,
+          modelRuntime: withShortCacheRetention(runtime),
           ...(model !== undefined ? { model } : {}),
           ...(thinkingLevel !== undefined ? { thinkingLevel: thinkingLevel as never } : {}),
           ...(tools !== undefined ? { tools } : {}),
