@@ -1,5 +1,11 @@
 # @nicknisi/pi-shared
 
+## 0.18.1
+
+### Patch Changes
+
+- 8e4c252: Include edits committed inside a child worktree in its handoff patch and changed-file count.
+
 ## 0.18.0
 
 ### Minor Changes

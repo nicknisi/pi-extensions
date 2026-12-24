@@ -1,5 +1,12 @@
 # @nicknisi/pi-recap
 
+## 0.1.22
+
+### Patch Changes
+
+- Updated dependencies [8e4c252]
+  - @nicknisi/pi-shared@0.18.1
+
 ## 0.1.21
 
 ### Patch Changes

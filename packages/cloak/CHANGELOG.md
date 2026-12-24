@@ -1,5 +1,12 @@
 # @nicknisi/pi-cloak
 
+## 0.2.4
+
+### Patch Changes
+
+- Updated dependencies [8e4c252]
+  - @nicknisi/pi-shared@0.18.1
+
 ## 0.2.3
 
 ### Patch Changes

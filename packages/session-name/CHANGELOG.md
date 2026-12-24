@@ -1,5 +1,12 @@
 # @nicknisi/pi-session-name
 
+## 0.5.5
+
+### Patch Changes
+
+- Updated dependencies [8e4c252]
+  - @nicknisi/pi-shared@0.18.1
+
 ## 0.5.4
 
 ### Patch Changes
