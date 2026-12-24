@@ -274,7 +274,8 @@ export function sweep(root: string, now: number = Date.now(), sessionExists?: (s
   if (!listRecordsInternal(root).every(isSafeRecord) || !listAliasesInternal(root).every(isSafeAlias)) {
     throw new TypeError('Relay root contains an invalid address or alias');
   }
-  sweepInternal(root, now, sessionExists);
+  // The registry also passes the record, which this public callback does not promise.
+  sweepInternal(root, now, sessionExists && ((sessionId) => sessionExists(sessionId)));
 }
 
 export function deposit(root: string, toAddr: string, letter: Letter): void {

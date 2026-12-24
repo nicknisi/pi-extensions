@@ -37,6 +37,8 @@ export interface SessionRecord {
   lastSeenAt: number;
   status: 'idle' | 'working';
   offline?: boolean;
+  /** Pi's session file, or null when the session is not saved. Absent on older records and non-Pi hosts. */
+  sessionFile?: string | null;
 }
 
 export type Presence = 'live' | 'stalled' | 'offline';
@@ -44,6 +46,8 @@ export type Presence = 'live' | 'stalled' | 'offline';
 export const HEARTBEAT_STALE_MS = 45_000;
 /** A mailbox holding undelivered mail is kept this long after last contact. */
 export const SWEEP_MAIL_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+/** Writing a relay file takes milliseconds, so an older temporary was left by a crash. */
+const ABANDONED_TEMPORARY_MS = 60 * 60 * 1000;
 
 export function deriveAddr(cwd: string, sessionId: string): string {
   return crypto.createHash('sha256').update(`${cwd}${sessionId}`).digest('hex').slice(0, 12);
@@ -391,6 +395,35 @@ function claimsHaveJson(root: string, addr: string): boolean {
   }
 }
 
+/** False when something worth keeping is inside, such as a letter another process just wrote. */
+function removeDirectoryIfEmpty(directory: RelayDirectoryHandle, name: string, now: number): boolean {
+  const existing = directory.openDirectory(name);
+  if (existing === null) return true;
+  try {
+    existing.removeTemporariesBefore(now - ABANDONED_TEMPORARY_MS);
+  } finally {
+    existing.close();
+  }
+  return directory.removeEmptyDirectory(name);
+}
+
+function removeClaimsIfEmpty(directory: RelayDirectoryHandle, addr: string, now: number): boolean {
+  const claimsName = `${addr}.claims`;
+  const claims = directory.openDirectory(claimsName);
+  if (claims === null) return true;
+  let allEmpty = true;
+  try {
+    for (const entry of claims.readDirectory()) {
+      if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay claim: ${entry.name}`);
+      if (!entry.isDirectory()) continue;
+      if (!removeDirectoryIfEmpty(claims, entry.name, now)) allEmpty = false;
+    }
+  } finally {
+    claims.close();
+  }
+  return allEmpty && removeDirectoryIfEmpty(directory, claimsName, now);
+}
+
 function removeClaims(directory: RelayDirectoryHandle, addr: string): void {
   const claimsName = `${addr}.claims`;
   const claims = directory.openDirectory(claimsName);
@@ -416,31 +449,55 @@ function removeClaims(directory: RelayDirectoryHandle, addr: string): void {
  * - only an empty mailbox of a session that can no longer be resumed is
  *   discarded promptly.
  *
- * `sessionExists(sessionId)` reports whether pi can still resume the
+ * `sessionExists(sessionId, record)` reports whether pi can still resume the
  * session (its session file is present). When omitted, every offline
  * session is treated as resumable (the conservative choice).
  */
-export function sweep(root: string, now: number = Date.now(), sessionExists?: (sessionId: string) => boolean): void {
+export function sweep(
+  root: string,
+  now: number = Date.now(),
+  sessionExists?: (sessionId: string, record: SessionRecord) => boolean,
+): void {
   for (const record of listRecords(root)) {
     const retainedAcknowledgements = sweepAcknowledgements(root, record.addr, now, SWEEP_MAIL_KEEP_MS);
     if (presenceOf(record, now) !== 'offline') continue;
-    const hasMail =
-      dirHasJson(root, `${record.addr}.inbox`) ||
-      dirHasJson(root, `${record.addr}.asks`) ||
-      claimsHaveJson(root, record.addr);
     const expired = now - record.lastSeenAt >= SWEEP_MAIL_KEEP_MS;
-    // Recent proof keeps a resumable record around, but never past expiry —
-    // otherwise one unreadable ack would pin a dead session (and its alias) forever.
-    if (retainedAcknowledgements > 0 && !expired) continue;
-    if (hasMail && !expired) continue;
-    if (!expired && (sessionExists?.(record.sessionId) ?? true)) continue;
+    if (!expired) {
+      // Fast pre-check before any potentially expensive resumability lookup.
+      if (retainedAcknowledgements > 0) continue;
+      if (
+        dirHasJson(root, `${record.addr}.inbox`) ||
+        dirHasJson(root, `${record.addr}.asks`) ||
+        claimsHaveJson(root, record.addr)
+      ) {
+        continue;
+      }
+      if (sessionExists?.(record.sessionId, record) ?? true) continue;
+    }
+    // Lookups can be slow, and this record was listed before they ran. Every write bumps
+    // lastSeenAt, so a changed value means the session came back: leave its files alone.
+    if (readRecord(root, record.addr)?.lastSeenAt !== record.lastSeenAt) continue;
     const relay = openRelayRoot(root);
     if (relay !== null) {
       try {
-        relay.removeDirectory(`${record.addr}.inbox`);
-        relay.removeDirectory(`${record.addr}.asks`);
-        relay.removeDirectory(`${record.addr}.acks`);
-        removeClaims(relay, record.addr);
+        if (expired) {
+          relay.removeDirectory(`${record.addr}.inbox`);
+          relay.removeDirectory(`${record.addr}.asks`);
+          relay.removeDirectory(`${record.addr}.acks`);
+          removeClaims(relay, record.addr);
+        } else {
+          // Never recursively unlink an unexpired mailbox: if another process
+          // deposited mail while sessionExists() was running, keep the record
+          // and every non-empty directory intact.
+          if (
+            !removeDirectoryIfEmpty(relay, `${record.addr}.inbox`, now) ||
+            !removeDirectoryIfEmpty(relay, `${record.addr}.asks`, now) ||
+            !removeDirectoryIfEmpty(relay, `${record.addr}.acks`, now) ||
+            !removeClaimsIfEmpty(relay, record.addr, now)
+          ) {
+            continue;
+          }
+        }
         try {
           relay.unlinkFile(`${record.addr}.json`);
         } catch (error) {

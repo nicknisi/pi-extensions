@@ -148,25 +148,92 @@ function relativeTime(ts: number, now: number = Date.now()): string {
 // Collected once per sweep; a session whose file exists can be resumed and
 // must keep its mailbox address.
 
-function collectResumableSessionIds(): Set<string> {
-  const ids = new Set<string>();
-  let dirs: string[];
+function sessionSlug(cwd: string): string {
+  return `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
+}
+
+function candidateSessionSlugs(cwd: string): string[] {
+  const slugs = new Set<string>();
+  const resolved = path.resolve(cwd);
+  slugs.add(sessionSlug(resolved));
+  if (cwd !== resolved) slugs.add(sessionSlug(cwd));
   try {
-    dirs = fs.readdirSync(path.join(getAgentDir(), 'sessions'));
+    const real = fs.realpathSync.native(resolved);
+    if (real !== resolved) slugs.add(sessionSlug(real));
   } catch {
-    return ids;
+    // cwd may no longer exist on disk; resolved slug still covers its session dir
   }
-  for (const dir of dirs) {
-    try {
-      for (const file of fs.readdirSync(path.join(getAgentDir(), 'sessions', dir))) {
-        const match = /_([0-9a-f-]{36})\.jsonl$/.exec(file);
-        if (match) ids.add(match[1]!);
-      }
-    } catch {
-      // skip unreadable dir
+  return [...slugs];
+}
+
+function isMissing(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/** Session ids saved in a directory, or undefined when it can't be read. */
+function readSessionIds(dirPath: string, readDir: (p: string) => string[]): Set<string> | undefined {
+  const ids = new Set<string>();
+  try {
+    for (const file of readDir(dirPath)) {
+      const match = /_([0-9a-f-]{36})\.jsonl$/.exec(file);
+      if (match) ids.add(match[1]!);
     }
+  } catch (error) {
+    if (!isMissing(error)) return undefined;
   }
   return ids;
+}
+
+/** Whether a session file still belongs to this session: `pi --session <path>` can start a new one at an old path. */
+function fileHoldsSession(file: string, sessionId: string): boolean {
+  const fd = fs.openSync(file, 'r');
+  try {
+    // The id is near the start of pi's header, which is the first line.
+    const head = Buffer.alloc(1024);
+    return head.toString('utf8', 0, fs.readSync(fd, head)).includes(sessionId);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Check whether pi can still resume a session. Records name their session file,
+ * so the check is one lookup. Records from older versions don't: try pi's default
+ * directory for their cwd first, then scan every session directory once, since
+ * `--session-dir` can put a session anywhere under `<agentDir>/sessions`.
+ *
+ * A false answer deletes the session's address, so only a missing file or
+ * directory counts as gone. Any other failure keeps the session.
+ */
+export function createResumableSessionChecker(
+  sessionsRoot = path.join(getAgentDir(), 'sessions'),
+  readDir: (p: string) => string[] = (p) => fs.readdirSync(p),
+): (sessionId: string, record: Pick<SessionRecord, 'cwd' | 'sessionFile'>) => boolean {
+  const readable = new Map<string, Set<string>>();
+  const readIds = (dir: string): Set<string> | undefined => {
+    const ids = readable.get(dir) ?? readSessionIds(path.join(sessionsRoot, dir), readDir);
+    if (ids) readable.set(dir, ids);
+    return ids;
+  };
+  let scan: { ids: Set<string>; complete: boolean } | undefined;
+
+  return (sessionId, { cwd, sessionFile }) => {
+    if (sessionFile === null) return false;
+    try {
+      if (typeof sessionFile === 'string') return fileHoldsSession(sessionFile, sessionId);
+      if (!scan) {
+        if (typeof cwd === 'string' && cwd.length > 0) {
+          if (candidateSessionSlugs(cwd).some((slug) => readIds(slug)?.has(sessionId))) return true;
+        }
+        const found = readDir(sessionsRoot).map(readIds);
+        scan = { ids: new Set(found.flatMap((ids) => [...(ids ?? [])])), complete: !found.includes(undefined) };
+      }
+      return scan.ids.has(sessionId) || !scan.complete;
+    } catch (error) {
+      return !isMissing(error);
+    }
+  };
 }
 
 export default function relay(pi: ExtensionAPI) {
@@ -554,10 +621,10 @@ export default function relay(pi: ExtensionAPI) {
         startedAt: now,
         lastSeenAt: now,
         status: 'idle',
+        sessionFile: ctx.sessionManager.getSessionFile() ?? null,
       };
       writeRecord(root, self);
-      const resumable = collectResumableSessionIds();
-      sweep(root, Date.now(), (id) => resumable.has(id));
+      sweep(root, Date.now(), createResumableSessionChecker());
       // Seed redelivery dedupe from the transcript: a letter delivered by a
       // previous process but never acked (crash between delivery and ack)
       // will be recovered below and must not be handed to the model twice.

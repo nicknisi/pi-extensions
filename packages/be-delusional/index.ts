@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
-import * as sdk from '@earendil-works/pi-coding-agent';
+import type * as sdk from '@earendil-works/pi-coding-agent';
 import { Loader, truncateToWidth, type TUI, visibleWidth } from '@earendil-works/pi-tui';
-import { bindPiSdk, createSubagentRuntime, type SubagentRuntime } from '@nicknisi/pi-shared';
+import type { SubagentRuntime } from '@nicknisi/pi-shared';
 import { Type, type Static } from 'typebox';
 
 const command = 'be-delusional';
@@ -14,7 +14,7 @@ class RewriteProgress extends Loader {
   constructor(
     tui: TUI,
     private readonly theme: sdk.Theme,
-    private readonly helper: SubagentRuntime,
+    private readonly getHelper: () => SubagentRuntime | undefined,
   ) {
     super(
       tui,
@@ -30,7 +30,7 @@ class RewriteProgress extends Loader {
 
   override render(width: number): string[] {
     const { theme } = this;
-    const [run] = this.helper.listRuns();
+    const [run] = this.getHelper()?.listRuns() ?? [];
     const label = run?.status === 'queued' ? 'Waiting for helper' : 'Raising the bar';
     const seconds = Math.max(0, Math.floor((Date.now() - this.startTime) / 1000));
     const time = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
@@ -95,7 +95,7 @@ function promptFor(
 }
 
 export default function beDelusional(pi: sdk.ExtensionAPI) {
-  bindPiSdk(sdk);
+  let sdkBound = false;
   let active: AbortController | undefined;
   let pending: string | undefined;
 
@@ -122,12 +122,22 @@ export default function beDelusional(pi: sdk.ExtensionAPI) {
 
   async function runRewrite(ctx: sdk.ExtensionCommandContext, prompt: string, run: AbortController) {
     try {
-      const helper = createSubagentRuntime({
+      let helper: SubagentRuntime | undefined;
+      ctx.ui.setWidget(command, (tui, theme) => new RewriteProgress(tui, theme, () => helper));
+      const [{ bindPiSdk, createSubagentRuntime }, piSdk] = await Promise.all([
+        import('@nicknisi/pi-shared'),
+        sdkBound ? Promise.resolve(undefined) : import('@earendil-works/pi-coding-agent'),
+      ]);
+      if (piSdk && !sdkBound) {
+        bindPiSdk(piSdk);
+        sdkBound = true;
+      }
+      if (run.signal.aborted) return;
+      helper = createSubagentRuntime({
         namespace: command,
         parent: () => ctx,
         appendUsage: (record) => pi.appendUsage(record),
       });
-      ctx.ui.setWidget(command, (tui, theme) => new RewriteProgress(tui, theme, helper));
       // Pi loads index.ts directly; package imports load dist/index.js.
       const file = new URL(import.meta.url.endsWith('.js') ? '../rewrite.md' : './rewrite.md', import.meta.url);
       const result = await helper.spawn({
