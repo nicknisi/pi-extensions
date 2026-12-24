@@ -1,5 +1,13 @@
 # @nicknisi/pi-subagents
 
+## 0.10.4
+
+### Patch Changes
+
+- 8e4c252: Show failed handoffs in fleet results and offer changed patch contents again after a child resumes.
+- Updated dependencies [8e4c252]
+  - @nicknisi/pi-shared@0.18.1
+
 ## 0.10.3
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "@nicknisi/pi-cloak",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Redact secrets and sensitive paths from model context",
   "keywords": [
     "pi",

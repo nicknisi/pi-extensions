@@ -1,5 +1,12 @@
 # @nicknisi/pi-agent-urls
 
+## 0.2.17
+
+### Patch Changes
+
+- Updated dependencies [8e4c252]
+  - @nicknisi/pi-shared@0.18.1
+
 ## 0.2.16
 
 ### Patch Changes

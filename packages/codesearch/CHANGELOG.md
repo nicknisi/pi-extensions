@@ -1,5 +1,12 @@
 # @nicknisi/pi-codesearch
 
+## 0.3.17
+
+### Patch Changes
+
+- Updated dependencies [8e4c252]
+  - @nicknisi/pi-shared@0.18.1
+
 ## 0.3.16
 
 ### Patch Changes

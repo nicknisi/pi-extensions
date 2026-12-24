@@ -1,5 +1,12 @@
 # @nicknisi/pi-llm-council
 
+## 0.7.2
+
+### Patch Changes
+
+- Updated dependencies [8e4c252]
+  - @nicknisi/pi-shared@0.18.1
+
 ## 0.7.1
 
 ### Patch Changes
