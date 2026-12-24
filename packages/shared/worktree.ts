@@ -110,10 +110,16 @@ export function captureHandoff(worktreePath: string, patchPath: string, baseComm
     if (!diff('--binary', patch).ok) return result;
     if (fs.statSync(patch).size === 0) {
       // An empty legacy HEAD diff can mean the child committed its earlier edits.
-      if (baseCommit === undefined && fs.lstatSync(patchPath, { throwIfNoEntry: false })?.isFile()) {
-        result.patchPath = patchPath;
-        result.preserved = true;
-        return result;
+      if (baseCommit === undefined) {
+        if (fs.lstatSync(patchPath, { throwIfNoEntry: false })?.isFile()) {
+          result.patchPath = patchPath;
+          result.preserved = true;
+          return result;
+        }
+        // After a failed recapture moved .patch aside, keep recovery state instead of declaring zero changes.
+        if (fs.lstatSync(`${patchPath}.previous`, { throwIfNoEntry: false })?.isFile()) {
+          return result;
+        }
       }
       fs.rmSync(patchPath, { force: true });
       result.changedFiles = 0;

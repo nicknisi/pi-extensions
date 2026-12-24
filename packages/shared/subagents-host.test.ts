@@ -494,6 +494,45 @@ describe('durable runs', () => {
     expect(fs.readFileSync(patchPath)).toEqual(before);
   }, 30000);
 
+  it('retains unavailable state and checkout when a legacy empty diff follows a failed recapture', async () => {
+    const { next, saved, cwd, patchPath, git, artifactsDir } = await interruptedHandoff(false);
+    delete saved.worktree!.baseCommit;
+    const lock = path.join(git(cwd, 'rev-parse', '--absolute-git-dir').toString().trim(), 'index.lock');
+    const failStop = new AbortController();
+    await next.resumeDetached(saved, {
+      signal: failStop.signal,
+      onUsage: () => {
+        fs.writeFileSync(lock, '');
+        failStop.abort(HOST_EXIT);
+      },
+    }).done;
+    fs.rmSync(lock, { force: true });
+
+    const afterFail = readRunArtifacts(artifactsDir)[0]!;
+    expect(afterFail.worktree?.exportFailed).toBe(true);
+    expect(afterFail.worktree?.patchPath).toBeUndefined();
+    expect(fs.existsSync(patchPath)).toBe(false);
+    expect(fs.readFileSync(patchPath + '.previous', 'utf8')).toContain('+first attempt');
+
+    const cancel = new AbortController();
+    const result = await next.resumeDetached(afterFail, {
+      signal: cancel.signal,
+      onUsage: () => {
+        git(cwd, 'commit', '-qm', 'finish');
+        cancel.abort();
+      },
+    }).done;
+    expect(result).toMatchObject({ ok: false, kind: 'aborted' });
+    expect(fs.existsSync(cwd)).toBe(true);
+    expect(git(cwd, 'show', 'HEAD:draft').toString()).toBe('first attempt');
+    const final = readRunArtifacts(artifactsDir)[0]!;
+    expect(final.worktree?.exportFailed).toBe(true);
+    expect(final.worktree?.patchPath).toBeUndefined();
+    expect(final.worktree?.changedFiles).toBeUndefined();
+    expect(fs.existsSync(patchPath)).toBe(false);
+    expect(fs.readFileSync(patchPath + '.previous', 'utf8')).toContain('+first attempt');
+  }, 30000);
+
   it('clears the interrupted patch when a resumed child reverts its commit', { timeout: 30000 }, async () => {
     const { next, saved, cwd, patchPath, git, artifactsDir } = await interruptedHandoff();
     saved.worktree!.exportFailed = true;
