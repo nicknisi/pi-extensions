@@ -1,5 +1,12 @@
 # @nicknisi/pi-claude-compat
 
+## 0.1.6
+
+### Patch Changes
+
+- Updated dependencies [8e4c252]
+  - @nicknisi/pi-shared@0.18.1
+
 ## 0.1.5
 
 ### Patch Changes
