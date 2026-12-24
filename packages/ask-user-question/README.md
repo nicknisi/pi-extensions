@@ -4,7 +4,7 @@ A fork of [`@juicesharp/rpiv-ask-user-question`](https://github.com/juicesharp/r
 
 ## Fork notes
 
-**AFK timeout.** Each `ask_user_question` call starts a 5-minute timer. The first key the dialog receives (including the collapse key) stops it for that call, so once you engage there's no time limit. An answer sent through the `rpiv:ask-user:answer` event also ends the wait. When the timer fires, the dialog closes and the model receives:
+**AFK timeout.** Each `ask_user_question` call starts a 5-minute timer. The first key the dialog receives (including the collapse key) stops it for that call, so once you engage there's no time limit. An answer sent through the `ask-user-question:answer` event also ends the wait. When the timer fires, the dialog closes and the model receives:
 
 > The user is away: nobody touched these questions for 5 minutes. Keep going rather than stopping to wait: pick your recommended option (or best judgment) for each question and proceed with the work, including design, direction, and scope choices on reversible work (local edits, tests, git commits/branches). State what you chose so the user can review or redirect when they return. Only pause on unrequested destructive, irreversible, or external actions (deleting data outside version control, messaging people, deploying/publishing, or spending money).
 
@@ -85,7 +85,7 @@ Malformed JSON falls back to the defaults with a warning; an individual unusable
 
 ## Reference
 
-- [Tool schema](docs/tool-schema.md) — parameters, limits, reserved labels, validation errors, the result envelope, and the `rpiv:ask-user:prompt` event.
+- [Tool schema](docs/tool-schema.md) — parameters, limits, reserved labels, validation errors, the result envelope, and the `ask-user-question:prompt` event.
 - [Keyboard and layout](docs/keyboard.md) — every key, the rows the dialog appends, notes, collapse mode, and how previews and overflow adapt to terminal size.
 - [Configuration](docs/configuration.md) — file lookup, the `collapseKey` grammar, the `guidance.*` prompt overrides, and how invalid values are handled.
 - [Hosts and runtime behavior](docs/hosts.md) — terminal vs RPC vs non-interactive, what degrades in each, and the load-failure envelopes.

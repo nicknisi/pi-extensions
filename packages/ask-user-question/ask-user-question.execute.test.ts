@@ -99,12 +99,12 @@ describe('ask_user_question.execute — terminal attention', () => {
 
       expect(stdout.stdoutWrite).toHaveBeenCalledTimes(1);
       expect(stdout.stdoutWrite).toHaveBeenCalledWith(BEL);
-      expect(mockEmit).toHaveBeenNthCalledWith(2, 'rpiv:ask-user:blocked', { active: true, toolCallId: 'tc' });
+      expect(mockEmit).toHaveBeenNthCalledWith(2, 'ask-user-question:blocked', { active: true, toolCallId: 'tc' });
       expect(mockEmit).toHaveBeenNthCalledWith(3, 'herdr:blocked', {
         active: true,
         label: 'Waiting for your answer',
       });
-      expect(mockEmit).toHaveBeenNthCalledWith(4, 'rpiv:ask-user:blocked', { active: false, toolCallId: 'tc' });
+      expect(mockEmit).toHaveBeenNthCalledWith(4, 'ask-user-question:blocked', { active: false, toolCallId: 'tc' });
       expect(mockEmit).toHaveBeenNthCalledWith(5, 'herdr:blocked', { active: false, label: undefined });
       expect(mockEmit.mock.invocationCallOrder[1]).toBeLessThan(stdout.stdoutWrite.mock.invocationCallOrder[0]!);
       expect(mockEmit.mock.invocationCallOrder[2]).toBeLessThan(stdout.stdoutWrite.mock.invocationCallOrder[0]!);
@@ -169,12 +169,12 @@ describe('ask_user_question.execute — terminal attention', () => {
 
       expect(result?.details).toMatchObject({ cancelled: false });
       expect(stdout.stdoutWrite).toHaveBeenCalledWith(BEL);
-      expect(mockEmit).toHaveBeenNthCalledWith(2, 'rpiv:ask-user:blocked', { active: true, toolCallId: 'tc' });
+      expect(mockEmit).toHaveBeenNthCalledWith(2, 'ask-user-question:blocked', { active: true, toolCallId: 'tc' });
       expect(mockEmit).toHaveBeenNthCalledWith(3, 'herdr:blocked', {
         active: true,
         label: 'Waiting for your answer',
       });
-      expect(mockEmit).toHaveBeenNthCalledWith(4, 'rpiv:ask-user:blocked', { active: false, toolCallId: 'tc' });
+      expect(mockEmit).toHaveBeenNthCalledWith(4, 'ask-user-question:blocked', { active: false, toolCallId: 'tc' });
       expect(mockEmit).toHaveBeenNthCalledWith(5, 'herdr:blocked', { active: false, label: undefined });
     } finally {
       stdout.restore();
@@ -389,7 +389,7 @@ describe('ask_user_question.execute — event emission', () => {
 
     await tool.execute?.('tc', validParams() as never, undefined as never, undefined as never, ctx as never);
 
-    expect(mockEmit).toHaveBeenCalledWith('rpiv:ask-user:prompt', {
+    expect(mockEmit).toHaveBeenCalledWith('ask-user-question:prompt', {
       toolCallId: 'tc',
       questions: [
         {
@@ -404,9 +404,9 @@ describe('ask_user_question.execute — event emission', () => {
       ],
     });
 
-    expect(mockEmit).toHaveBeenNthCalledWith(2, 'rpiv:ask-user:blocked', { active: true, toolCallId: 'tc' });
+    expect(mockEmit).toHaveBeenNthCalledWith(2, 'ask-user-question:blocked', { active: true, toolCallId: 'tc' });
     expect(mockEmit).toHaveBeenNthCalledWith(3, 'herdr:blocked', { active: true, label: 'Waiting for your answer' });
-    expect(mockEmit).toHaveBeenNthCalledWith(4, 'rpiv:ask-user:blocked', { active: false, toolCallId: 'tc' });
+    expect(mockEmit).toHaveBeenNthCalledWith(4, 'ask-user-question:blocked', { active: false, toolCallId: 'tc' });
     expect(mockEmit).toHaveBeenNthCalledWith(5, 'herdr:blocked', { active: false, label: undefined });
 
     // All start events are emitted before the dialog; the clears follow it.
@@ -446,11 +446,11 @@ describe('ask_user_question.execute — event emission', () => {
       tool.execute?.('tc', validParams() as never, undefined as never, undefined as never, rejected as never),
     ).rejects.toThrow('UI failed');
 
-    expect(mockEmit.mock.calls.filter(([name]) => name === 'rpiv:ask-user:blocked')).toEqual([
-      ['rpiv:ask-user:blocked', { active: true, toolCallId: 'tc' }],
-      ['rpiv:ask-user:blocked', { active: false, toolCallId: 'tc' }],
-      ['rpiv:ask-user:blocked', { active: true, toolCallId: 'tc' }],
-      ['rpiv:ask-user:blocked', { active: false, toolCallId: 'tc' }],
+    expect(mockEmit.mock.calls.filter(([name]) => name === 'ask-user-question:blocked')).toEqual([
+      ['ask-user-question:blocked', { active: true, toolCallId: 'tc' }],
+      ['ask-user-question:blocked', { active: false, toolCallId: 'tc' }],
+      ['ask-user-question:blocked', { active: true, toolCallId: 'tc' }],
+      ['ask-user-question:blocked', { active: false, toolCallId: 'tc' }],
     ]);
   });
 
@@ -463,7 +463,7 @@ describe('ask_user_question.execute — event emission', () => {
     const ctx = createMockCtx({ hasUI: false });
     await tool.execute?.('tc', validParams() as never, undefined as never, undefined as never, ctx as never);
 
-    expect(captured.eventsEmitted.has('rpiv:ask-user:prompt')).toBe(false);
+    expect(captured.eventsEmitted.has('ask-user-question:prompt')).toBe(false);
   });
 
   it('does NOT emit event when validation fails', async () => {
@@ -474,7 +474,7 @@ describe('ask_user_question.execute — event emission', () => {
     const ctx = createMockCtx({ hasUI: true, ui: { custom: vi.fn() } as never });
     await tool.execute?.('tc', { questions: [] } as never, undefined as never, undefined as never, ctx as never);
 
-    expect(captured.eventsEmitted.has('rpiv:ask-user:prompt')).toBe(false);
+    expect(captured.eventsEmitted.has('ask-user-question:prompt')).toBe(false);
   });
 
   it('emits payload with all questions in order when multiple questions', async () => {
@@ -506,8 +506,8 @@ describe('ask_user_question.execute — event emission', () => {
 
     await tool.execute?.('tc', params as never, undefined as never, undefined as never, ctx as never);
 
-    expect(captured.eventsEmitted.has('rpiv:ask-user:prompt')).toBe(true);
-    const payload = captured.eventsEmitted.get('rpiv:ask-user:prompt')![0] as Record<string, unknown>;
+    expect(captured.eventsEmitted.has('ask-user-question:prompt')).toBe(true);
+    const payload = captured.eventsEmitted.get('ask-user-question:prompt')![0] as Record<string, unknown>;
     expect(payload).toEqual({
       toolCallId: 'tc',
       questions: [
