@@ -843,7 +843,10 @@ export function readAudit(root: string, limit = 50): AuditRecord[] {
 /** Resolve a pending ask by explicit replyTo id or unique prefix. No inference. */
 export function resolveAskByRef(root: string, addr: string, replyTo: string): Letter | null {
   if (!replyTo) return null; // empty prefix matches every id — an explicit ref is required
-  return pendingAsks(root, addr).find((a) => a.id === replyTo || a.id.startsWith(replyTo)) ?? null;
+  const asks = pendingAsks(root, addr);
+  const exact = asks.filter((a) => a.id === replyTo);
+  const matches = exact.length > 0 ? exact : asks.filter((a) => a.id.startsWith(replyTo));
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 /** Asks we have received and not yet answered, oldest first. */
