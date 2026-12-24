@@ -395,6 +395,28 @@ it('drains rather than discards a letter whose wake flag is not boolean', () => 
   expect(core.drain(root, addr).map((l) => l.id)).toEqual(['wake-odd']);
 });
 
+it('resolves exact ask IDs before prefixes and rejects ambiguous prefixes across escaped incoming filenames', () => {
+  const root = path.join(fixture(), 'relay');
+  const addr = core.deriveAddr('/receiver', 'session');
+  const exactAsk = letter({
+    id: 'out',
+    from: { addr: core.deriveAddr('/peer-a', 'a'), name: 'peer-a', cwd: '/peer-a' },
+    body: 'exact question',
+  });
+  const prefixedAsk = letter({
+    id: 'out-123',
+    from: { addr: core.deriveAddr('/peer-b', 'b'), name: 'peer-b', cwd: '/peer-b' },
+    body: 'escaped question',
+  });
+  core.trackIncomingAsk(root, addr, exactAsk);
+  core.trackIncomingAsk(root, addr, prefixedAsk);
+
+  expect(core.resolveAskByRef(root, addr, 'out')).toEqual(exactAsk);
+  expect(core.resolveAskByRef(root, addr, 'out-123')).toEqual(prefixedAsk);
+  expect(core.resolveAskByRef(root, addr, 'out-')).toEqual(prefixedAsk);
+  expect(core.resolveAskByRef(root, addr, 'ou')).toBeNull();
+});
+
 it('keeps the Pi extension entry importable', async () => {
   const entry = await import('./index.ts');
   expect(typeof entry.default).toBe('function');

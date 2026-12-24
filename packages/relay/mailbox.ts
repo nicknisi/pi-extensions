@@ -652,7 +652,8 @@ export interface OutAsk {
 
 function askFileName(askId: string): string {
   assertPathSegment(askId, 'relay ask id');
-  return `${askId}.json`;
+  // A dot cannot occur in an ask ID. Escape only names reserved for outgoing asks.
+  return /^out-/i.test(askId) ? `in.${askId}.json` : `${askId}.json`;
 }
 
 function outAskFileName(askId: string): string {
@@ -705,17 +706,18 @@ function readAskFile(root: string, addr: string, fileName: string): unknown | nu
 }
 
 export function readIncomingAsk(root: string, addr: string, askId: string): Letter | null {
-  const parsed = readAskFile(root, addr, askFileName(askId));
-  return parsed && typeof (parsed as Letter).id === 'string' ? (parsed as Letter) : null;
+  const parsed = (readAskFile(root, addr, askFileName(askId)) ??
+    (/^out-/i.test(askId) ? readAskFile(root, addr, askId + '.json') : null)) as Letter | null;
+  return parsed?.id === askId ? parsed : null;
 }
 
 export function readOutgoingAsk(root: string, addr: string, askId: string): OutAsk | null {
-  const parsed = readAskFile(root, addr, outAskFileName(askId));
-  return parsed && typeof (parsed as OutAsk).toAddr === 'string' ? (parsed as OutAsk) : null;
+  const parsed = readAskFile(root, addr, outAskFileName(askId)) as OutAsk | null;
+  return parsed?.askId === askId && typeof parsed.toAddr === 'string' ? parsed : null;
 }
 
-/** Remove both sides of an ask id (incoming and/or outgoing). Idempotent. */
-export function clearAsk(root: string, addr: string, askId: string): void {
+/** Clear only the specified direction. Public core callers retain the two-sided default. */
+export function clearAsk(root: string, addr: string, askId: string, side?: 'in' | 'out', peer?: string): void {
   assertPathSegment(addr, 'relay address');
   const relay = openRelayRoot(root);
   if (relay === null) return;
@@ -723,8 +725,21 @@ export function clearAsk(root: string, addr: string, askId: string): void {
     const asks = relay.openDirectory(`${addr}.asks`);
     if (asks === null) return;
     try {
-      for (const fileName of [askFileName(askId), outAskFileName(askId)]) {
+      const outgoing = outAskFileName(askId);
+      const files = [];
+      if (side !== 'out') {
+        files.push(askFileName(askId));
+        if (/^out-/i.test(askId)) files.push(askId + '.json'); // Legacy incoming slot.
+      }
+      if (side !== 'in') files.push(outgoing);
+      for (const fileName of files) {
         try {
+          const raw = asks.readFile(fileName);
+          if (raw === null) continue;
+          const record = JSON.parse(raw);
+          if (fileName === outgoing) {
+            if (record?.askId !== askId || (peer && record.toAddr !== peer)) continue;
+          } else if (record?.id !== askId || (peer && record.from?.addr !== peer)) continue;
           asks.unlinkFile(fileName);
         } catch (error) {
           rethrowFilesystemError(error);
@@ -828,7 +843,10 @@ export function readAudit(root: string, limit = 50): AuditRecord[] {
 /** Resolve a pending ask by explicit replyTo id or unique prefix. No inference. */
 export function resolveAskByRef(root: string, addr: string, replyTo: string): Letter | null {
   if (!replyTo) return null; // empty prefix matches every id — an explicit ref is required
-  return pendingAsks(root, addr).find((a) => a.id === replyTo || a.id.startsWith(replyTo)) ?? null;
+  const asks = pendingAsks(root, addr);
+  const exact = asks.filter((a) => a.id === replyTo);
+  const matches = exact.length > 0 ? exact : asks.filter((a) => a.id.startsWith(replyTo));
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 /** Asks we have received and not yet answered, oldest first. */
@@ -843,7 +861,7 @@ export function pendingAsks(root: string, addr: string): Letter[] {
       const names = asks
         .readDirectory()
         .filter((entry) => {
-          if (!entry.name.endsWith('.json') || entry.name.startsWith('out-')) return false;
+          if (!entry.name.endsWith('.json')) return false;
           if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay ask: ${entry.name}`);
           return entry.isFile();
         })
@@ -855,7 +873,7 @@ export function pendingAsks(root: string, addr: string): Letter[] {
           const raw = asks.readFile(name);
           if (raw === null) continue;
           const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed.id === 'string') out.push(parsed as Letter);
+          if (parsed?.kind === 'ask' && typeof parsed.id === 'string') out.push(parsed as Letter);
         } catch (error) {
           rethrowFilesystemError(error);
           // skip corrupt entry
@@ -887,7 +905,14 @@ export function outgoingAskIds(root: string, addr: string): string[] {
         .filter((entry) => {
           if (!entry.name.startsWith('out-') || !entry.name.endsWith('.json')) return false;
           if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay ask: ${entry.name}`);
-          return entry.isFile();
+          if (!entry.isFile()) return false;
+          try {
+            const raw = asks.readFile(entry.name);
+            return raw !== null && JSON.parse(raw)?.askId === entry.name.slice('out-'.length, -'.json'.length);
+          } catch (error) {
+            rethrowFilesystemError(error);
+            return false;
+          }
         })
         .map((entry) => entry.name.slice('out-'.length, -'.json'.length));
     } finally {
