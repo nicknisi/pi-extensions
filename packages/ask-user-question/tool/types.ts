@@ -49,7 +49,7 @@ export const OptionSchema = Type.Object({
   preview: Type.Optional(
     Type.String({
       description:
-        'Optional preview content rendered when this option is focused. Use for mockups, code snippets, or visual comparisons that help users compare options. See the tool description for the expected content format.',
+        'Optional preview content rendered when this option is focused (single-select only; not supported with multiSelect). Use for mockups, code snippets, or visual comparisons that help users compare options. See the tool description for the expected content format.',
     }),
   ),
 });

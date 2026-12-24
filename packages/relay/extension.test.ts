@@ -686,3 +686,57 @@ it('sweeps dead sessions at startup and keeps every resumable one', async () => 
   expect(readRecord(root, deriveAddr('/work', 'self'))?.sessionFile).toBe('/work/self.jsonl');
   await host.emit('session_shutdown');
 });
+
+it('declares deferred relay tool on session_start only when tool_search is inactive and relay is registered', async () => {
+  const runCase = async (activeTools: string[], allTools: string[]) => {
+    fixture();
+    let active = [...activeTools];
+    let exposure: string | undefined;
+    const handlers = new Map<string, Handler>();
+    const api = {
+      on: (name: string, handler: Handler) => {
+        handlers.set(name, handler);
+      },
+      getSessionName: () => 'Self',
+      getActiveTools: () => [...active],
+      getAllTools: () => allTools.map((name) => ({ name })),
+      setActiveTools: (next: string[]) => {
+        active = [...next];
+      },
+      registerTool: (tool: { exposure?: string }) => {
+        exposure = tool.exposure;
+      },
+      registerCommand: () => {},
+      appendEntry: () => {},
+      registerMessageRenderer: () => {},
+      registerEntryRenderer: () => {},
+      sendMessage: () => {},
+    } as unknown as ExtensionAPI;
+    relay(api);
+    const ctx = {
+      hasUI: false,
+      cwd: '/work',
+      isIdle: () => true,
+      ui: { notify: () => {}, setStatus: () => {}, theme: { fg: (_: string, s: string) => s } },
+      sessionManager: {
+        getSessionId: () => 'self',
+        getSessionFile: () => '/work/self.jsonl',
+        getCwd: () => '/work',
+        getBranch: () => [],
+      },
+    } as unknown as ExtensionContext;
+    await handlers.get('session_start')?.({}, ctx);
+    await handlers.get('session_shutdown')?.({}, ctx);
+    return { active, exposure };
+  };
+
+  const withoutSearch = await runCase(['read', 'bash'], ['read', 'bash', 'relay']);
+  expect(withoutSearch.exposure).toBe('deferred');
+  expect(withoutSearch.active).toEqual(['read', 'bash', 'relay']);
+
+  const withSearch = await runCase(['read', 'bash', 'tool_search'], ['read', 'bash', 'tool_search', 'relay']);
+  expect(withSearch.active).toEqual(['read', 'bash', 'tool_search']);
+
+  const excluded = await runCase(['read', 'bash'], ['read', 'bash']);
+  expect(excluded.active).toEqual(['read', 'bash']);
+});
