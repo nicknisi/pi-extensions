@@ -1,9 +1,9 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { declareUnlessSearchable } from '@nicknisi/pi-shared/tools';
 import { Type } from 'typebox';
-import { registerDoctor } from './doctor.js';
-import { executeSfx, executeSpeech } from './elevenlabs.js';
-import { executeContactSheet, executeWaveform } from './inspect.js';
+import { registerDoctor } from './doctor.ts';
+import { executeSfx, executeSpeech } from './elevenlabs.ts';
+import { executeContactSheet, executeWaveform } from './inspect.ts';
 
 export const TOOL_NAMES = ['elevenlabs_tts', 'elevenlabs_sfx', 'audio_waveform', 'contact_sheet'] as const;
 

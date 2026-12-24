@@ -25,7 +25,7 @@ import {
   RelayDirectoryHandle,
   RelayFilesystemError,
   type RelayWatcher,
-} from './filesystem.js';
+} from './filesystem.ts';
 
 export type LetterKind = 'message' | 'ask' | 'reply' | 'cancel';
 

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import agentUrls from './index.js';
+import agentUrls from './index.ts';
 
 type Tool = { execute: (...args: any[]) => Promise<{ content: { text: string }[]; structuredContent?: any }> };
 type Command = {

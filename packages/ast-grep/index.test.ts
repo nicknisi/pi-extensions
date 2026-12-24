@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import extension, { resolveTargetPath } from './index.js';
+import extension, { resolveTargetPath } from './index.ts';
 
 const ok = { stdout: '', stderr: '', code: 0, killed: false, truncated: false };
 let cwd: string;

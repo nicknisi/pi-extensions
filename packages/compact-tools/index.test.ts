@@ -16,7 +16,7 @@ import {
 } from '@earendil-works/pi-tui';
 import { stripVTControlCharacters } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
-import compactTools from './index.js';
+import compactTools from './index.ts';
 
 type Handler = (event: unknown, ctx: ExtensionContext) => void;
 const originalKeybindings = getKeybindings();

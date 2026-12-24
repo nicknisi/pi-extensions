@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getAgentDir, withFileMutationQueue } from '@earendil-works/pi-coding-agent';
-import { sameModelReference, THINKING_LEVELS, type CouncilSelection } from './selection.js';
-import type { CouncilMemberUserConfig, LlmCouncilUserConfig } from './types.js';
+import { sameModelReference, THINKING_LEVELS, type CouncilSelection } from './selection.ts';
+import type { CouncilMemberUserConfig, LlmCouncilUserConfig } from './types.ts';
 
 // ── Defaults ───────────────────────────────────────────────────────────────
 // Resolve the built-in lineup from this machine's Pi catalog on each call.

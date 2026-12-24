@@ -2,11 +2,11 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { DEFAULTS, load, loadFrom, spinnerFrames } from './config.js';
-import { cacheDirIsPrivate, computeTotals, countDiffLines, parseUsage } from './data.js';
-import { randomVerb, VERBS } from './verbs.js';
-import { deltaChars, streamedChars } from './index.js';
-import { fitRow, type Piece } from './layout.js';
+import { DEFAULTS, load, loadFrom, spinnerFrames } from './config.ts';
+import { cacheDirIsPrivate, computeTotals, countDiffLines, parseUsage } from './data.ts';
+import { randomVerb, VERBS } from './verbs.ts';
+import { deltaChars, streamedChars } from './index.ts';
+import { fitRow, type Piece } from './layout.ts';
 
 describe('loadFrom', () => {
   it('an empty config is the box style', () => {
@@ -288,7 +288,7 @@ describe('computeTotals', () => {
 describe('README', () => {
   it('documents every option', async () => {
     const { readFileSync } = await import('node:fs');
-    const { BORDERS, DEFAULTS, EFFECTS, ITEMS, SLOTS, SPINNERS, STATES } = await import('./config.js');
+    const { BORDERS, DEFAULTS, EFFECTS, ITEMS, SLOTS, SPINNERS, STATES } = await import('./config.ts');
     const readme = readFileSync(new URL('./README.md', import.meta.url), 'utf8');
     const keys = Object.entries(DEFAULTS).flatMap(([k, v]) =>
       v && typeof v === 'object' && !Array.isArray(v) && k !== 'slots' && k !== 'items' ? Object.keys(v) : [k],

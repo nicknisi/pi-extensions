@@ -1,11 +1,11 @@
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { loadFrom, STATES } from './config.js';
-import { ansiTheme, plainTheme, renderAll, runtimeFor, SCENARIOS, stockLines } from './fixtures.js';
-import { geometry, renderAbove, renderEditor, renderFooter } from './render.js';
-import { activeStates, contextSnapshot } from './state.js';
-import { clipStats } from './layout.js';
-import { STYLES, type StyleName } from './styles.js';
+import { loadFrom, STATES } from './config.ts';
+import { ansiTheme, plainTheme, renderAll, runtimeFor, SCENARIOS, stockLines } from './fixtures.ts';
+import { geometry, renderAbove, renderEditor, renderFooter } from './render.ts';
+import { activeStates, contextSnapshot } from './state.ts';
+import { clipStats } from './layout.ts';
+import { STYLES, type StyleName } from './styles.ts';
 
 const WIDTHS = [40, 80, 120, 380];
 const styles = Object.keys(STYLES) as StyleName[];

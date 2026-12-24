@@ -22,7 +22,7 @@ import {
   type JournalEntry,
   type RunGate,
   type ScriptMeta,
-} from './engine.js';
+} from './engine.ts';
 
 export type WorkflowStatus = 'running' | 'completed' | 'failed' | 'stopped';
 

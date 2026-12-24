@@ -9,7 +9,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
-import { STYLES, type StyleName } from './styles.js';
+import { STYLES, type StyleName } from './styles.ts';
 
 // ─── Vocabulary ───────────────────────────────────────────────────────────
 

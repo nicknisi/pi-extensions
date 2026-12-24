@@ -6,7 +6,7 @@ import {
   resolveTokens,
   tokensToPercent,
   type FlagInputs,
-} from './extensions/self-compact/config.js';
+} from './extensions/self-compact/config.ts';
 
 describe('parseThreshold', () => {
   const cases: Array<{ raw: string; allowZero?: boolean; ok: boolean; unit?: string; value?: number }> = [

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parse } from './parse.js';
+import { parse } from './parse.ts';
 
 const NOTE = `learn: The agent made one-off /ask questions cost about 25% more.
 tag: Heads up

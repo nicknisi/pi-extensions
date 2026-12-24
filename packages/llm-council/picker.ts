@@ -17,7 +17,7 @@ import {
   type Focusable,
   type SettingItem,
 } from '@earendil-works/pi-tui';
-import { portableFamily, THINKING_LEVELS, type CouncilSelection } from './selection.js';
+import { portableFamily, THINKING_LEVELS, type CouncilSelection } from './selection.ts';
 
 export interface PickerResult {
   selection: CouncilSelection;

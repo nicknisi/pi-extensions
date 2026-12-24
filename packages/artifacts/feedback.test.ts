@@ -12,11 +12,11 @@ import {
   readAnnotations,
   writeAnnotations,
   type Annotation,
-} from './feedback.js';
-import { contentOrigin, ensureServer, setFeedbackSender, stopServer } from './server.js';
-import { annotationsPath, artifactPath, writeArtifact, writeSourceMirror } from './utils.js';
-import { renderCommentMarkdown, renderMarkdownDocument } from './templates.js';
-import { renderReviewContent, renderRevisionComparison, savePreviousRevision } from './review.js';
+} from './feedback.ts';
+import { contentOrigin, ensureServer, setFeedbackSender, stopServer } from './server.ts';
+import { annotationsPath, artifactPath, writeArtifact, writeSourceMirror } from './utils.ts';
+import { renderCommentMarkdown, renderMarkdownDocument } from './templates.ts';
+import { renderReviewContent, renderRevisionComparison, savePreviousRevision } from './review.ts';
 
 const cwd = process.cwd();
 let temp: string;

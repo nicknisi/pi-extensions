@@ -1,7 +1,7 @@
 import type { ExtensionAPI, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it, vi } from 'vitest';
-import { CARRIED_INPUTS_TYPE, carriedInputs } from './carry.js';
-import handoff from './index.js';
+import { CARRIED_INPUTS_TYPE, carriedInputs } from './carry.ts';
+import handoff from './index.ts';
 
 const msg = (id: string, role: string, text: string, extra: object = {}) =>
   ({

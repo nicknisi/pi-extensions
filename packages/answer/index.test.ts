@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import answer from './index.js';
+import answer from './index.ts';
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 

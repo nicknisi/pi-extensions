@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cuesFromWords, renderVtt, vttTimestamp, wordsFromAlignment, type WordStamp } from './captions.js';
+import { cuesFromWords, renderVtt, vttTimestamp, wordsFromAlignment, type WordStamp } from './captions.ts';
 
 const hi = {
   characters: ['H', 'i', ' ', 'y', 'o'],

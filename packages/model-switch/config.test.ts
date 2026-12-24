@@ -8,7 +8,7 @@ import {
   DEFAULT_MODEL_CYCLE_KEYBINDINGS,
   loadModelSwitchConfig,
   loadModelSwitchKeybindings,
-} from './config.js';
+} from './config.ts';
 
 vi.mock('node:fs', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:fs')>()) }));
 

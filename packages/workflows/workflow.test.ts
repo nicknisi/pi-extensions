@@ -19,7 +19,7 @@ import {
   runScript,
   type EngineSpawnFn,
   type EngineSpawnResult,
-} from './engine.js';
+} from './engine.ts';
 
 const tmpdirs: string[] = [];
 
@@ -551,7 +551,7 @@ describe('saved-workflow discovery', () => {
   // called. index.ts reads getAgentDir() at call time inside workflowDirs,
   // not at module load, so this resolves to the tmp agentDir.
   async function loadDiscovery() {
-    const mod = await import('./index.js');
+    const mod = await import('./index.ts');
     return { listWorkflows: mod.listWorkflows, findWorkflowFile: mod.findWorkflowFile };
   }
 
@@ -620,7 +620,7 @@ describe('saved-workflow discovery', () => {
 
 describe('workflowMaxConcurrent', () => {
   it('defaults to 16, fewer on small machines, and honors PI_WORKFLOW_MAX_CONCURRENT (1–256)', async () => {
-    const { workflowMaxConcurrent } = await import('./index.js');
+    const { workflowMaxConcurrent } = await import('./index.ts');
     expect(workflowMaxConcurrent({}, 32)).toBe(16);
     expect(workflowMaxConcurrent({}, 6)).toBe(6);
     expect(workflowMaxConcurrent({ PI_WORKFLOW_MAX_CONCURRENT: '64' }, 6)).toBe(64);
@@ -631,7 +631,7 @@ describe('workflowMaxConcurrent', () => {
 
 describe('saveWorkflowScript', () => {
   it('writes <name>.js and rejects path-like names', async () => {
-    const { saveWorkflowScript } = await import('./index.js');
+    const { saveWorkflowScript } = await import('./index.ts');
     const dir = tmpRoot();
     const file = saveWorkflowScript(
       "export const meta = { name: 'x', description: 'y' };\nreturn 1;",
@@ -648,7 +648,7 @@ describe('createPrefixStagger', () => {
   const tick = () => new Promise((r) => setTimeout(r, 5));
 
   it('holds matching siblings until the first response starts, then lets later ones through', async () => {
-    const { createPrefixStagger } = await import('./index.js');
+    const { createPrefixStagger } = await import('./index.ts');
     const stagger = createPrefixStagger(10_000);
     const started: string[] = [];
     let firstResponse!: () => void;
@@ -669,7 +669,7 @@ describe('createPrefixStagger', () => {
   });
 
   it('releases the hold after the cap, and is off at 0', async () => {
-    const { createPrefixStagger } = await import('./index.js');
+    const { createPrefixStagger } = await import('./index.ts');
     const capped = createPrefixStagger(20);
     const order: string[] = [];
     const first = capped('k', () => new Promise<void>((r) => setTimeout(() => (order.push('first done'), r()), 100)));

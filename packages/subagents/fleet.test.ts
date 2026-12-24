@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RunArtifact } from '@nicknisi/pi-shared';
-import { mergeFleet, scopeFleetRuns } from './fleet.js';
+import { mergeFleet, scopeFleetRuns } from './fleet.ts';
 
 function run(runId: string, status: RunArtifact['status'], ownerSession?: string): RunArtifact {
   return {

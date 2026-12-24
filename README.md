@@ -109,7 +109,7 @@ The split exists because Node refuses to strip types inside `node_modules` (`ERR
 Consequences worth knowing:
 
 - **`dist/` is git-ignored**, so `pnpm build` runs in CI before publish (see `release.yml`) and from the root `prepare` script after `pnpm install`. That hook is load-bearing for local path installs: several packages depend on `@nicknisi/pi-shared`, which now resolves through its own `exports` into `dist/`, so a fresh clone with no build would fail to load them in pi. If you ever delete `dist/` by hand, run `pnpm build` — a no-op `pnpm install` will not re-run `prepare`.
-- **Relative imports use `.js`, never `.ts`** (`import { x } from './config.js'`), the normal NodeNext convention — `allowImportingTsExtensions` is deliberately off so the typecheck catches any regression.
+- **Relative imports use `.ts`, never `.js`** (`import { x } from './config.ts'`). pi loads the sources through jiti, which makes about 150 failed file lookups for each `./config.js` that only exists as `config.ts` ([unjs/jiti#518](https://github.com/unjs/jiti/issues/518)). `rewriteRelativeImportExtensions` turns them back into `.js` in `dist/`. The typecheck accepts both forms, so `scripts/import-specifiers.test.ts` catches any regression.
 - **`paths` in the root tsconfig** maps `@nicknisi/pi-shared` to its source, so a fresh clone typechecks without building first. The build turns that off (`paths: {}`) and resolves siblings through their real `exports` instead, which is what proves the declaration output is actually usable.
 
 Cross-package helpers go in `packages/shared`, consumed as `"@nicknisi/pi-shared": "workspace:*"`.

@@ -17,7 +17,7 @@ afterEach(() => {
   fs.rmSync(agentDir, { recursive: true, force: true });
 });
 
-const load = () => import('./index.js');
+const load = () => import('./index.ts');
 
 describe('gif decoder', () => {
   it('expands RLE tokens to the declared width for every frame set', async () => {

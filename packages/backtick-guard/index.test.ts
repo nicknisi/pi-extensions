@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import backtickGuard, { HEREDOC_HINT, isHeredocParseFailure, refusal } from './index.js';
+import backtickGuard, { HEREDOC_HINT, isHeredocParseFailure, refusal } from './index.ts';
 
 describe('refusal', () => {
   it.each([

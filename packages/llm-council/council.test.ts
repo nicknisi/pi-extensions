@@ -14,9 +14,9 @@ import {
   type Theme,
 } from '@earendil-works/pi-coding-agent';
 import { CURSOR_MARKER, getKeybindings, visibleWidth, type TUI } from '@earendil-works/pi-tui';
-import councilExtension, { selectRuntimeFallbacks } from './index.js';
-import { councilConfigPath, loadCouncil, saveCouncilDefaults } from './config.js';
-import { CouncilPicker, type PickerResult } from './picker.js';
+import councilExtension, { selectRuntimeFallbacks } from './index.ts';
+import { councilConfigPath, loadCouncil, saveCouncilDefaults } from './config.ts';
+import { CouncilPicker, type PickerResult } from './picker.ts';
 import {
   applySelection,
   compareVersions,
@@ -27,7 +27,7 @@ import {
   selectionFromCouncil,
   SELECTION_ENTRY,
   type CouncilSelection,
-} from './selection.js';
+} from './selection.ts';
 
 const { spawn, runtimeOptions } = vi.hoisted(() => ({
   spawn: vi.fn(),

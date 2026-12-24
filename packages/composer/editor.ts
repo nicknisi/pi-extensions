@@ -11,8 +11,8 @@
 
 import { CustomEditor, type KeybindingsManager } from '@earendil-works/pi-coding-agent';
 import type { EditorTheme, TUI, TuiMouseEvent } from '@earendil-works/pi-tui';
-import { geometry, renderEditor, type sessionNameClicks } from './render.js';
-import type { IndicatorLike } from './state.js';
+import { geometry, renderEditor, type sessionNameClicks } from './render.ts';
+import type { IndicatorLike } from './state.ts';
 
 // ─── Paste-again-to-expand ────────────────────────────────────────────────
 // Pi collapses large pastes (>10 lines or >1000 chars) into a `[paste #N ...]`

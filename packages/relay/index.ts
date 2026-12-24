@@ -20,9 +20,9 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { Box, Text } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
-import { discoverRelaySessions } from './discovery.js';
-import { resolveReplyTarget, resolveSessionTarget } from './routing.js';
-import { formatAudit, formatDelivery, formatListing, formatPendingAsk, shortAddr } from './format.js';
+import { discoverRelaySessions } from './discovery.ts';
+import { resolveReplyTarget, resolveSessionTarget } from './routing.ts';
+import { formatAudit, formatDelivery, formatListing, formatPendingAsk, shortAddr } from './format.ts';
 import {
   ackClaimedLetter,
   appendAudit,
@@ -44,12 +44,12 @@ import {
   watchInbox,
   type Letter,
   type SendReceipt,
-} from './mailbox.js';
+} from './mailbox.ts';
 // The validated core reader: a letter with a malformed sender/kind/ts is
 // rejected (and discarded) instead of throwing during delivery and being
 // requeued forever.
-import { readClaimedLetter } from './core.js';
-import { OutboundPolicy, inboundAccepts } from './policy.js';
+import { readClaimedLetter } from './core.ts';
+import { OutboundPolicy, inboundAccepts } from './policy.ts';
 import {
   claimAlias,
   deriveAddr,
@@ -66,7 +66,7 @@ import {
   writeRecord,
   type Presence,
   type SessionRecord,
-} from './registry.js';
+} from './registry.ts';
 
 type AskOutcome = { replied: true; body: string; from: string } | { replied: false; reason: string };
 

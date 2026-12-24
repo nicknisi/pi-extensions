@@ -11,6 +11,9 @@
     "skipLibCheck": true,
     "noEmit": true,
     "verbatimModuleSyntax": true,
+    // Relative imports name the real `.ts` file: pi's loader (jiti) is slow to map
+    // `./x.js` to `x.ts`. The build rewrites them back to `.js` in `dist/`.
+    "rewriteRelativeImportExtensions": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     // Intra-repo imports resolve to source, not to emitted output. Without

@@ -23,7 +23,7 @@ afterEach(() => {
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 async function harness(mode: string) {
-  const { default: extension } = await import('./index.js');
+  const { default: extension } = await import('./index.ts');
   const handlers = new Map<string, Handler>();
   const preferred = { provider: 'optional', id: 'org/model' };
   const current = { provider: 'session', id: 'current' };

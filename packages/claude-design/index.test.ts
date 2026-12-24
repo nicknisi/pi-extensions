@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import claudeDesignExtension from './index.js';
+import claudeDesignExtension from './index.ts';
 
 // Never open a real browser.
 vi.mock('node:child_process', () => ({

@@ -8,7 +8,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { BOUNDARY_PREAMBLE, formatAudit, formatDelivery, formatListing } from './format.js';
+import { BOUNDARY_PREAMBLE, formatAudit, formatDelivery, formatListing } from './format.ts';
 import {
   ackClaimedLetter,
   appendAudit,
@@ -32,8 +32,8 @@ import {
   unreadCount,
   watchInbox,
   type Letter,
-} from './mailbox.js';
-import { BACKLOG_CAP, OutboundPolicy, inboundAccepts } from './policy.js';
+} from './mailbox.ts';
+import { BACKLOG_CAP, OutboundPolicy, inboundAccepts } from './policy.ts';
 import {
   claimAlias,
   clearAlias,
@@ -51,7 +51,7 @@ import {
   writeRecord,
   type AliasRecord,
   type SessionRecord,
-} from './registry.js';
+} from './registry.ts';
 
 const require = createRequire(import.meta.url);
 const dirs: string[] = [];

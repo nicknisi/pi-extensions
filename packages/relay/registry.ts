@@ -18,14 +18,14 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { sweepAcknowledgements } from './mailbox.js';
+import { sweepAcknowledgements } from './mailbox.ts';
 import {
   assertPathSegment,
   openRelayRoot,
   rethrowFilesystemError,
   RelayDirectoryHandle,
   RelayFilesystemError,
-} from './filesystem.js';
+} from './filesystem.ts';
 
 export interface SessionRecord {
   addr: string;

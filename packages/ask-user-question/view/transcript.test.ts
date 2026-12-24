@@ -1,9 +1,9 @@
 import type { Theme } from '@earendil-works/pi-coding-agent';
 import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui';
-import { makeTheme } from '../test-utils/index.js';
+import { makeTheme } from '../test-utils/index.ts';
 import { describe, expect, it } from 'vitest';
-import type { QuestionAnswer, QuestionData, QuestionnaireResult, QuestionParams } from '../tool/types.js';
-import { renderAskCall, renderAskResult } from './transcript.js';
+import type { QuestionAnswer, QuestionData, QuestionnaireResult, QuestionParams } from '../tool/types.ts';
+import { renderAskCall, renderAskResult } from './transcript.ts';
 
 const theme = makeTheme() as unknown as Theme;
 const colored = makeTheme({ fg: (color, text) => `<${color}>${text}</${color}>` }) as unknown as Theme;

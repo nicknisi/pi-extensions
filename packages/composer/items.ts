@@ -8,9 +8,9 @@
 import type { Theme } from '@earendil-works/pi-coding-agent';
 import { getKeybindings, hyperlink, visibleWidth } from '@earendil-works/pi-tui';
 import { basename } from 'node:path';
-import type { ComposerConfig, ItemName, ItemOptions, SlotEntry, StateName } from './config.js';
-import { computeTotals, getPr, getUsage, timeUntil, type Totals } from './data.js';
-import type { Piece } from './layout.js';
+import type { ComposerConfig, ItemName, ItemOptions, SlotEntry, StateName } from './config.ts';
+import { computeTotals, getPr, getUsage, timeUntil, type Totals } from './data.ts';
+import type { Piece } from './layout.ts';
 import {
   activeStates,
   contextColor,
@@ -19,8 +19,8 @@ import {
   isScrolledBack,
   resolveColor,
   type Runtime,
-} from './state.js';
-import { applyColor, sanitize, truncateCells } from './utils.js';
+} from './state.ts';
+import { applyColor, sanitize, truncateCells } from './utils.ts';
 
 export const DEFAULT_PRIORITY: Record<ItemName, number> = {
   working: 95,

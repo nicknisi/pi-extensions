@@ -24,7 +24,7 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import askUserQuestion from './index.js';
+import askUserQuestion from './index.ts';
 
 /** Any UI context other than Pi's no-op one makes `ctx.hasUI` true; its methods no-op. */
 const uiContext = new Proxy({}, { get: () => () => undefined }) as ExtensionUIContext;

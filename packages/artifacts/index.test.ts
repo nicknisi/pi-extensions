@@ -3,14 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-vi.mock('./utils.js', async (original) => ({
-  ...(await original<typeof import('./utils.js')>()),
+vi.mock('./utils.ts', async (original) => ({
+  ...(await original<typeof import('./utils.ts')>()),
   openInBrowser: vi.fn(),
 }));
 
-const { default: artifacts } = await import('./index.js');
-const { ensureServer, stopServer } = await import('./server.js');
-const { writeArtifact } = await import('./utils.js');
+const { default: artifacts } = await import('./index.ts');
+const { ensureServer, stopServer } = await import('./server.ts');
+const { writeArtifact } = await import('./utils.ts');
 
 type Handler = (event: unknown, ctx?: unknown) => unknown;
 const cwd = process.cwd();
@@ -58,7 +58,7 @@ it('open reports the stored kind, not a markdown default', async () => {
 });
 
 it('create stops without writing or opening when the signal is aborted', async () => {
-  const { openInBrowser, artifactExists } = await import('./utils.js');
+  const { openInBrowser, artifactExists } = await import('./utils.ts');
   vi.mocked(openInBrowser).mockClear();
   const controller = new AbortController();
   controller.abort();

@@ -16,7 +16,7 @@ import {
   parentModelRuntime,
   readRunArtifacts,
   type PiSdk,
-} from './subagents.js';
+} from './subagents.ts';
 
 describe('pi SDK binding', () => {
   let artifactsDir: string;

@@ -8,7 +8,7 @@ import answer, {
   findLastCompletedAssistantMessage,
   getJsonCandidates,
   parseExtractionResult,
-} from './index.js';
+} from './index.ts';
 
 vi.mock('@earendil-works/pi-coding-agent', async (original) => ({
   ...(await original<typeof import('@earendil-works/pi-coding-agent')>()),

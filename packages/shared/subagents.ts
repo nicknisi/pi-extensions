@@ -29,9 +29,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { subagentsDir } from './subagents-dir.js';
-import { childExtensions, pidAlive } from './subagent-helpers.js';
-import { addWorktree, captureHandoff, findRepoRoot, removeWorktree } from './worktree.js';
+import { subagentsDir } from './subagents-dir.ts';
+import { childExtensions, pidAlive } from './subagent-helpers.ts';
+import { addWorktree, captureHandoff, findRepoRoot, removeWorktree } from './worktree.ts';
 import type * as PiSdkModule from '@earendil-works/pi-coding-agent';
 import type {
   AgentSession,

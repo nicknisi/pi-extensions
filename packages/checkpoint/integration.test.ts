@@ -8,16 +8,16 @@ import {
   waitFor,
   type FixtureOptions,
   type SessionEntry,
-} from './verify/fixture-provider.js';
-import { runCli } from './verify/cli-runner.js';
+} from './verify/fixture-provider.ts';
+import { runCli } from './verify/cli-runner.ts';
 import {
   CONTINUATION_MESSAGE_TYPE,
   DELIVERY_ENTRY,
   readDeliveredCycleIds,
   readHandoffState,
   STATE_ENTRY,
-} from './extensions/self-compact/self-compact.js';
-import { loadDefaultCompactionInstruction } from './extensions/self-compact/prompts.js';
+} from './extensions/self-compact/self-compact.ts';
+import { loadDefaultCompactionInstruction } from './extensions/self-compact/prompts.ts';
 
 const NOTE = 'Finish the task: write result.txt containing exactly done.';
 

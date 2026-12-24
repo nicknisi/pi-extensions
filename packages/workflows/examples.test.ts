@@ -11,7 +11,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { compileScript } from './engine.js';
+import { compileScript } from './engine.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const examplesDir = path.join(here, 'examples');

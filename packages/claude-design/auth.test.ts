@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-type Auth = typeof import('./auth.js');
+type Auth = typeof import('./auth.ts');
 
 let storePath: string;
 let auth: Auth;
@@ -29,7 +29,7 @@ beforeEach(async () => {
   fetchMock = vi.fn();
   vi.stubGlobal('fetch', fetchMock);
   vi.resetModules();
-  auth = await import('./auth.js');
+  auth = await import('./auth.ts');
 });
 
 afterEach(() => {
@@ -137,7 +137,7 @@ describe('freshAccessToken', () => {
       return tokenResponse({ access_token: 'new', refresh_token: 'r2' });
     });
     vi.resetModules();
-    const other: Auth = await import('./auth.js');
+    const other: Auth = await import('./auth.ts');
     const tokens = await Promise.all([
       auth.freshAccessToken(),
       other.freshAccessToken(),

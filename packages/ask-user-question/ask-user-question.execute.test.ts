@@ -1,7 +1,7 @@
-import { createMockCtx, createMockPi, mockStdout } from './test-utils/index.js';
+import { createMockCtx, createMockPi, mockStdout } from './test-utils/index.ts';
 import { describe, expect, it, vi } from 'vitest';
-import { BEL, registerAskUserQuestionTool } from './ask-user-question.js';
-import { MAX_QUESTIONS, type QuestionnaireResult } from './tool/types.js';
+import { BEL, registerAskUserQuestionTool } from './ask-user-question.ts';
+import { MAX_QUESTIONS, type QuestionnaireResult } from './tool/types.ts';
 
 type CustomFn = (...args: unknown[]) => Promise<unknown>;
 

@@ -1,6 +1,6 @@
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
 
-export { subagentsDir } from './subagents-dir.js';
+export { subagentsDir } from './subagents-dir.ts';
 
 // Children are hermetic, but some host behavior must reach them (Fast mode's
 // request hook). Extensions register an inline factory here and every child

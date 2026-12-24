@@ -10,7 +10,7 @@ import {
   resolveProfileSkills,
   type AgentProfile,
   type ProfileTaskFields,
-} from './profiles.js';
+} from './profiles.ts';
 
 type Spec = ProfileTaskFields & { task: string };
 

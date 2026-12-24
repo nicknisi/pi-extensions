@@ -72,7 +72,7 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
   },
 }));
 
-import { createSubagentRuntime } from './subagents.js';
+import { createSubagentRuntime } from './subagents.ts';
 
 describe('live subagent usage', () => {
   let previousDepth: string | undefined;

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { derivePackageRoot, rewriteRootRef } from './index.js';
+import { derivePackageRoot, rewriteRootRef } from './index.ts';
 
 describe('derivePackageRoot', () => {
   it('returns the directory three levels above SKILL.md', () => {
