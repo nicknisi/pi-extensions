@@ -160,16 +160,23 @@ function attachRequestHooks(
   // Failed HTTP status (429/5xx) and retry-after of that request; pi 1.6.1+ reports them here.
   let failedStatus: number | undefined;
   let retryAfter: number | undefined;
-  // This session's next request for the same model is pi's automatic retry of a rate-limited
-  // one: send it at standard speed even if a short retry-after has passed. Scoped by session
-  // state and model key so an unrelated request never consumes or loses a pending retry.
-  let retryStandardFor: { state: FastState; modelKey: string } | undefined;
+  // Pending standard-speed retries keyed by session state and `provider/model`: pi's automatic
+  // retry of a rate-limited request still runs at standard speed even if a short retry-after
+  // has passed, without overwriting or consuming another model's pending retry.
+  const retryStandardFor = new WeakMap<FastState, Set<string>>();
+  const markRetryStandard = (state: FastState, modelKey: string) => {
+    let keys = retryStandardFor.get(state);
+    if (!keys) {
+      keys = new Set();
+      retryStandardFor.set(state, keys);
+    }
+    keys.add(modelKey);
+  };
   target.on('before_provider_request', (event, ctx) => {
     failedStatus = undefined;
     retryAfter = undefined;
     const state = stateFor(ctx);
     if (!state || !ctx.model) {
-      if (retryStandardFor !== undefined && retryStandardFor.state !== state) retryStandardFor = undefined;
       lastFast = undefined;
       lastGoogle = undefined;
       lastModelKey = undefined;
@@ -177,15 +184,7 @@ function attachRequestHooks(
       return;
     }
     const modelKey = `${ctx.model.provider}/${ctx.model.id}`;
-    let standard = false;
-    if (retryStandardFor !== undefined) {
-      if (retryStandardFor.state !== state) {
-        retryStandardFor = undefined;
-      } else if (retryStandardFor.modelKey === modelKey) {
-        standard = true;
-        retryStandardFor = undefined;
-      }
-    }
+    const standard = retryStandardFor.get(state)?.delete(modelKey) ?? false;
     const eligibility = getFastEligibility(ctx.model, usingOAuth(ctx));
     const nextPayload = standard ? undefined : injectFastPayload(event.payload, ctx.model, eligibility, state);
     if (nextPayload !== undefined) {
@@ -249,7 +248,7 @@ function attachRequestHooks(
         // capacity errors cool down instead of disabling Fast for the whole session.
         const until = noteFastError(state, errorMessage, Date.now(), waitMs, status);
         if (until !== undefined) {
-          retryStandardFor = { state, modelKey };
+          markRetryStandard(state, modelKey);
           hooks.onCooldown?.(until, ctx);
           return;
         }
@@ -266,7 +265,7 @@ function attachRequestHooks(
           if (googleTier === 'priority') {
             const until = noteGoogleTierError(state, errorMessage, Date.now(), waitMs, status);
             if (until !== undefined) {
-              retryStandardFor = { state, modelKey };
+              markRetryStandard(state, modelKey);
               hooks.onGoogleCooldown?.(until, ctx);
             }
           }

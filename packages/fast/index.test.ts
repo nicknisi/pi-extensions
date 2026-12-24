@@ -477,6 +477,84 @@ describe('/google-tier command', () => {
     }
   });
 
+  it('tracks pending standard retries independently when two models are rate limited before either retries', async () => {
+    vi.useFakeTimers();
+    try {
+      const neon = { provider: 'cloudflare-google', id: 'gemini-4-neon', api: 'google-generative-ai' };
+      const neonCtx = { ...ctx, model: neon };
+      const pi = fakePi();
+      fastExtension(pi.api);
+      pi.emit('session_start', {}, neonCtx);
+      await pi.commands.get('fast')!.handler('', ctx);
+      await pi.commands.get('google-tier')!.handler('priority', neonCtx);
+
+      // Google Priority hits a short 429, arming a standard retry for Neon.
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'priority' },
+      });
+      pi.emit(
+        'after_provider_response',
+        { type: 'after_provider_response', status: 429, headers: { 'retry-after-ms': '250' } },
+        neonCtx,
+      );
+      pi.emit(
+        'message_end',
+        {
+          message: {
+            role: 'assistant',
+            provider: neon.provider,
+            model: neon.id,
+            stopReason: 'error',
+            errorMessage: '429 RESOURCE_EXHAUSTED',
+          },
+        },
+        neonCtx,
+      );
+
+      // Before Neon retries, Anthropic Fast also hits a short 429.
+      expect(pi.emit('before_provider_request', { payload: { model: model.id } }, ctx)).toEqual({
+        model: model.id,
+        speed: 'fast',
+      });
+      pi.emit(
+        'after_provider_response',
+        { type: 'after_provider_response', status: 429, headers: { 'retry-after-ms': '250' } },
+        ctx,
+      );
+      pi.emit(
+        'message_end',
+        {
+          message: {
+            role: 'assistant',
+            provider: model.provider,
+            model: model.id,
+            stopReason: 'error',
+            errorMessage: '429 {"type":"error","error":{"type":"rate_limit_error"}}',
+          },
+        },
+        ctx,
+      );
+
+      // Once both short cooldowns expire, each model's next retry still runs at standard once.
+      vi.advanceTimersByTime(1_000);
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toBeUndefined();
+      expect(pi.emit('before_provider_request', { payload: { model: neon.id } }, neonCtx)).toEqual({
+        model: neon.id,
+        config: { serviceTier: 'priority' },
+      });
+      expect(pi.emit('before_provider_request', { payload: { model: model.id } }, ctx)).toBeUndefined();
+      expect(pi.emit('before_provider_request', { payload: { model: model.id } }, ctx)).toEqual({
+        model: model.id,
+        speed: 'fast',
+      });
+
+      pi.emit('session_shutdown', {}, ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('ignores late child errors after session_start replaces parent state and reschedules shorter child cooldown timers', async () => {
     vi.useFakeTimers();
     try {
