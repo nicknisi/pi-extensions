@@ -84,7 +84,7 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
 }));
 
 import { ModelRuntime, resolveCliModel } from '@earendil-works/pi-coding-agent';
-import { childExtensions, createSubagentRuntime } from './subagents.js';
+import { childExtensions, createSubagentRuntime } from './subagents.ts';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 

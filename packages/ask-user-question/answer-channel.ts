@@ -4,15 +4,15 @@ import {
   ASK_USER_ANSWER_RESULT_EVENT,
   type AskUserAnswerRejectCode,
   type AskUserAnswerResultEventPayload,
-} from './events.js';
-import { resolveExternalAnswer } from './tool/external-answer.js';
-import type { QuestionData, QuestionnaireResult } from './tool/types.js';
+} from './events.ts';
+import { resolveExternalAnswer } from './tool/external-answer.ts';
+import type { QuestionData, QuestionnaireResult } from './tool/types.ts';
 
 /** "rpc" while the RPC dialog walker owns the prompts — those cannot be answered from outside. */
 export type AnswerHost = 'tui' | 'rpc';
 
 /**
- * One questionnaire an inbound `rpiv:ask-user:answer` may resolve, opened by `execute()`
+ * One questionnaire an inbound `ask-user-question:answer` may resolve, opened by `execute()`
  * before its prompt event goes out and closed in its `finally`. Both answer sources —
  * the dialog's own `done` and the inbound event — go through `settle`, so the first
  * wins and a later one is refused instead of reported as applied.
@@ -66,7 +66,7 @@ export interface AnswerChannel {
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /**
- * Listen for `rpiv:ask-user:answer` and answer every attempt on `rpiv:ask-user:answer-result`.
+ * Listen for `ask-user-question:answer` and answer every attempt on `ask-user-question:answer-result`.
  * Open questionnaires are keyed by tool-call id: Pi runs tool calls in parallel, so several
  * can be open at once and the emitter must name the one it answers.
  */

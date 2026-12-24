@@ -140,7 +140,7 @@ export function parseAgentProfile(content: string, filePath: string, scope: Agen
     const block = lists.get(key);
     if (block && block.length > 0) return block;
     const scalar = scalars.get(key);
-    if (scalar) return splitList(scalar);
+    if (scalar !== undefined) return scalar === '[]' ? [] : splitList(scalar);
     if (block) return []; // explicit empty block
     return undefined;
   };
@@ -288,14 +288,13 @@ export function applyProfile<T extends ProfileTaskFields>(spec: T, profile: Agen
   if (merged.tools === undefined && profile.tools !== undefined) {
     // Legacy read-only profiles often include bash for git inspection. Omit
     // inherited bash rather than refusing the task when no mutation is allowed.
-    const tools =
+    merged.tools =
       merged.worktree !== true &&
       merged.allowTreeMutation !== true &&
       profile.tools.includes('bash') &&
       !profile.tools.some((tool) => tool === 'edit' || tool === 'write')
         ? profile.tools.filter((tool) => tool !== 'bash')
         : profile.tools;
-    if (tools.length > 0) merged.tools = tools;
   }
   if (skillPaths.length > 0) merged.skillPaths = skillPaths;
   if (merged.systemPrompt === undefined && profile.prompt !== '') {

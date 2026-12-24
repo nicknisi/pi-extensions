@@ -25,7 +25,7 @@ import {
   RelayDirectoryHandle,
   RelayFilesystemError,
   type RelayWatcher,
-} from './filesystem.js';
+} from './filesystem.ts';
 
 export type LetterKind = 'message' | 'ask' | 'reply' | 'cancel';
 
@@ -528,6 +528,7 @@ export function sweepAcknowledgements(root: string, addr: string, now: number, r
     const acks = relay.openDirectory(`${addr}.acks`);
     if (acks === null) return 0;
     let retained = 0;
+    let unlinked = 0;
     try {
       for (const entry of acks.readDirectory()) {
         if (entry.isSymbolicLink())
@@ -543,12 +544,13 @@ export function sweepAcknowledgements(root: string, addr: string, now: number, r
           continue;
         }
         acks.unlinkFile(entry.name);
+        unlinked++;
       }
-      acks.sync();
+      if (unlinked > 0) acks.sync();
     } finally {
       acks.close();
     }
-    relay.removeEmptyDirectory(`${addr}.acks`);
+    if (retained === 0) relay.removeEmptyDirectory(`${addr}.acks`);
     return retained;
   } finally {
     relay.close();

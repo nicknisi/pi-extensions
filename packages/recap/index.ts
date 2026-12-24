@@ -1,4 +1,4 @@
-import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared';
+import { recordUsage, selectSideModel, withSessionFallback } from '@nicknisi/pi-shared/side-model';
 import { uuidv7, type Message, type ToolResultMessage } from '@earendil-works/pi-ai';
 import {
   buildSessionContext,

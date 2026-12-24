@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it } from 'vitest';
-import extension, { TOOL_NAMES } from './index.js';
+import extension, { TOOL_NAMES } from './index.ts';
 
 describe('video extension', () => {
   function setup(active: string[]) {

@@ -10,9 +10,9 @@
  */
 
 import { CustomEditor, type KeybindingsManager } from '@earendil-works/pi-coding-agent';
-import type { EditorTheme, TUI } from '@earendil-works/pi-tui';
-import { geometry, renderEditor, type Ctx } from './render.js';
-import type { IndicatorLike } from './state.js';
+import type { EditorTheme, TUI, TuiMouseEvent } from '@earendil-works/pi-tui';
+import { geometry, renderEditor, type sessionNameClicks } from './render.ts';
+import type { IndicatorLike } from './state.ts';
 
 // ─── Paste-again-to-expand ────────────────────────────────────────────────
 // Pi collapses large pastes (>10 lines or >1000 chars) into a `[paste #N ...]`
@@ -70,7 +70,7 @@ export class Composer extends CustomEditor {
     tui: TUI,
     theme: EditorTheme,
     keybindings: KeybindingsManager,
-    private readonly ctx: () => Ctx,
+    private readonly clicks: ReturnType<typeof sessionNameClicks>,
     private readonly onIndicator: (indicator: IndicatorLike | undefined) => void,
   ) {
     super(tui, theme, keybindings, { paddingX: 0, embedWorkingStatus: true });
@@ -190,8 +190,12 @@ export class Composer extends CustomEditor {
     if (this.onChange) this.onChange(this.getText());
   }
 
+  override handleMouse(event: TuiMouseEvent) {
+    return this.clicks.handleMouse(event) ?? super.handleMouse(event);
+  }
+
   override render(width: number): string[] {
-    const ctx = this.ctx();
+    const ctx = this.clicks.context();
     const g = geometry(ctx.cfg, width);
     if (g.contentWidth < 4) return super.render(width);
     return renderEditor(ctx, width, super.render(g.contentWidth)) ?? super.render(width);

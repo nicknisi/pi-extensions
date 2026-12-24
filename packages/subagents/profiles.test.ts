@@ -10,7 +10,7 @@ import {
   resolveProfileSkills,
   type AgentProfile,
   type ProfileTaskFields,
-} from './profiles.js';
+} from './profiles.ts';
 
 type Spec = ProfileTaskFields & { task: string };
 
@@ -206,6 +206,16 @@ describe('applyProfile', () => {
     });
     expect(merged.replaceSystemPrompt).toBeUndefined();
   });
+
+  it.each(['tools:', 'tools: ""', "tools: ''", 'tools: []', 'tools: bash'])(
+    'does not grant default readers when %s leaves no tools',
+    (field) => {
+      const parsed = parseAgentProfile(`---\ndescription: No tools\n${field}\n---`, '/x/none.md', 'user');
+      if (!parsed.ok) throw new Error(parsed.error);
+      const spec: Spec = { task: 'answer' };
+      expect(applyProfile(spec, parsed.profile, []).tools).toEqual([]);
+    },
+  );
 
   it('drops inherited bash from otherwise read-only profiles', () => {
     const explorer = profile({ tools: ['read', 'bash', 'grep', 'find', 'ls'] });

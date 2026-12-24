@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, dirname, join, parse, relative, resolve } from 'node:path';
-import { isWordFile, type WordStamp } from './captions.js';
+import { isWordFile, type WordStamp } from './captions.ts';
 
 const inflight = new Map<string, Promise<unknown>>();
 const outputTails = new Map<string, Promise<void>>();

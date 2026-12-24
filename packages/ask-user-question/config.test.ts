@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { TIMEOUT_MESSAGE } from './afk-timeout.js';
-import { useTempAgentDir } from './test-utils/index.js';
+import { TIMEOUT_MESSAGE } from './afk-timeout.ts';
+import { useTempAgentDir } from './test-utils/index.ts';
 import {
   type AskUserQuestionConfig,
   COLLAPSE_KEY_OFF,
@@ -12,7 +12,7 @@ import {
   resolveCollapseKey,
   resolveNotesKey,
   resolveTimeoutMessage,
-} from './config.js';
+} from './config.ts';
 
 describe('formatKeySpecForDisplay', () => {
   it('capitalizes each +-part of a resolved spec', () => {

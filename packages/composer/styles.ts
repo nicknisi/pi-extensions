@@ -8,7 +8,7 @@
  * items and formatting (the defaults in config.ts).
  */
 
-import type { ComposerConfig } from './config.js';
+import type { ComposerConfig } from './config.ts';
 
 type DeepPartial<T> = {
   [K in keyof T]?: T[K] extends unknown[] ? T[K] : T[K] extends object ? DeepPartial<T[K]> : T[K];

@@ -8,20 +8,19 @@
 import type { Theme } from '@earendil-works/pi-coding-agent';
 import { getKeybindings, hyperlink, visibleWidth } from '@earendil-works/pi-tui';
 import { basename } from 'node:path';
-import type { ComposerConfig, ItemName, ItemOptions, SlotEntry, StateName } from './config.js';
-import { computeTotals, getPr, getUsage, timeUntil, type Totals } from './data.js';
-import type { Piece } from './layout.js';
+import type { ComposerConfig, ItemName, ItemOptions, SlotEntry, StateName } from './config.ts';
+import { computeTotals, getPr, getUsage, timeUntil, type Totals } from './data.ts';
+import type { Piece } from './layout.ts';
 import {
   activeStates,
   contextColor,
-  contextLeft,
-  contextLimit,
+  type contextSnapshot,
   elapsed,
   isScrolledBack,
   resolveColor,
   type Runtime,
-} from './state.js';
-import { applyColor, sanitize, truncateCells } from './utils.js';
+} from './state.ts';
+import { applyColor, sanitize, truncateCells } from './utils.ts';
 
 export const DEFAULT_PRIORITY: Record<ItemName, number> = {
   working: 95,
@@ -54,15 +53,19 @@ const NERD: Partial<Record<ItemName, [string, string]>> = {
 };
 const UNICODE: Partial<Record<ItemName, string>> = { model: '◆', branch: '⎇' };
 
+// Like pi-tui's CURSOR_MARKER, these take no cells. Strip them before returning the rendered rows.
+export const SESSION_NAME_MARKER = '\x1b_pi-composer:session-name\x07';
+
 export interface ItemEnv {
   rt: Runtime;
   cfg: ComposerConfig;
   theme: Theme;
   states: StateName[];
+  context: ReturnType<typeof contextSnapshot>;
 }
 
 const paint = (env: ItemEnv, color: string | undefined, s: string) =>
-  color ? applyColor(env.theme, resolveColor(env.rt, color), s) : s;
+  color ? applyColor(env.theme, resolveColor(env.rt, color, env.context.left), s) : s;
 const dim = (env: ItemEnv, s: string) => paint(env, 'dim', s);
 
 export function formatTokens(n: number): string {
@@ -187,7 +190,11 @@ function body(name: string, o: ItemOptions, env: ItemEnv): Body | null {
     case 'label': {
       const text = sanitize(rt.labelOverride ?? rt.sessionName ?? '');
       if (!text) return null;
-      return { forms: [paint(env, o.color, text)], shrink: (w) => paint(env, o.color, truncateCells(text, w)) };
+      const label = (s: string) => {
+        const styled = paint(env, o.color, s);
+        return rt.labelOverride ? styled : SESSION_NAME_MARKER + styled + SESSION_NAME_MARKER;
+      };
+      return { forms: [label(text)], shrink: (w) => label(truncateCells(text, w)) };
     }
     case 'model': {
       const model = rt.ctx?.model;
@@ -227,17 +234,14 @@ function body(name: string, o: ItemOptions, env: ItemEnv): Body | null {
       };
     }
     case 'context': {
-      const left = contextLeft(rt) ?? 100;
+      const { left = 100, tokens, limit } = env.context;
       const color = contextColor(rt, left);
-      const usage = rt.ctx?.getContextUsage();
-      const tokens = usage?.tokens ?? 0;
       const label = o.label ?? 'ctx';
       const pct = `${left}%${label ? ` ${label}` : ''}`;
       const urgent = color === 'warning' || color === 'error';
       const pctPainted = urgent ? paint(env, color, pct) : paint(env, o.color, pct);
       const short = urgent ? paint(env, color, `${left}%`) : paint(env, o.color, `${left}%`);
       if (o.show === 'tokens') {
-        const limit = usage?.contextWindow ? contextLimit(rt, usage.contextWindow) : 0;
         const of = limit > 0 ? `/${formatTokens(limit)}` : '';
         return { forms: [paint(env, o.color, `${formatTokens(tokens)}${of}`), short] };
       }

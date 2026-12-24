@@ -5,13 +5,13 @@
  * call in here, which keeps every style testable without a live TUI.
  */
 
-import type { Theme } from '@earendil-works/pi-coding-agent';
-import { visibleWidth } from '@earendil-works/pi-tui';
-import { spinnerFrames, type ComposerConfig, type SlotEntry, type StateName } from './config.js';
-import { pieces, type ItemEnv } from './items.js';
-import { exact, fitRow, spread, type FitOptions, type Piece } from './layout.js';
-import { activeStates, resolveColor, stateLook, type Runtime } from './state.js';
-import { applyColor, mixRgb, plainText, resolveRgb, rgbColor, type Rgb } from './utils.js';
+import type { ContextUsage, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
+import { visibleWidth, type TuiMouseEvent } from '@earendil-works/pi-tui';
+import { spinnerFrames, type ComposerConfig, type SlotEntry, type StateName } from './config.ts';
+import { pieces, SESSION_NAME_MARKER, type ItemEnv } from './items.ts';
+import { exact, fitRow, spread, type FitOptions, type Piece } from './layout.ts';
+import { activeStates, contextSnapshot, resolveColor, stateLook, type Runtime } from './state.ts';
+import { applyColor, mixRgb, plainText, resolveRgb, rgbColor, type Rgb } from './utils.ts';
 
 const FRAMES = {
   rounded: { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│' },
@@ -23,10 +23,73 @@ export interface Ctx {
   cfg: ComposerConfig;
   rt: Runtime;
   theme: Theme;
+  sessionNames?: NameSpan[];
 }
 
-function env(c: Ctx, states = activeStates(c.rt)): ItemEnv {
-  return { rt: c.rt, cfg: c.cfg, theme: c.theme, states };
+interface NameSpan {
+  y: number;
+  start: number;
+  end: number;
+}
+
+/** Each component gets its own local coordinates, replaced on every render. */
+export function sessionNameClicks(ctxFor: () => Ctx, copy: () => void) {
+  const sessionNames: NameSpan[] = [];
+  return {
+    context(): Ctx {
+      sessionNames.length = 0;
+      return { ...ctxFor(), sessionNames };
+    },
+    handleMouse(event: TuiMouseEvent) {
+      if (event.type !== 'click' || event.button !== 'left') return;
+      if (!sessionNames.some(({ y, start, end }) => event.y === y && event.x >= start && event.x < end)) return;
+      copy();
+      return { handled: true };
+    },
+  };
+}
+
+/** Measure the name after fitting, alignment and truncation, not by searching for its text. */
+function finish(c: Ctx, lines: string[]): string[] {
+  return lines.map((line, y) => {
+    if (!line.includes(SESSION_NAME_MARKER)) return line;
+    const parts = line.split(SESSION_NAME_MARKER);
+    let x = 0;
+    for (let i = 1; i + 1 < parts.length; i += 2) {
+      const start = x + visibleWidth(parts[i - 1]!);
+      x = start + visibleWidth(parts[i]!);
+      c.sessionNames?.push({ y, start, end: x });
+    }
+    return parts.join('');
+  });
+}
+
+// Pi paints the three components synchronously in any order. A repeated row starts a new pass.
+type Row = 'editor' | 'footer' | 'above';
+const frames = new WeakMap<
+  Runtime,
+  {
+    ctx: Runtime['ctx'];
+    model: ExtensionContext['model'];
+    leaf: string | null | undefined;
+    rows: Set<Row>;
+    usage: ContextUsage | undefined;
+  }
+>();
+
+function env({ rt, cfg, theme }: Ctx, row: Row): ItemEnv {
+  const { ctx } = rt;
+  const model = ctx?.model;
+  const leaf = ctx?.sessionManager?.getLeafId?.();
+  let frame = frames.get(rt);
+  if (!frame || frame.ctx !== ctx || frame.model !== model || frame.leaf !== leaf || frame.rows.has(row)) {
+    frame = { ctx, model, leaf, rows: new Set(), usage: ctx?.getContextUsage() };
+    frames.set(rt, frame);
+    queueMicrotask(() => frames.delete(rt));
+  }
+  frame.rows.add(row);
+  const context = contextSnapshot(rt, frame.usage ?? null);
+  return { rt, cfg, theme, states: activeStates(rt, context), context };
 }
 
 function fitOpts(c: Ctx): FitOptions {
@@ -47,16 +110,19 @@ export function promptWidth(cfg: ComposerConfig): number {
   return Math.max(0, ...symbols.map((s) => visibleWidth(s)));
 }
 
-function promptGlyph(c: Ctx, states: StateName[], width: number): string {
+function promptGlyph(c: ItemEnv, width: number): string {
   if (width === 0) return '';
-  const look = stateLook(states, { symbol: c.cfg.prompt.symbol, color: c.cfg.prompt.color }, c.cfg.prompt.states);
+  const look = stateLook(c.states, { symbol: c.cfg.prompt.symbol, color: c.cfg.prompt.color }, c.cfg.prompt.states);
   const { frames, intervalMs } = spinnerFrames(c.cfg);
   const spinning = c.rt.busy && c.cfg.prompt.whenBusy === 'spinner' && frames.length > 0;
   const glyph = spinning
     ? frames[Math.floor((c.rt.now() - c.rt.busySince) / intervalMs) % frames.length]!
     : look.symbol;
   const color = spinning ? c.cfg.spinner.color : look.color;
-  return applyColor(c.theme, resolveColor(c.rt, color), glyph) + ' '.repeat(Math.max(0, width - visibleWidth(glyph)));
+  return (
+    applyColor(c.theme, resolveColor(c.rt, color, c.context.left), glyph) +
+    ' '.repeat(Math.max(0, width - visibleWidth(glyph)))
+  );
 }
 
 // ─── Border colour and busy effects ───────────────────────────────────────
@@ -84,17 +150,17 @@ interface Painter {
   run(s: string): string;
 }
 
-function painter(c: Ctx, states: StateName[]): Painter {
+function painter(c: ItemEnv): Painter {
   const { box } = c.cfg;
   const base = c.cfg.box.focusColor && c.rt.paneFocused ? c.cfg.box.focusColor : box.color;
-  const color = resolveColor(c.rt, stateLook(states, { color: base }, box.states).color ?? base);
+  const color = resolveColor(c.rt, stateLook(c.states, { color: base }, box.states).color ?? base, c.context.left);
   const plain = (s: string) => applyColor(c.theme, color, s);
   const busy = c.rt.busy && box.busyEffect !== 'off';
   const phase = (c.rt.now() % box.effectPeriodMs) / box.effectPeriodMs;
   if (!busy) return { border: plain, run: plain };
   if (box.busyEffect === 'pulse') {
     const from = resolveRgb(c.theme, color);
-    const to = resolveRgb(c.theme, resolveColor(c.rt, box.effectColor));
+    const to = resolveRgb(c.theme, resolveColor(c.rt, box.effectColor, c.context.left));
     const t = (1 - Math.cos(2 * Math.PI * phase)) / 2;
     const pulse = (s: string) =>
       from && to ? rgbColor(mixRgb(from, to, t), s) : applyColor(c.theme, box.effectColor, s);
@@ -180,10 +246,9 @@ export function renderEditor(c: Ctx, width: number, stock: string[]): string[] |
   if (g.contentWidth < 4) return null;
   const split = splitStock(stock);
   if (!split) return null;
-  const states = activeStates(c.rt);
-  const e = env(c, states);
+  const e = env(c, 'editor');
   const { box } = c.cfg;
-  const paint = painter(c, states);
+  const paint = painter(e);
   const pad = ' '.repeat(box.padX);
   const empty = (c.rt.editor?.getText() ?? '') === '' && !c.rt.preview;
   // /composer preview: show sample input for the typing and paste states.
@@ -211,8 +276,7 @@ export function renderEditor(c: Ctx, width: number, stock: string[]): string[] |
       }
     }
     const gap = ' '.repeat(Math.max(1, box.padX));
-    const symbol =
-      g.promptWidth > 0 ? (i === 0 ? promptGlyph(c, states, g.promptWidth) : ' '.repeat(g.promptWidth)) + gap : '';
+    const symbol = g.promptWidth > 0 ? (i === 0 ? promptGlyph(e, g.promptWidth) : ' '.repeat(g.promptWidth)) + gap : '';
     return pad + symbol + content;
   });
   const blank =
@@ -269,7 +333,7 @@ export function renderEditor(c: Ctx, width: number, stock: string[]): string[] |
   const gap = Array<string>(box.menuGap).fill('');
   const indent = ' '.repeat(box.menuIndent);
   const menu = split.menu.map((m) => exact(indent + m, width));
-  return [...lines.map((l) => exact(l, width)), ...gap, ...menu];
+  return finish(c, [...lines.map((l) => exact(l, width)), ...gap, ...menu]);
 }
 
 /** Drop trailing spaces, including ones sitting before trailing SGR codes. */
@@ -326,7 +390,7 @@ function slabRow(c: Ctx, line: string): string {
 // ─── Footer and the row above ─────────────────────────────────────────────
 
 export function renderFooter(c: Ctx, width: number): string[] {
-  const e = env(c);
+  const e = env(c, 'footer');
   let left = slot(c, e, c.cfg.slots.footerLeft);
   const right = slot(c, e, c.cfg.slots.footerRight);
   const toast = c.cfg.toasts && c.rt.toast && c.rt.toast.until > c.rt.now() ? c.rt.toast.text : undefined;
@@ -334,12 +398,12 @@ export function renderFooter(c: Ctx, width: number): string[] {
   if (!left.length && !right.length) return [];
   const f = fitRow(left, right, width - 2, fitOpts(c));
   if (f.width === 0) return [];
-  return [exact(` ${spread(f, width - 2)} `, width)];
+  return finish(c, [exact(` ${spread(f, width - 2)} `, width)]);
 }
 
 export function renderAbove(c: Ctx, width: number): string[] {
-  const list = slot(c, env(c), c.cfg.slots.above);
+  const list = slot(c, env(c, 'above'), c.cfg.slots.above);
   if (!list.length) return [];
   const f = fitRow(list, [], width - 1, fitOpts(c));
-  return f.width ? [exact(` ${f.left}`, width)] : [];
+  return f.width ? finish(c, [exact(` ${f.left}`, width)]) : [];
 }

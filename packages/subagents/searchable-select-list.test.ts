@@ -1,6 +1,6 @@
 import type { SelectListTheme } from '@earendil-works/pi-tui';
 import { describe, expect, it } from 'vitest';
-import { filterSelectItems, SearchableSelectList } from './searchable-select-list.js';
+import { filterSelectItems, SearchableSelectList } from './searchable-select-list.ts';
 
 const theme: SelectListTheme = {
   selectedPrefix: (text) => text,

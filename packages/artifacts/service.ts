@@ -1,12 +1,12 @@
 /** Tiny optional service provider over the existing artifact runtime. */
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { rmSync } from 'node:fs';
-import { ARTIFACTS_SERVICE, type ArtifactsAPI } from './contract.js';
-import { answerQuestion } from './feedback.js';
-import { savePreviousRevision } from './review.js';
-import { artifactUrl, notifyAnnotations, notifyReload, setFeedbackSender, type FeedbackSender } from './server.js';
-import { loadTemplates } from './render.js';
-import { artifactExists, isSafeSlug, openInBrowser, slugify, sourcePath, writeArtifact } from './utils.js';
+import { ARTIFACTS_SERVICE, type ArtifactsAPI } from './contract.ts';
+import { answerQuestion } from './feedback.ts';
+import { savePreviousRevision } from './review.ts';
+import { artifactUrl, notifyAnnotations, notifyReload, setFeedbackSender, type FeedbackSender } from './server.ts';
+import { loadTemplates } from './render.ts';
+import { artifactExists, isSafeSlug, openInBrowser, slugify, sourcePath, writeArtifact } from './utils.ts';
 
 export function provideArtifacts(events: Pick<ExtensionAPI['events'], 'on'>, fallback: FeedbackSender) {
   const cwd = process.cwd();

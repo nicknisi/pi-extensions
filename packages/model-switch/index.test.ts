@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { loadModelSwitchConfig, modelCycleConfigPath } from './config.js';
-import { SectionPicker } from './section-picker.js';
-import modelCycle from './index.js';
+import { loadModelSwitchConfig, modelCycleConfigPath } from './config.ts';
+import { SectionPicker } from './section-picker.ts';
+import modelCycle from './index.ts';
 
 const tempDirs: string[] = [];
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;

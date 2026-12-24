@@ -4,7 +4,7 @@ A fork of [`@juicesharp/rpiv-ask-user-question`](https://github.com/juicesharp/r
 
 ## Fork notes
 
-**AFK timeout.** Each `ask_user_question` call starts a 5-minute timer. The first key the dialog receives (including the collapse key) stops it for that call, so once you engage there's no time limit. An answer sent through the `rpiv:ask-user:answer` event also ends the wait. When the timer fires, the dialog closes and the model receives:
+**AFK timeout.** Each `ask_user_question` call starts a 5-minute timer. The first key the dialog receives (including the collapse key) stops it for that call, so once you engage there's no time limit. An answer sent through the `ask-user-question:answer` event also ends the wait. When the timer fires, the dialog closes and the model receives:
 
 > The user is away: nobody touched these questions for 5 minutes. Keep going rather than stopping to wait: pick your recommended option (or best judgment) for each question and proceed with the work, including design, direction, and scope choices on reversible work (local edits, tests, git commits/branches). State what you chose so the user can review or redirect when they return. Only pause on unrequested destructive, irreversible, or external actions (deleting data outside version control, messaging people, deploying/publishing, or spending money).
 
@@ -21,7 +21,7 @@ When two questionnaires are open at once (one inline, one as an overlay), the in
 - `@juicesharp/rpiv-i18n` stays an optional peer: if it's installed, the dialog is translated as upstream. Its specifier is held in a variable so the typecheck doesn't follow it, and the 3 upstream tests that switch locales were dropped.
 - Fixes for upstream bugs found in review: keys typed while the dialog is collapsed no longer edit a hidden typed answer; Undo can't bring another tab's note into the global note; moving past a blank multi-select question leaves it unanswered instead of answering "(no input)"; and `Ctrl+G` won't open the external editor for a dialog that an answer already closed. Regression tests are in `fork-fixes.test.ts`.
 - Translations need `@juicesharp/rpiv-i18n` resolvable from this package's folder (for a local-checkout install, install it in the checkout). A missing SDK is silent; one that is installed but fails to load prints a warning.
-- Code follows this repo's conventions (oxfmt, `.js` import specifiers, strict tsconfig with `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`). Behavior changes are marked with `Fork:` comments.
+- Code follows this repo's conventions (oxfmt, `.ts` import specifiers, strict tsconfig with `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`). Behavior changes are marked with `Fork:` comments.
 - Upstream's test helpers (`@juicesharp/rpiv-test-utils`, not on npm) are copied into `test-utils/`, minus their global `HOME` swap. Tests that write config use a temp `PI_CODING_AGENT_DIR` instead.
 
 **Upstream base:** [`juicesharp/rpiv-mono@1a4add9`](https://github.com/juicesharp/rpiv-mono/tree/1a4add9/packages/rpiv-ask-user-question) (package version 2.15.0 plus later commits on `main`). To port an upstream change, diff `packages/rpiv-ask-user-question` from that commit to the new one and apply it here by hand, then update this line.
@@ -85,7 +85,7 @@ Malformed JSON falls back to the defaults with a warning; an individual unusable
 
 ## Reference
 
-- [Tool schema](docs/tool-schema.md) — parameters, limits, reserved labels, validation errors, the result envelope, and the `rpiv:ask-user:prompt` event.
+- [Tool schema](docs/tool-schema.md) — parameters, limits, reserved labels, validation errors, the result envelope, and the `ask-user-question:prompt` event.
 - [Keyboard and layout](docs/keyboard.md) — every key, the rows the dialog appends, notes, collapse mode, and how previews and overflow adapt to terminal size.
 - [Configuration](docs/configuration.md) — file lookup, the `collapseKey` grammar, the `guidance.*` prompt overrides, and how invalid values are handled.
 - [Hosts and runtime behavior](docs/hosts.md) — terminal vs RPC vs non-interactive, what degrades in each, and the load-failure envelopes.

@@ -5,8 +5,8 @@ import * as path from 'node:path';
 import { ModelRegistry, ModelRuntime, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readRunArtifacts } from '@nicknisi/pi-shared';
-import subagents, { type SubagentsOptions } from './index.js';
-import { loadPatchState, patchDecisionKey } from './patch-staging.js';
+import subagents, { type SubagentsOptions } from './index.ts';
+import { loadPatchState, patchDecisionKey } from './patch-staging.ts';
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 interface Tool {

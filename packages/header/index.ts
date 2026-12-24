@@ -24,7 +24,7 @@
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
-import { formatDirectory } from '@nicknisi/pi-shared';
+import { formatDirectory } from '@nicknisi/pi-shared/tui-utils';
 import { join } from 'node:path';
 import {
   VERSION,
@@ -34,12 +34,12 @@ import {
   type Theme,
 } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth, visibleWidth, type Component } from '@earendil-works/pi-tui';
-import * as blinkDataLarge from './frames-blink-large.js';
-import * as blinkDataSmall from './frames-blink-small.js';
-import * as blinkData from './frames-blink.js';
-import * as waitingDataLarge from './frames-waiting-large.js';
-import * as waitingDataSmall from './frames-waiting-small.js';
-import * as waitingData from './frames-waiting.js';
+import * as blinkDataLarge from './frames-blink-large.ts';
+import * as blinkDataSmall from './frames-blink-small.ts';
+import * as blinkData from './frames-blink.ts';
+import * as waitingDataLarge from './frames-waiting-large.ts';
+import * as waitingDataSmall from './frames-waiting-small.ts';
+import * as waitingData from './frames-waiting.ts';
 
 const ANSI_RESET = '\x1b[0m';
 

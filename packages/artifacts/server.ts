@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-import { HOST } from './config.js';
+import { HOST } from './config.ts';
 import {
   annotationsPath,
   artifactDir,
@@ -17,11 +17,11 @@ import {
   listArtifacts,
   readArtifact,
   safeArtifactPath,
-} from './utils.js';
-import { loadTemplates } from './render.js';
-import { BAKED_RELOAD_SNIPPET } from './events.js';
-import { injectAnnotations, injectBridge, renderShell } from './annotate.js';
-import { renderRevisionComparison } from './review.js';
+} from './utils.ts';
+import { loadTemplates } from './render.ts';
+import { BAKED_RELOAD_SNIPPET } from './events.ts';
+import { injectAnnotations, injectBridge, renderShell } from './annotate.ts';
+import { renderRevisionComparison } from './review.ts';
 import {
   artifactText,
   CLIP_MAX_BYTES,
@@ -35,7 +35,7 @@ import {
   writeAnnotations,
   writeClip,
   type Annotation,
-} from './feedback.js';
+} from './feedback.ts';
 
 interface ServerState {
   port: number;

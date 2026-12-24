@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { listRecords, presenceOf, type Presence, type SessionRecord } from './registry.js';
+import { listRecords, presenceOf, type Presence, type SessionRecord } from './registry.ts';
 
 export type PresenceFilter = 'all' | 'online' | 'live' | 'stalled' | 'offline';
 

@@ -10,8 +10,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { Type } from 'typebox';
 import { describe, expect, it } from 'vitest';
-import type { SpawnOptions, SpawnResult, SpawnUsage, SubagentRuntime } from './subagents.js';
-import { runWorkflow, type WorkflowSpec } from './workflow.js';
+import type { SpawnOptions, SpawnResult, SpawnUsage, SubagentRuntime } from './subagents.ts';
+import { runWorkflow, type WorkflowSpec } from './workflow.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

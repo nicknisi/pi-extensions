@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Script } from 'node:vm';
-import { annotateSnippet, injectBridge, renderShell } from './annotate.js';
+import { annotateSnippet, injectBridge, renderShell } from './annotate.ts';
 
 const shell = renderShell({
   slug: 'test',

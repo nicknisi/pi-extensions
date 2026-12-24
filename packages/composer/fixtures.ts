@@ -5,9 +5,9 @@
 
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import type { TUI } from '@earendil-works/pi-tui';
-import type { ComposerConfig, StateName } from './config.js';
-import { geometry, renderAbove, renderEditor, renderFooter, type Ctx } from './render.js';
-import { createRuntime, type Runtime } from './state.js';
+import type { ComposerConfig, StateName } from './config.ts';
+import { geometry, renderAbove, renderEditor, renderFooter, type Ctx } from './render.ts';
+import { createRuntime, type Runtime } from './state.ts';
 
 /** Plain theme: no escapes, so widths are easy to read in failures. */
 export const plainTheme = {

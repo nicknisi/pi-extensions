@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import { isKeyRelease, isKeyRepeat, matchesKey, type OverlayHandle, type TUI } from '@earendil-works/pi-tui';
-import { startAfkTimer } from './afk-timeout.js';
-import { type OpenQuestionnaire, registerAnswerChannel } from './answer-channel.js';
+import { startAfkTimer } from './afk-timeout.ts';
+import { type OpenQuestionnaire, registerAnswerChannel } from './answer-channel.ts';
 import {
   COLLAPSE_KEY_OFF,
   formatKeySpecForDisplay,
@@ -10,13 +10,13 @@ import {
   resolveNotesKey,
   resolveTimeoutMessage,
   validateGuidanceFields,
-} from './config.js';
+} from './config.ts';
 import {
   ASK_USER_BLOCKED_EVENT,
   ASK_USER_PROMPT_EVENT,
   type AskUserBlockedEventPayload,
   type AskUserPromptEventPayload,
-} from './events.js';
+} from './events.ts';
 // Static import is fine — rpc-fallback pulls only types + the i18n bridge,
 // none of the ~560ms TUI render graph that QuestionnaireSession lazy-loads.
 import {
@@ -26,12 +26,12 @@ import {
   rowBudgetForHost,
   STACKED_OVERLAY_PRESENTATION,
   YIELD_TO_OVERLAY,
-} from './presentation.js';
-import { type DialogUI, hasDialogUI, runRpcQuestionnaire } from './rpc-fallback.js';
-import { displayLabel, t } from './state/i18n-bridge.js';
-import { sentinelsToAppend } from './state/row-intent.js';
-import { normalizeQuestionParams, prepareQuestionArguments } from './tool/normalize-params.js';
-import { buildQuestionnaireResponse, buildToolResult } from './tool/response-envelope.js';
+} from './presentation.ts';
+import { type DialogUI, hasDialogUI, runRpcQuestionnaire } from './rpc-fallback.ts';
+import { displayLabel, t } from './state/i18n-bridge.ts';
+import { sentinelsToAppend } from './state/row-intent.ts';
+import { normalizeQuestionParams, prepareQuestionArguments } from './tool/normalize-params.ts';
+import { buildQuestionnaireResponse, buildToolResult } from './tool/response-envelope.ts';
 import {
   MAX_OPTIONS,
   MAX_QUESTIONS,
@@ -41,10 +41,10 @@ import {
   type QuestionnaireResult,
   type QuestionParams,
   QuestionParamsSchema,
-} from './tool/types.js';
-import { validateQuestionnaire } from './tool/validate-questionnaire.js';
-import type { WrappingSelectItem } from './view/components/wrapping-select.js';
-import { renderAskCall, renderAskResult } from './view/transcript.js';
+} from './tool/types.ts';
+import { validateQuestionnaire } from './tool/validate-questionnaire.ts';
+import type { WrappingSelectItem } from './view/components/wrapping-select.ts';
+import { renderAskCall, renderAskResult } from './view/transcript.ts';
 
 function emitAskUserPromptEvent(pi: ExtensionAPI, params: QuestionParams, toolCallId: string): void {
   const payload: AskUserPromptEventPayload = {
@@ -137,9 +137,9 @@ function emitTerminalAttention(): void {
 /** Delay before the background session-graph pre-warm; mirrors rpiv-workflow's /wf prewarm. */
 export const PREWARM_DELAY_MS = 2000;
 
-type SessionModule = typeof import('./state/questionnaire-session.js');
+type SessionModule = typeof import('./state/questionnaire-session.ts');
 
-type SessionRef = { current: import('./state/questionnaire-session.js').QuestionnaireSession | null };
+type SessionRef = { current: import('./state/questionnaire-session.ts').QuestionnaireSession | null };
 type OverlayHandleRef = { current: OverlayHandle | undefined };
 type CustomOptions = NonNullable<Parameters<ExtensionContext['ui']['custom']>[1]>;
 
@@ -161,7 +161,7 @@ type SessionLoad =
 export async function loadQuestionnaireSession(): Promise<SessionLoad> {
   let mod: SessionModule;
   try {
-    mod = await import('./state/questionnaire-session.js');
+    mod = await import('./state/questionnaire-session.ts');
   } catch (e) {
     const cause = e instanceof Error ? e.message : String(e);
     return { ok: false, error: 'session_load_failed', message: `${ERROR_SESSION_LOAD_FAILED} (cause: ${cause})` };
@@ -246,9 +246,9 @@ function makeSessionFactory(config: {
   return (
     tui: TUI,
     theme: Theme,
-    keybindings: import('./state/questionnaire-session.js').QuestionnaireSessionConfig['keybindings'],
+    keybindings: import('./state/questionnaire-session.ts').QuestionnaireSessionConfig['keybindings'],
     done: (result: QuestionnaireResult) => void,
-  ): import('./state/questionnaire-session.js').QuestionnaireSessionComponent => {
+  ): import('./state/questionnaire-session.ts').QuestionnaireSessionComponent => {
     // The factory runs at mount time — the first point the TUI is reachable — so this is
     // where an inline mount notices an overlay already on screen and gives the slot up.
     if (!presentation.overlay && mustYieldInlineSlot(tui)) {
@@ -274,7 +274,7 @@ function makeSessionFactory(config: {
         try {
           const [{ SettingsManager }, { editWithExternalEditor }] = await Promise.all([
             import('@earendil-works/pi-coding-agent'),
-            import('./state/external-editor.js'),
+            import('./state/external-editor.ts'),
           ]);
           const editorCommand = SettingsManager.create(ctx.cwd, undefined, {
             projectTrusted: ctx.isProjectTrusted(),
@@ -308,7 +308,7 @@ function makeSessionFactory(config: {
 }
 
 /** Stand-in returned by a mount that resolved before mounting (Pi discards it unmounted). */
-const INERT_COMPONENT: import('./state/questionnaire-session.js').QuestionnaireSessionComponent = {
+const INERT_COMPONENT: import('./state/questionnaire-session.ts').QuestionnaireSessionComponent = {
   render: () => [],
   invalidate: () => {},
   handleInput: () => {},

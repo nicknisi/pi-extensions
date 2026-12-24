@@ -11,13 +11,21 @@
     "skipLibCheck": true,
     "noEmit": true,
     "verbatimModuleSyntax": true,
+    // Relative imports name the real `.ts` file: pi's loader (jiti) is slow to map
+    // `./x.js` to `x.ts`. The build rewrites them back to `.js` in `dist/`.
+    "rewriteRelativeImportExtensions": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     // Intra-repo imports resolve to source, not to emitted output. Without
     // this, `exports` pointing at ./dist/index.d.ts would make both the
     // typecheck and the build depend on a prior build of pi-shared.
     "paths": {
-      "@nicknisi/pi-shared": ["./packages/shared/index.ts"]
+      "@nicknisi/pi-shared": ["./packages/shared/index.ts"],
+      "@nicknisi/pi-shared/classifier": ["./packages/shared/classifier.ts"],
+      "@nicknisi/pi-shared/side-model": ["./packages/shared/side-model.ts"],
+      "@nicknisi/pi-shared/subagent-helpers": ["./packages/shared/subagent-helpers.ts"],
+      "@nicknisi/pi-shared/tools": ["./packages/shared/tools.ts"],
+      "@nicknisi/pi-shared/tui-utils": ["./packages/shared/tui-utils.ts"]
     }
   },
   "include": ["packages/**/*.ts"],

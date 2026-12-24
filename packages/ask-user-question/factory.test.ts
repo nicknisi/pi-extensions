@@ -1,8 +1,8 @@
 import { CURSOR_MARKER, getKeybindings } from '@earendil-works/pi-tui';
-import { createMockPi, useTempAgentDir } from './test-utils/index.js';
+import { createMockPi, useTempAgentDir } from './test-utils/index.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { registerAskUserQuestionTool } from './ask-user-question.js';
-import type { QuestionAnswer, QuestionnaireResult } from './tool/types.js';
+import { registerAskUserQuestionTool } from './ask-user-question.ts';
+import type { QuestionAnswer, QuestionnaireResult } from './tool/types.ts';
 
 /** Narrowed tool-result shape for test assertions. */
 interface ToolResult {

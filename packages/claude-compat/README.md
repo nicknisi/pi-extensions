@@ -57,7 +57,7 @@ When a registered skill's `SKILL.md` contains dynamic-command placeholders, the 
 
 ### Security boundary
 
-Commands run **only** for `SKILL.md` files pi registered as skills in the current session. The read path is normalized like pi's read tool (leading `@` stripped, `~` expanded, resolved against the project cwd) and both sides are compared by `realpath`, so symlinked aliases match. Reading any other `SKILL.md` — e.g. from a freshly cloned untrusted repo — never executes anything; the extension posts a `warning` notification (`Skipped !\`cmd\` expansion in unregistered …`) and passes the result through unchanged.
+Commands run **only** for `SKILL.md` files pi registered as skills in the current session. The read path is normalized like the active pi host's read tool (on Pi ≥ 1.11 leading `@` is kept literal and the written spelling is tried before macOS/plain-space fallbacks; on Pi < 1.11 leading `@` is stripped and Unicode spaces are normalized; `~` is expanded and resolved against the project cwd) and both sides are compared by `realpath`, so symlinked aliases match. Reading any other `SKILL.md` — e.g. from a freshly cloned untrusted repo — never executes anything; the extension posts a `warning` notification (`Skipped !\`cmd\` expansion in unregistered …`) and passes the result through unchanged.
 
 ### Placeholder syntax
 
@@ -107,5 +107,6 @@ An `info` notification (`Expanding dynamic commands in pr-summary…`) is shown 
 
 ## Dependencies
 
-- Peer: `@earendil-works/pi-coding-agent` — `pi.on(...)`, `pi.getCommands()`, `stripFrontmatter`, `ctx.ui.notify`, `ctx.cwd`, `ctx.signal`.
-- Node builtins only. No npm runtime dependencies.
+- Peer: `@earendil-works/pi-coding-agent` — `pi.on(...)`, `pi.getCommands()`, `stripFrontmatter`, `VERSION`, `ctx.ui.notify`, `ctx.cwd`, `ctx.signal`.
+- Workspace: `@nicknisi/pi-shared` (`@nicknisi/pi-shared/read-path`) for host-aware `resolvePiReadPath`.
+- Node built-ins otherwise (`node:child_process`, `node:fs`, `node:path`).

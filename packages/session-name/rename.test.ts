@@ -30,7 +30,7 @@ const user = (text: string) => ({ type: 'message', message: { role: 'user', cont
 async function harness(
   opts: { probability?: number; classifier?: boolean; available?: Array<{ provider: string; id: string }> } = {},
 ) {
-  const { default: extension } = await import('./index.js');
+  const { default: extension } = await import('./index.ts');
   const handlers = new Map<string, Handler>();
   const entries: SessionEntry[] = [];
   let name = '';

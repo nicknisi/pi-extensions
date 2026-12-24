@@ -22,6 +22,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { build as bundle } from 'rolldown';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const packagesDir = join(root, 'packages');
@@ -155,6 +156,16 @@ for (const name of names) {
   if (!build(name)) {
     failed.push(`${name}: compile failed`);
     continue;
+  }
+  if (name === 'composer') {
+    // Only the packed Pi manifest uses this entry. Keep the host's SDK and TUI singletons external.
+    const dist = join(packagesDir, name, 'dist');
+    await bundle({
+      input: join(dist, 'index.js'),
+      platform: 'node',
+      external: /^@earendil-works\//,
+      output: { file: join(dist, 'extension.js'), format: 'esm' },
+    });
   }
   for (const problem of verify(name)) failed.push(`${name}: ${problem}`);
 }

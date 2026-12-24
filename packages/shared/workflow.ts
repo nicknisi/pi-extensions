@@ -39,8 +39,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import type { TSchema } from 'typebox';
-import type { SpawnFailureKind, SpawnOptions, SpawnResult, SpawnUsage, SubagentRuntime } from './subagents.js';
-import { subagentsDir } from './subagents-dir.js';
+import type { SpawnFailureKind, SpawnOptions, SpawnResult, SpawnUsage, SubagentRuntime } from './subagents.ts';
+import { subagentsDir } from './subagents-dir.ts';
 
 const execFileAsync = promisify(execFile);
 

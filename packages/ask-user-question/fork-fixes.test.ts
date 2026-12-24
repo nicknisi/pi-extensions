@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ASK_USER_ANSWER_EVENT } from './events.js';
-import { askTool } from './test-utils/dialog.js';
-import { useTempAgentDir } from './test-utils/index.js';
+import { ASK_USER_ANSWER_EVENT } from './events.ts';
+import { askTool } from './test-utils/dialog.ts';
+import { useTempAgentDir } from './test-utils/index.ts';
 
 // Regression tests for upstream bugs fixed in this fork (CodeRabbit review of PR #238).
 const { editWithExternalEditor, editorModule } = vi.hoisted(() => {
@@ -10,7 +10,7 @@ const { editWithExternalEditor, editorModule } = vi.hoisted(() => {
   return { editWithExternalEditor: vi.fn(async () => 'edited in editor'), editorModule: { loaded, release } };
 });
 // The editor module finishes loading only when a test releases it, so a test can close the dialog first.
-vi.mock('./state/external-editor.js', async () => {
+vi.mock('./state/external-editor.ts', async () => {
   await editorModule.loaded;
   return { editWithExternalEditor };
 });
@@ -119,7 +119,7 @@ describe('fork fixes', () => {
     bus.emit(ASK_USER_ANSWER_EVENT, { toolCallId: 'tc', answers: [{ questionIndex: 0, optionIndexes: [1] }] });
     expect((await q.result).details).toMatchObject({ answers: [{ answer: 'Overlay' }] });
     editorModule.release();
-    await import('./state/external-editor.js'); // the pending load has finished
+    await import('./state/external-editor.ts'); // the pending load has finished
     await new Promise((resolve) => setImmediate(resolve)); // and so has the code after it
     expect(editWithExternalEditor).not.toHaveBeenCalled();
   });

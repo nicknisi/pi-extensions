@@ -1,4 +1,4 @@
-import type { QuestionParams } from './types.js';
+import type { QuestionParams } from './types.ts';
 
 /**
  * Normalize line terminators in one model-supplied text field (#192).
@@ -42,7 +42,7 @@ function normalizeStringFields<T extends object>(obj: T, keys: readonly (keyof T
  * BEFORE `validateQuestionnaire`, so the reserved-label and duplicate-label
  * guards compare the text the user will actually see (`"Other\r"` must not
  * slip past `reserved_label`), and so the TUI, the RPC dialog walker, the
- * envelope echo, and the `rpiv:ask-user:prompt` payload all carry the same
+ * envelope echo, and the `ask-user-question:prompt` payload all carry the same
  * clean text. Pure: the input object is never mutated.
  */
 export function normalizeQuestionParams(params: QuestionParams): QuestionParams {

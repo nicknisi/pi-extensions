@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import extension from './index.js';
+import extension, { resolveTargetPath } from './index.ts';
 
 const ok = { stdout: '', stderr: '', code: 0, killed: false, truncated: false };
 let cwd: string;
@@ -51,6 +51,20 @@ describe('CLI safety', () => {
     expect(args).toContain('--pattern=--update-all; $(touch nope)');
     expect(args).not.toContain('--update-all');
     expect(args.slice(-2)).toEqual(['--', file]);
+  });
+  it('keeps leading @ paths literal for search and rewrite', async () => {
+    const scopedDir = join(cwd, '@types');
+    const scopedFile = join(scopedDir, 'global.d.ts');
+    await mkdir(scopedDir, { recursive: true });
+    await writeFile(scopedFile, 'console.log("hi");\n');
+    const { call, exec } = setup();
+    await call('ast_search', { pattern: 'console.log($MSG)', path: '@types/global.d.ts' });
+    expect(exec.mock.calls[1]![1].slice(-2)).toEqual(['--', scopedFile]);
+    await call('ast_rewrite', { ...rewrite, path: '@types/global.d.ts' });
+    expect(exec.mock.calls[2]![1].slice(-2)).toEqual(['--', scopedFile]);
+    // Legacy Pi < 1.11 hosts still strip leading `@` in built-in file tools.
+    expect(resolveTargetPath('@types/global.d.ts', cwd, '1.11.0')).toBe(scopedFile);
+    expect(resolveTargetPath('@src/main.ts', cwd, '1.8.0')).toBe(join(cwd, 'src/main.ts'));
   });
   it('applies only explicit false and passes abort and timeout to both calls', async () => {
     const { call, exec } = setup();

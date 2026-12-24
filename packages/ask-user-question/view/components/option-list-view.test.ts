@@ -1,9 +1,9 @@
 import type { Theme } from '@earendil-works/pi-coding-agent';
 import { CURSOR_MARKER } from '@earendil-works/pi-tui';
-import { makeTheme } from '../../test-utils/index.js';
+import { makeTheme } from '../../test-utils/index.ts';
 import { describe, expect, it } from 'vitest';
-import { MAX_VISIBLE_OPTIONS, OptionListView, type OptionListViewProps } from './option-list-view.js';
-import type { WrappingSelectItem } from './wrapping-select.js';
+import { MAX_VISIBLE_OPTIONS, OptionListView, type OptionListViewProps } from './option-list-view.ts';
+import type { WrappingSelectItem } from './wrapping-select.ts';
 
 const baseTheme = makeTheme() as unknown as Theme;
 const selectTheme = {

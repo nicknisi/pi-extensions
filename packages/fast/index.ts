@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { childExtensions } from '@nicknisi/pi-shared';
-import { loadFastConfig, type FastConfig } from './config.js';
+import { childExtensions } from '@nicknisi/pi-shared/subagent-helpers';
+import { loadFastConfig, type FastConfig } from './config.ts';
 import {
   ANTHROPIC_FAST_SPEED,
   describeFastMode,
@@ -16,7 +16,7 @@ import {
   withFastCost,
   type FastProvider,
   type FastState,
-} from './fast.js';
+} from './fast.ts';
 
 const EXTENSION_ID = 'fast';
 

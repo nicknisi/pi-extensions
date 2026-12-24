@@ -15,8 +15,8 @@ import {
   type TUI,
 } from '@earendil-works/pi-tui';
 import { sanitizeTerminalLabel } from '@nicknisi/pi-shared';
-import type { AgentState } from './engine.js';
-import { agentCounts, formatRunLine, runUsage, type WorkflowRun, type WorkflowRuns } from './runs.js';
+import type { AgentState } from './engine.ts';
+import { agentCounts, formatRunLine, runUsage, type WorkflowRun, type WorkflowRuns } from './runs.ts';
 
 const NO_PHASE = '(no phase)';
 const FILTERS = ['all', 'running', 'done', 'failed'] as const;

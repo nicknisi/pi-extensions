@@ -9,7 +9,7 @@ import {
   mapLimit,
   recordPatchDecision,
   selectPendingPatches,
-} from './patch-staging.js';
+} from './patch-staging.ts';
 
 function artifact(runId: string, repoRoot?: string): RunArtifact {
   return {
