@@ -1,5 +1,11 @@
 # @nicknisi/pi-subagents
 
+## 0.10.5
+
+### Patch Changes
+
+- cd4930e: Register `relay` with `exposure: "deferred"` so it loads on demand via `tool_search`, and trim redundant global `promptGuidelines` across `relay`, `artifacts`, `ask_user_question`, and `dispatch` (keeping parameter details on tool descriptions and schemas).
+
 ## 0.10.4
 
 ### Patch Changes

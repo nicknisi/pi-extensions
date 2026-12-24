@@ -1,5 +1,11 @@
 # @nicknisi/pi-artifacts
 
+## 1.8.4
+
+### Patch Changes
+
+- cd4930e: Register `relay` with `exposure: "deferred"` so it loads on demand via `tool_search`, and trim redundant global `promptGuidelines` across `relay`, `artifacts`, `ask_user_question`, and `dispatch` (keeping parameter details on tool descriptions and schemas).
+
 ## 1.8.3
 
 ### Patch Changes
