@@ -1,5 +1,15 @@
 # @nicknisi/pi-heads-up
 
+## 0.4.4
+
+### Patch Changes
+
+- 33c39b3: Load faster in pi: relative imports now name the real `.ts` files, so pi's extension loader no longer probes about 150 missing paths for each import. The compiled `dist/` output still uses `.js`.
+- Updated dependencies [37fab68]
+- Updated dependencies [75eec04]
+- Updated dependencies [33c39b3]
+  - @nicknisi/pi-shared@0.18.0
+
 ## 0.4.3
 
 ### Patch Changes
