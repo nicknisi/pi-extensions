@@ -19,6 +19,7 @@ import * as path from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { Box, Text } from '@earendil-works/pi-tui';
+import { declareUnlessSearchable } from '@nicknisi/pi-shared/tools';
 import { Type } from 'typebox';
 import { discoverRelaySessions } from './discovery.ts';
 import { resolveReplyTarget, resolveSessionTarget } from './routing.ts';
@@ -608,6 +609,13 @@ export default function relay(pi: ExtensionAPI) {
   }
 
   pi.on('session_start', async (_event, ctx: ExtensionContext) => {
+    if (
+      typeof pi.getActiveTools === 'function' &&
+      typeof pi.getAllTools === 'function' &&
+      typeof pi.setActiveTools === 'function'
+    ) {
+      declareUnlessSearchable(pi, ['relay']);
+    }
     if (pendingPresence) await pendingPresence;
     pendingPresence = undefined;
     retryPresence = false;
