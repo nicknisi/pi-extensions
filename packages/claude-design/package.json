@@ -1,6 +1,6 @@
 {
   "name": "@nicknisi/pi-claude-design",
-  "version": "0.1.5",
+  "version": "1.0.0",
   "description": "Retired: standalone Claude Design and its MCP server closed on December 14, 2026",
   "keywords": [
     "pi",
