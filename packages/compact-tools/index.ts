@@ -4,7 +4,14 @@ import {
   type Theme,
   type ToolRenderers,
 } from '@earendil-works/pi-coding-agent';
-import { Box, stripTerminalSequences, Text, truncateToWidth, type Component } from '@earendil-works/pi-tui';
+import {
+  Box,
+  stripTerminalSequences,
+  Text,
+  truncateToWidth,
+  visibleWidth,
+  type Component,
+} from '@earendil-works/pi-tui';
 import { sanitizeTerminalLabel } from '@nicknisi/pi-shared/tui-utils';
 
 type ToolRenderContext = Parameters<NonNullable<ToolRenderers['renderCall']>>[2];
@@ -51,6 +58,20 @@ function textOf(result: AgentToolResult<unknown>, limit = Infinity): string[] {
     .split('\n')
     .map((line) => sanitizeTerminalLabel(line.replaceAll('\t', ' ')).trim())
     .filter(Boolean);
+}
+
+function isTruncated(result: AgentToolResult<unknown>): boolean {
+  if (!result.details || typeof result.details !== 'object') return false;
+  const { truncation, fullOutputPath, fullOutputError } = result.details as {
+    truncation?: { truncated?: unknown };
+    fullOutputPath?: unknown;
+    fullOutputError?: unknown;
+  };
+  return (
+    truncation?.truncated === true ||
+    (typeof fullOutputPath === 'string' && fullOutputPath.length > 0) ||
+    (typeof fullOutputError === 'string' && fullOutputError.length > 0)
+  );
 }
 
 /**
@@ -198,9 +219,13 @@ function compactRenderers(toolName: string, base: ToolRenderers | undefined): To
           const images = result.content.filter((part) => part.type === 'image').length;
           if (images) preview += ` [${images} image${images === 1 ? '' : 's'}]`;
           if (context.isError) preview = `Error: ${preview}`;
+          const badge = isTruncated(result) ? ' [truncated]' : '';
           const key = context.keyText('app.tools.expand');
           const hint = key ? ` [${key}]` : '';
-          return theme.fg(color, truncateToWidth(`  ${preview}`, Math.max(0, width - hint.length)) + hint);
+          const suffixWidth = visibleWidth(badge) + visibleWidth(hint);
+          const body = stripTerminalSequences(truncateToWidth(`  ${preview}`, Math.max(0, width - suffixWidth), '…'));
+          if (!badge) return theme.fg(color, body + hint);
+          return theme.fg(color, body) + theme.fg('warning', badge) + (hint ? theme.fg(color, hint) : '');
         },
         paint(theme, context),
         context.outputPad,

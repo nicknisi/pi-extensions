@@ -222,6 +222,84 @@ it('previews long bash output instead of the truncation hint', () => {
   expect(preview).not.toContain('earlier lines');
 });
 
+it('marks truncated bash results in the collapsed line while keeping native expanded details', () => {
+  const truncatedResult = {
+    content: [
+      {
+        type: 'text',
+        text: `${Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join('\n')}\n\n[Showing lines 501-2500 of 2500. Full output: /tmp/pi-bash-test.log]`,
+      },
+    ],
+    details: {
+      truncation: {
+        content: 'line 12',
+        truncated: true,
+        truncatedBy: 'lines',
+        totalLines: 2500,
+        totalBytes: 80_000,
+        outputLines: 2000,
+        outputBytes: 40_000,
+        lastLinePartial: false,
+        firstLineExceedsLimit: false,
+        maxLines: 2000,
+        maxBytes: 51_200,
+      },
+      fullOutputPath: '/tmp/pi-bash-test.log',
+    },
+    isError: false,
+  };
+  const native = row('bash', createBashToolDefinition(process.cwd()));
+  native.updateResult(truncatedResult);
+  native.setExpanded(true);
+  const expanded = native.render(80);
+
+  install();
+  const component = row('bash', createBashToolDefinition(process.cwd()));
+  component.updateResult(truncatedResult);
+  expect(plain(component)).toHaveLength(3);
+  expect(plain(component)[2]).toMatch(/^ {3}line \d+ … \[truncated\] \[ctrl\+o\]$/);
+  expect(plain(component)[2]).not.toContain('earlier lines');
+  component.setExpanded(true);
+  expect(component.render(80)).toEqual(expanded);
+  expect(plain(component).join('\n')).toContain('Full output: /tmp/pi-bash-test.log');
+  component.setExpanded(false);
+
+  // Long truncated lines keep the [truncated] badge pinned and keep the row background unbroken.
+  const longTruncated = {
+    content: [{ type: 'text', text: `${'x'.repeat(120)}\nsecond` }],
+    details: { truncation: { truncated: true } },
+    isError: false,
+  };
+  component.updateResult(longTruncated);
+  expect(plain(component)[2]).toMatch(/^ {3}x+… \[truncated\] \[ctrl\+o\]$/);
+  expect(component.render(80)[2]).not.toContain('\x1b[0m');
+  for (const width of [0, 1, 2, 5, 12, 40, 80]) {
+    expect(component.render(width)).toHaveLength(3);
+    expect(component.render(width).every((line) => visibleWidth(line) <= width)).toBe(true);
+  }
+
+  // Streaming truncation and fullOutputError also show the badge; truncated: false does not.
+  component.updateResult(longTruncated, true);
+  expect(plain(component)[2]).toContain('[truncated]');
+  component.updateResult({
+    content: [{ type: 'text', text: 'out' }],
+    details: { fullOutputError: 'ENOSPC' },
+    isError: false,
+  });
+  expect(plain(component)[2]).toContain('[truncated]');
+  component.updateResult({
+    content: [{ type: 'text', text: 'out' }],
+    details: { truncation: { truncated: false } },
+    isError: false,
+  });
+  expect(plain(component)[2]).toBe('   out [ctrl+o]');
+
+  // Still works when the expand keybinding is unset.
+  setKeybindings(new KeybindingsManager({ 'app.tools.expand': { defaultKeys: [] } }));
+  component.updateResult(longTruncated);
+  expect(plain(component)[2]).toMatch(/^ {3}x+… \[truncated\]$/);
+});
+
 it('indents collapsed rows by outputPad like the expanded shell', () => {
   install();
   const component = row('custom');
