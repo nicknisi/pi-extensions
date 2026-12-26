@@ -27,17 +27,18 @@ Restart Pi or run `/reload` after installation.
 
 ## Behavior
 
-| Action or state               | Display                                                                             |
-| ----------------------------- | ----------------------------------------------------------------------------------- |
-| Before a result arrives       | One line using the tool's normal human-readable header                              |
-| Streaming or completed result | Header plus one readable preview line                                               |
-| Multiline output              | An ellipsis after the preview                                                       |
-| Success                       | Both lines use Pi's green `toolSuccessBg` background                                |
-| Running                       | Both lines use Pi's `toolPendingBg` background                                      |
-| Error                         | Both lines use Pi's red `toolErrorBg` background, with an explicit `Error:` preview |
-| Images                        | An image count in the preview; pi still draws inline images below the row           |
-| Ctrl+O                        | Pi's existing expand/collapse toggle for all tools                                  |
-| Fullscreen left click         | Expand one collapsed tool. Click its original header or result to collapse it again |
+| Action or state               | Display                                                                              |
+| ----------------------------- | ------------------------------------------------------------------------------------ |
+| Before a result arrives       | One line using the tool's normal human-readable header                               |
+| Streaming or completed result | Header plus one readable preview line                                                |
+| Multiline output              | An ellipsis after the preview                                                        |
+| Truncated tool output         | A `[truncated]` badge before the expand hint; expand for limits and full-output path |
+| Success                       | Both lines use Pi's green `toolSuccessBg` background                                 |
+| Running                       | Both lines use Pi's `toolPendingBg` background                                       |
+| Error                         | Both lines use Pi's red `toolErrorBg` background, with an explicit `Error:` preview  |
+| Images                        | An image count in the preview; pi still draws inline images below the row            |
+| Ctrl+O                        | Pi's existing expand/collapse toggle for all tools                                   |
+| Fullscreen left click         | Expand one collapsed tool. Click its original header or result to collapse it again  |
 
 There is one blank separator before each tool. Long lines truncate to the terminal width rather than wrapping. Built-in, extension, MCP, dynamically registered, and restored tool rows all use the same compact display. Headers reuse the tool's existing renderer, such as `read src/index.ts` or `$ pnpm test`. Tools without a custom header show their name and a path, command, query, action, or URL when available. The fallback never dumps JSON arguments or file contents.
 

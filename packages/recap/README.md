@@ -26,7 +26,7 @@ The prompt asks for five short lines: the goal, latest change, verification, any
 
 The transcript includes user and assistant text and tool names with up to 200 characters of arguments. Results are paired by call ID and tool name within the same turn. A missing result is only an attempt. A matched result says whether the tool returned or reported an error, not whether the task succeeded. For bash, recap also includes a recorded exit code when available and up to three numeric passed/failed/skipped mentions from the last 1,024 characters of the final text block. These are hints, not test verdicts. It doesn't copy raw tool results, but the existing conversation and arguments may themselves contain sensitive text.
 
-The dimmed `Recap · <time> · session only` card shows up to five non-empty content rows, truncating long lines to terminal width. Expand the transcript to read the full Markdown summary. The extension stores only the summary and its timestamp via `pi.appendEntry`.
+The dimmed `Recap · <time> · session only` card shows up to five non-empty summary lines, truncating long lines to terminal width by default (or wrapping them when `wrap: true` is set in `recap.json`). Expand the transcript to read the full Markdown summary. The extension stores only the summary and its timestamp via `pi.appendEntry`.
 
 ## Usage
 
@@ -38,12 +38,13 @@ The dimmed `Recap · <time> · session only` card shows up to five non-empty con
 
 ## Configuration
 
-Config file: `~/.pi/agent/configs/recap.json` (created on first `/recap-idle` write; read on every tick and every generation).
+Config file: `~/.pi/agent/configs/recap.json` (created on first `/recap-idle` write; read on every tick, generation, and card render).
 
 ```json
 {
   "idleMinutes": 3,
-  "model": { "provider": "anthropic", "id": "claude-haiku-4-5" }
+  "model": { "provider": "anthropic", "id": "claude-haiku-4-5" },
+  "wrap": false
 }
 ```
 
@@ -51,6 +52,7 @@ Config file: `~/.pi/agent/configs/recap.json` (created on first `/recap-idle` wr
 | ------------- | ---------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `idleMinutes` | number                             | `3`                         | Minutes of inactivity before an auto-recap fires. Set via `/recap-idle`.                                     |
 | `model`       | `{ provider: string; id: string }` | session model (`ctx.model`) | Optional override. If omitted or unavailable with working credentials, recap uses the current session model. |
+| `wrap`        | boolean                            | `false`                     | When `true`, wraps long lines in the collapsed card instead of truncating them at terminal width.            |
 
 Selection uses `selectSideModel` from `@nicknisi/pi-shared` and the provider's available chat models; lookup failures also fall back to the current session model. Model IDs may contain slashes. Each recap re-evaluates selection. If the selected model is found but the request fails (e.g. a deprecated model returning 410, an outage, or quota), it retries once on the current session model via `withSessionFallback`. For idle contexts without `ctx.model`, recap remembers the latest model only within this extension/session, including `model_select` changes while idle. Shutdown clears it; no model from another session is reused. With neither model available, recap warns and skips generation.
 
@@ -61,7 +63,7 @@ No environment variables are read.
 - `TICK_MS = 30_000` — idle check interval
 - `MIN_BRANCH_LEN = 4` — minimum message entries before auto-firing
 - `MAX_TOOL_ARGS_CHARS = 200` — per-tool-call args cap in the transcript
-- `MAX_CARD_LINES = 5` — rendered summary line cap (collapsed view only)
+- `MAX_CARD_LINES = 5` — rendered summary line cap (collapsed view only; each line wraps across rows when `wrap: true`)
 - Summarization call runs via `ctx.modelRegistry.streamSimple` with provider-neutral `reasoning: "low"`, `cacheRetention: "none"`
 
 ## Dependencies
@@ -70,7 +72,7 @@ Peer deps (all `@earendil-works/*`, provided by the pi host):
 
 - `@earendil-works/pi-ai` — `uuidv7` (session id for the completion call)
 - `@earendil-works/pi-coding-agent` — `ExtensionAPI`, `getMarkdownTheme`; uses `pi.registerCommand`, `pi.registerEntryRenderer`, `pi.appendEntry`, `pi.on`, `buildSessionContext`, `convertToLlm`, `ctx.sessionManager.getBranch`, `ctx.modelRegistry.streamSimple`, `ctx.isIdle`, `ctx.ui.notify`
-- `@earendil-works/pi-tui` — `Box`, `TruncatedText`, `Markdown` for the card renderer
+- `@earendil-works/pi-tui` — `Box`, `Text`, `TruncatedText`, `Markdown` for the card renderer
 
 Workspace dependency: `@nicknisi/pi-shared` for optional side-model selection. Hosts without `getAvailableOfType()` use `find()` plus `getApiKeyAndHeaders()`.
 

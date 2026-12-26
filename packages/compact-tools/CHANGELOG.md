@@ -1,5 +1,11 @@
 # @nicknisi/pi-compact-tools
 
+## 0.3.12
+
+### Patch Changes
+
+- 13135c8: Show a `[truncated]` badge before the expand hint on collapsed tool results when Pi truncates output or spills full output to a file, keeping the two-line layout while preserving full truncation details on expansion.
+
 ## 0.3.11
 
 ### Patch Changes
