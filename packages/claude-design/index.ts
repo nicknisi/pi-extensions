@@ -1,67 +1,36 @@
-import { spawn } from 'node:child_process';
+/**
+ * Retired. Anthropic closed standalone Claude Design (claude.ai/design) and its
+ * MCP server (api.anthropic.com/v1/design/mcp) on December 14, 2026.
+ *
+ * This stub warns once per session and keeps /design-logout so existing installs
+ * keep loading cleanly and can delete stored credentials before uninstalling.
+ */
+import { rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
-import { completeLogin, logout, startLogin, statusText } from './auth.ts';
+const RETIREMENT_NOTICE =
+  '@nicknisi/pi-claude-design is retired: standalone Claude Design and its MCP server closed on December 14, 2026. Run /design-logout to delete stored credentials, remove the claude-design entry from mcp.json, and uninstall this package.';
 
-function openBrowser(url: string): void {
-  const [cmd, args]: [string, string[]] =
-    process.platform === 'darwin'
-      ? ['open', [url]]
-      : process.platform === 'win32'
-        ? ['rundll32', ['url.dll,FileProtocolHandler', url]] // avoids cmd.exe splitting the URL on '&'
-        : ['xdg-open', [url]];
-  try {
-    // A missing opener emits 'error' asynchronously; without a listener it would crash pi.
-    spawn(cmd, args, { detached: true, stdio: 'ignore' })
-      .on('error', () => {})
-      .unref();
-  } catch {
-    // The URL is also shown via notify, so the user can open it manually.
-  }
+function credentialsPath(): string {
+  return (
+    process.env['PI_CLAUDE_DESIGN_CREDENTIALS'] || join(homedir(), '.config', 'pi-claude-design', 'credentials.json')
+  );
 }
 
 export default function claudeDesignExtension(pi: ExtensionAPI) {
-  pi.registerCommand('design-login', {
-    description: 'Authorize Claude Design MCP access (opens browser, paste CODE#STATE back)',
-    handler: async (_args, ctx) => {
-      const start = startLogin();
-      ctx.ui.notify(`Open this URL to authorize Claude Design access:\n${start.url}`, 'info');
-      openBrowser(start.url);
-      const pasted = await ctx.ui.input(
-        'Approve Claude Design access in the browser, then paste the CODE#STATE value:',
-        'CODE#STATE',
-        // A login, not a question: terminals with program status (OSC 7501, pi 1.6.1+) show it as one.
-        { blockedKind: 'auth' },
-      );
-      if (!pasted?.trim()) {
-        ctx.ui.notify('Login cancelled', 'warning');
-        return;
-      }
-      try {
-        await completeLogin(start, pasted);
-        ctx.ui.notify(
-          'Claude Design authorized — the claude-design MCP server will pick it up on next connect',
-          'info',
-        );
-      } catch (error) {
-        ctx.ui.notify(`Login failed: ${error instanceof Error ? error.message : String(error)}`, 'error');
-      }
-    },
-  });
-
-  pi.registerCommand('design-status', {
-    description: 'Show Claude Design credential status',
-    handler: async (_args, ctx) => {
-      ctx.ui.notify(await statusText(), 'info');
-    },
+  pi.on('session_start', async (_event, ctx) => {
+    if (ctx.hasUI) ctx.ui.notify(RETIREMENT_NOTICE, 'warning');
   });
 
   pi.registerCommand('design-logout', {
-    description: 'Delete stored Claude Design credentials',
+    description: 'Delete stored Claude Design credentials (package is retired)',
     handler: async (_args, ctx) => {
-      await logout();
-      ctx.ui.notify('Claude Design credentials removed', 'info');
+      const path = credentialsPath();
+      await rm(path, { force: true });
+      if (ctx.hasUI) ctx.ui.notify(`Removed ${path}`, 'info');
     },
   });
 }
