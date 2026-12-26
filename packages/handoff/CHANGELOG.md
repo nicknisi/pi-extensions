@@ -1,5 +1,11 @@
 # @nicknisi/pi-handoff
 
+## 0.2.3
+
+### Patch Changes
+
+- 1ffca5a: Send a routing `sessionId` on the one-off `/handoff` model call, with prompt caching disabled. Providers that require session routing, such as OpenCode Go, no longer reject the request with `400 MissingSessionID`.
+
 ## 0.2.2
 
 ### Patch Changes
