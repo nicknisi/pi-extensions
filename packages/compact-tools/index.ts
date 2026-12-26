@@ -74,6 +74,31 @@ function isTruncated(result: AgentToolResult<unknown>): boolean {
   );
 }
 
+function fitCollapsedResult(
+  rawPreview: string,
+  truncated: boolean,
+  hint: string,
+  width: number,
+): { body: string; badge: string; hint: string } {
+  if (width <= 0) return { body: '', badge: '', hint: '' };
+  const hintWidth = visibleWidth(hint);
+  const fittedHint = hintWidth <= width ? hint : '';
+  const availAfterHint = width - (fittedHint ? hintWidth : 0);
+  const minPreview = Math.min(visibleWidth(rawPreview), 5);
+  let badge = '';
+  if (truncated) {
+    for (const candidate of [' [truncated]', ' [trunc]']) {
+      if (availAfterHint - visibleWidth(candidate) >= minPreview) {
+        badge = candidate;
+        break;
+      }
+    }
+  }
+  const bodyWidth = Math.max(0, availAfterHint - visibleWidth(badge));
+  const body = stripTerminalSequences(truncateToWidth(rawPreview, bodyWidth, '…'));
+  return { body, badge, hint: fittedHint };
+}
+
 /**
  * One painted, width-filling line computed at render time, indented by outputPad like pi's default shell.
  * Pi rebuilds this component whenever the row's inputs change, so the line is cached per width.
@@ -90,10 +115,15 @@ class Line implements Component {
   render(width: number): string[] {
     if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
     const pad = Math.max(0, this.pad);
+    const leftPad = Math.min(pad, Math.max(0, width));
     const inner = Math.max(0, width - pad * 2);
-    const text = ' '.repeat(pad) + truncateToWidth(this.line(inner), inner, '…');
+    const content = inner > 0 ? this.line(inner) : '';
+    const clipped =
+      visibleWidth(content) <= inner ? content : stripTerminalSequences(truncateToWidth(content, inner, '…'));
+    const text = ' '.repeat(leftPad) + clipped;
+    const padded = text + ' '.repeat(Math.max(0, width - visibleWidth(text)));
     this.cachedWidth = width;
-    this.cachedLines = [this.paint(truncateToWidth(text, width, '…', true))];
+    this.cachedLines = [width > 0 ? this.paint(padded) : ''];
     return this.cachedLines;
   }
   invalidate(): void {
@@ -171,7 +201,8 @@ function compactRenderers(toolName: string, base: ToolRenderers | undefined): To
         component,
         (width) => {
           const title = renderedLines(component, width - 2).find((line) => /[\p{L}\p{N}]/u.test(line));
-          return theme.fg('toolTitle', `▸ ${title ?? argsTitle(toolName, args)}`);
+          const text = stripTerminalSequences(truncateToWidth(`▸ ${title ?? argsTitle(toolName, args)}`, width, '…'));
+          return theme.fg('toolTitle', text);
         },
         paint(theme, context),
         context.outputPad,
@@ -219,11 +250,13 @@ function compactRenderers(toolName: string, base: ToolRenderers | undefined): To
           const images = result.content.filter((part) => part.type === 'image').length;
           if (images) preview += ` [${images} image${images === 1 ? '' : 's'}]`;
           if (context.isError) preview = `Error: ${preview}`;
-          const badge = isTruncated(result) ? ' [truncated]' : '';
           const key = context.keyText('app.tools.expand');
-          const hint = key ? ` [${key}]` : '';
-          const suffixWidth = visibleWidth(badge) + visibleWidth(hint);
-          const body = stripTerminalSequences(truncateToWidth(`  ${preview}`, Math.max(0, width - suffixWidth), '…'));
+          const { body, badge, hint } = fitCollapsedResult(
+            `  ${preview}`,
+            isTruncated(result),
+            key ? ` [${key}]` : '',
+            width,
+          );
           if (!badge) return theme.fg(color, body + hint);
           return theme.fg(color, body) + theme.fg('warning', badge) + (hint ? theme.fg(color, hint) : '');
         },

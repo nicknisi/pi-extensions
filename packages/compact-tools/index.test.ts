@@ -272,10 +272,27 @@ it('marks truncated bash results in the collapsed line while keeping native expa
   };
   component.updateResult(longTruncated);
   expect(plain(component)[2]).toMatch(/^ {3}x+… \[truncated\] \[ctrl\+o\]$/);
-  expect(component.render(80)[2]).not.toContain('\x1b[0m');
-  for (const width of [0, 1, 2, 5, 12, 40, 80]) {
-    expect(component.render(width)).toHaveLength(3);
-    expect(component.render(width).every((line) => visibleWidth(line) <= width)).toBe(true);
+  for (const width of [0, 1, 2, 5, 8, 12, 20, 24, 28, 40, 80]) {
+    const rendered = component.render(width);
+    expect(rendered).toHaveLength(3);
+    expect(rendered.every((line) => visibleWidth(line) <= width)).toBe(true);
+    expect(rendered.slice(1).every((line) => !line.includes('\x1b[0m'))).toBe(true);
+  }
+
+  // Narrow rows preserve preview text and the complete expand hint, shortening or dropping the badge as needed.
+  const shortTruncated = {
+    content: [{ type: 'text', text: 'out' }],
+    details: { truncation: { truncated: true } },
+    isError: false,
+  };
+  component.updateResult(shortTruncated);
+  expect(plain(component, 30)[2]).toBe('   out … [truncated] [ctrl+o]');
+  expect(plain(component, 24)[2]).toBe('   ou… [trunc] [ctrl+o]');
+  expect(plain(component, 20)[2]).toBe('   out … [ctrl+o]');
+  for (const width of [20, 24, 30]) {
+    const rendered = component.render(width);
+    expect(rendered.slice(1).map(visibleWidth)).toEqual([width, width]);
+    expect(rendered.slice(1).every((line) => !line.includes('\x1b[0m'))).toBe(true);
   }
 
   // Streaming truncation and fullOutputError also show the badge; truncated: false does not.
