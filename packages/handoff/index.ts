@@ -14,7 +14,7 @@
  */
 
 import { open } from 'node:fs/promises';
-import type { Message } from '@earendil-works/pi-ai';
+import { uuidv7, type Message } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionCommandContext, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { BorderedLoader, convertToLlm, serializeConversation } from '@earendil-works/pi-coding-agent';
 import { CARRIED_INPUTS_TYPE, carriedInputs } from './carry.ts';
@@ -191,7 +191,7 @@ async function generatePrompt(
   const response = await ctx.modelRegistry.complete(
     model,
     { systemPrompt: SYSTEM_PROMPT, messages: [userMessage] },
-    { signal },
+    { cacheRetention: 'none', sessionId: uuidv7(), signal },
   );
   // pi >= 1.8: count the call in the session's cost.
   pi.appendUsage?.({
