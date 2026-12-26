@@ -1,5 +1,11 @@
 # @nicknisi/pi-claude-design
 
+## 1.0.0
+
+### Major Changes
+
+- d2364b0: Retired: Anthropic closed standalone Claude Design (`claude.ai/design`) and its MCP server (`https://api.anthropic.com/v1/design/mcp`) on December 14, 2026. This final release removes the `design` skill and OAuth login/token flow, warns once per session on startup, and keeps `/design-logout` and `claude-design-auth logout` so you can delete stored credentials before uninstalling. Remove the `claude-design` entry from `~/.pi/agent/mcp.json` and uninstall the package.
+
 ## 0.1.5
 
 ### Patch Changes
