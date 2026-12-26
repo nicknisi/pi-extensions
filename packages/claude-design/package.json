@@ -1,7 +1,7 @@
 {
   "name": "@nicknisi/pi-claude-design",
   "version": "0.1.5",
-  "description": "Connect pi to Anthropic's Claude Design MCP server: /design-login command plus auth CLI for pi-mcp-adapter",
+  "description": "Retired: standalone Claude Design and its MCP server closed on December 14, 2026",
   "keywords": [
     "pi",
     "pi-coding-agent",
@@ -21,8 +21,7 @@
     "bin",
     "dist",
     "index.ts",
-    "auth.ts",
-    "skills",
+    "README.md",
     "CHANGELOG.md"
   ],
   "type": "module",
@@ -38,9 +37,6 @@
   "pi": {
     "extensions": [
       "./index.ts"
-    ],
-    "skills": [
-      "./skills"
     ]
   }
 }
