@@ -150,7 +150,11 @@ describe('/handoff', () => {
   });
 });
 
-type Complete = (model: unknown, request: unknown, options: { signal?: AbortSignal }) => Promise<unknown>;
+type Complete = (
+  model: unknown,
+  request: unknown,
+  options: { signal?: AbortSignal; cacheRetention?: string; sessionId?: string },
+) => Promise<unknown>;
 type Component = { handleInput?: (data: string) => void; dispose?: () => void };
 type Factory = (
   tui: unknown,
@@ -225,6 +229,15 @@ describe('/handoff generation outcomes', () => {
     expect(ctx.ui.custom).toHaveBeenCalledOnce();
     expect(complete.mock.calls[0]?.[2].signal).toBeInstanceOf(AbortSignal);
     expect(ctx.ui.editor).toHaveBeenCalledWith('Edit handoff prompt', expect.stringContaining('TUI prompt'));
+  });
+
+  it('sends a routing sessionId so OpenCode Go accepts the one-off request', async () => {
+    const { run, complete } = setup('rpc');
+    await run();
+    expect(complete.mock.calls[0]?.[2]).toMatchObject({
+      cacheRetention: 'none',
+      sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
   });
 
   it('cancels when the loader is aborted', async () => {
