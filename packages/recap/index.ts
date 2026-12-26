@@ -8,13 +8,13 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
-import { Box, Markdown, TruncatedText } from '@earendil-works/pi-tui';
+import { Box, Markdown, Text, TruncatedText } from '@earendil-works/pi-tui';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 // Auto-recap: after N idle minutes, inject a dimmed recap card into the transcript.
 
-type Config = { idleMinutes: number; model?: { provider: string; id: string } };
+type Config = { idleMinutes: number; model?: { provider: string; id: string }; wrap?: boolean };
 
 const DEFAULT_CONFIG: Config = { idleMinutes: 3 };
 // Resolved per call, not at module load: `getAgentDir()` honours the agent-dir
@@ -36,6 +36,7 @@ function readConfig(): Config {
     return {
       idleMinutes: typeof parsed.idleMinutes === 'number' ? parsed.idleMinutes : DEFAULT_CONFIG.idleMinutes,
       model: parsed.model && typeof parsed.model === 'object' ? parsed.model : undefined,
+      wrap: typeof parsed.wrap === 'boolean' ? parsed.wrap : undefined,
     };
   } catch {
     return DEFAULT_CONFIG;
@@ -266,12 +267,15 @@ export default function (pi: ExtensionAPI) {
       if (opts.expanded) {
         box.addChild(new Markdown(data.summary, 0, 0, getMarkdownTheme()));
       } else {
+        const wrap = readConfig().wrap === true;
         const lines = data.summary
           .split('\n')
           .map((line) => line.trim())
           .filter(Boolean);
         if (lines.length > MAX_CARD_LINES) lines[MAX_CARD_LINES - 1] += ' …';
-        for (const line of lines.slice(0, MAX_CARD_LINES)) box.addChild(new TruncatedText(line));
+        for (const line of lines.slice(0, MAX_CARD_LINES)) {
+          box.addChild(wrap ? new Text(line, 0, 0) : new TruncatedText(line));
+        }
       }
       return box;
     });

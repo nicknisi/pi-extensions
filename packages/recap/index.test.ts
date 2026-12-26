@@ -1,6 +1,7 @@
 import type { Api, AssistantMessage, Model } from '@earendil-works/pi-ai';
 import { initTheme, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { visibleWidth } from '@earendil-works/pi-tui';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -424,6 +425,56 @@ describe('recap extension', () => {
     const expanded = render({ data }, { expanded: true }, theme).render(32);
     expect(expanded.join('')).toContain('Detail');
     await h.handlers.get('session_shutdown')!({}, h.ctx);
+  });
+
+  it('wraps long collapsed lines when wrap is enabled in recap.json', async () => {
+    mkdirSync(join(agentDir, 'configs'));
+    writeFileSync(join(agentDir, 'configs/recap.json'), JSON.stringify({ wrap: true }));
+    initTheme('dark', false);
+    const h = harness();
+    await h.handlers.get('session_start')!({}, h.ctx);
+    const render = h.registerEntryRenderer.mock.calls[0]![1];
+    const data = {
+      summary: [
+        'Goal: ship the wrap option for narrow terminals without cutting off the tail',
+        'Change',
+        'Evidence',
+        'Blocker',
+        'Next: verify narrow output and keep the fifth item intact',
+        'Detail',
+      ].join('\n'),
+      ts: 0,
+    };
+    const theme = { bold: String, fg: (_: string, text: string) => text, bg: (_: string, text: string) => text };
+    const collapsed: string[] = render({ data }, { expanded: false }, theme).render(32);
+    expect(collapsed.length).toBeGreaterThan(6);
+    for (const row of collapsed) expect(visibleWidth(row)).toBe(32);
+    const body = collapsed
+      .slice(1)
+      .map((row) => row.trim())
+      .join(' ');
+    expect(body).toContain('Goal: ship the wrap option for narrow terminals without cutting off the tail');
+    expect(body).toContain('Next: verify narrow output and keep the fifth item intact …');
+    expect(body).not.toContain('Detail');
+
+    // Explicit false and non-boolean values keep the default truncated behavior.
+    for (const wrap of [false, 'yes']) {
+      writeFileSync(join(agentDir, 'configs/recap.json'), JSON.stringify({ wrap }));
+      expect(render({ data }, { expanded: false }, theme).render(32)).toHaveLength(6);
+    }
+
+    await h.handlers.get('session_shutdown')!({}, h.ctx);
+  });
+
+  it('preserves wrap when /recap-idle updates recap.json', async () => {
+    mkdirSync(join(agentDir, 'configs'));
+    writeFileSync(join(agentDir, 'configs/recap.json'), JSON.stringify({ wrap: true }));
+    const h = harness();
+
+    await h.commands.get('recap-idle')!('5', h.ctx);
+
+    const saved = JSON.parse(readFileSync(join(agentDir, 'configs/recap.json'), 'utf8'));
+    expect(saved).toEqual({ idleMinutes: 5, wrap: true });
   });
 
   it('does not re-fire when the branch already ends with a recap', async () => {
