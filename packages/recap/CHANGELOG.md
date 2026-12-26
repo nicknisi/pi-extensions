@@ -1,5 +1,11 @@
 # @nicknisi/pi-recap
 
+## 0.2.0
+
+### Minor Changes
+
+- 4a0d68a: Add an optional `wrap` boolean setting in `recap.json` (default `false`) to wrap long lines in the collapsed recap card instead of truncating them to terminal width.
+
 ## 0.1.22
 
 ### Patch Changes
